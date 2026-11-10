@@ -3004,6 +3004,7 @@ class Parser:
     # harder to change later than leaving it unwritten.
     # Helpers taking more than the string itself; anything absent takes 1.
     _STR_HELPER_ARITY = {
+        'rgb': 3, 'rgba': 4, 'lerp': 3, 'smoothstep': 3, 'dist': 4,
         'char_at': 2, 'char_slice': 3,
         'checked_add': 2, 'checked_sub': 2, 'checked_mul': 2,
         'replace_first': 3, 'replace_last': 3,
@@ -3013,6 +3014,120 @@ class Parser:
     }
 
     _STR_HELPERS = {
+        # ── graphics: colour and the arithmetic a renderer needs ──
+        #
+        # Groundwork for a game engine built on Cryo, and deliberately NOT a
+        # window. A window needs a native, and a native costs six mirrored
+        # tables with append-only ids against a 256-id ceiling — so the
+        # language should provide what it can provide for free, and let the
+        # engine bring its own surface through FFI or a host.
+        #
+        # Everything here is arithmetic over existing builtins, so it reaches
+        # all six backends with no VM change. The parts that genuinely need
+        # an operating system — a window, a GPU, input events, audio — are
+        # not here and should not be faked.
+        #
+        # COLOUR IS PACKED ARGB: (a << 24) | (r << 16) | (g << 8) | b. One
+        # order, written down once, because two halves of an engine
+        # disagreeing about channel order is a bug that looks like an art
+        # problem. Components are CLAMPED to 0..255 rather than masked: a
+        # computed channel that overshoots is the normal case in lighting
+        # code, and `min(255, x)` is what the author meant, where masking
+        # would wrap a bright red to black.
+        'rgb': ('__cryo_rgb', 'int', r"""
+fn __cryo_rgb(int r, int g, int b) -> int ={
+    int rr = clamp(r, 0, 255);
+    int gg = clamp(g, 0, 255);
+    int bb = clamp(b, 0, 255);
+    return 4278190080 + rr * 65536 + gg * 256 + bb;
+}
+"""),
+        # Shift-free on purpose: `<<` on a negative or oversized operand is
+        # one of the places backends differ, and this is reached from every
+        # pixel of every frame. Multiplication by 65536/256 is the same
+        # value with no such question, and 4278190080 is 0xFF000000.
+        'rgba': ('__cryo_rgba', 'int', r"""
+fn __cryo_rgba(int r, int g, int b, int a) -> int ={
+    int rr = clamp(r, 0, 255);
+    int gg = clamp(g, 0, 255);
+    int bb = clamp(b, 0, 255);
+    int aa = clamp(a, 0, 255);
+    return aa * 16777216 + rr * 65536 + gg * 256 + bb;
+}
+"""),
+        'color_a': ('__cryo_color_a', 'int', r"""
+fn __cryo_color_a(int c) -> int ={
+    return (c / 16777216) % 256;
+}
+"""),
+        'color_r': ('__cryo_color_r', 'int', r"""
+fn __cryo_color_r(int c) -> int ={
+    return (c / 65536) % 256;
+}
+"""),
+        'color_g': ('__cryo_color_g', 'int', r"""
+fn __cryo_color_g(int c) -> int ={
+    return (c / 256) % 256;
+}
+"""),
+        'color_b': ('__cryo_color_b', 'int', r"""
+fn __cryo_color_b(int c) -> int ={
+    return c % 256;
+}
+"""),
+        # ── the arithmetic ──
+        #
+        # lerp is NOT clamped: extrapolation past the ends is useful (easing
+        # that overshoots, a velocity projected forward), and a caller who
+        # wants it bounded has clamp01 to hand. Clamping here would make the
+        # overshoot impossible to express.
+        'lerp': ('__cryo_lerp', 'number', r"""
+fn __cryo_lerp(number a, number b, number t) -> number ={
+    return a + (b - a) * t;
+}
+"""),
+        'clamp01': ('__cryo_clamp01', 'number', r"""
+fn __cryo_clamp01(number x) -> number ={
+    if (x < 0.0) { return 0.0; }
+    if (x > 1.0) { return 1.0; }
+    return x;
+}
+"""),
+        # The Hermite smoothstep, with the DEGENERATE EDGE CASE handled: when
+        # e0 == e1 the division is by zero, which aborts on every engine
+        # rather than returning a nonsense gradient. Returning 0 below the
+        # edge and 1 at or above it is the limit of the function as the
+        # interval closes, so it is the answer rather than a fudge.
+        'smoothstep': ('__cryo_smoothstep', 'number', r"""
+fn __cryo_smoothstep(number e0, number e1, number x) -> number ={
+    if (e1 == e0) {
+        if (x < e0) { return 0.0; }
+        return 1.0;
+    }
+    number t = (x - e0) / (e1 - e0);
+    if (t < 0.0) { t = 0.0; }
+    if (t > 1.0) { t = 1.0; }
+    return t * t * (3.0 - 2.0 * t);
+}
+"""),
+        'to_radians': ('__cryo_to_radians', 'number', r"""
+fn __cryo_to_radians(number d) -> number ={
+    return d * 0.017453292519943295;
+}
+"""),
+        'to_degrees': ('__cryo_to_degrees', 'number', r"""
+fn __cryo_to_degrees(number r) -> number ={
+    return r * 57.29577951308232;
+}
+"""),
+        # hypot() over the differences, so the overflow and precision
+        # behaviour is the C library's rather than a hand-rolled sqrt of
+        # squares that loses large coordinates.
+        'dist': ('__cryo_dist', 'number', r"""
+fn __cryo_dist(number x1, number y1, number x2, number y2) -> number ={
+    return hypot(x2 - x1, y2 - y1);
+}
+"""),
         # ── D1 (part): counting and slicing by CHARACTER ──
         #
         # `len` counts bytes, `substr` and `s[i]` index bytes, and that is
