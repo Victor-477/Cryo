@@ -3004,6 +3004,8 @@ class Parser:
     # harder to change later than leaving it unwritten.
     # Helpers taking more than the string itself; anything absent takes 1.
     _STR_HELPER_ARITY = {
+        'fb_new': 3, 'fb_set': 5, 'fb_get': 4, 'fb_fill': 2,
+        'fb_rect': 7, 'fb_line': 7, 'fb_ppm': 3,
         'rgb': 3, 'rgba': 4, 'lerp': 3, 'smoothstep': 3, 'dist': 4,
         'char_at': 2, 'char_slice': 3,
         'checked_add': 2, 'checked_sub': 2, 'checked_mul': 2,
@@ -3014,6 +3016,173 @@ class Parser:
     }
 
     _STR_HELPERS = {
+        # ── graphics: a software framebuffer ──
+        #
+        # A pixel buffer is a plain `int[]` of w*h packed ARGB values plus an
+        # explicit width. No struct, because a synthetic helper can only
+        # carry a FunctionDecl — a StructDecl in the injected source is
+        # dropped — so a struct-based API would oblige every program to
+        # declare the type itself.
+        #
+        # PRE-SIZED AT CREATION AND ONLY EVER MUTATED BY INDEX. That is not
+        # style, it is ISSUES/36: `arr.push()` inside a function is invisible
+        # to the caller on the go backend, where a slice is a value type and
+        # `append` rewrites a local header. Index assignment through a call
+        # is fine on every engine — measured — so a framebuffer that is
+        # allocated once and written by index behaves the same everywhere.
+        # fb_new and fb_ppm build their own arrays and RETURN them, which
+        # also works on go.
+        #
+        # Testable with no window: render, write the bytes, read them back.
+        # That is what fb_ppm is for, and it is why a renderer written on
+        # this can have a regression suite at all.
+        'fb_new': ('__cryo_fb_new', 'int[]', r"""
+fn __cryo_fb_new(int w, int h, int color) -> int[] ={
+    int[] px = [];
+    int n = w * h;
+    if (n < 0) { return px; }
+    int i = 0;
+    while (i < n) {
+        px.push(color);
+        i = i + 1;
+    }
+    return px;
+}
+"""),
+        # CLIPS rather than aborting. A rasteriser plots off the edge
+        # constantly — a line to a point outside the viewport, a sprite half
+        # off-screen — and making that fatal would mean every caller writing
+        # the same bounds check. Out of range is a no-op, which is what every
+        # plotting API in the world does.
+        #
+        # Note the guard is on x and y SEPARATELY, before the index is
+        # formed. A single `i < len(px)` test would let x == w wrap onto the
+        # next row, which is the classic framebuffer bug: a vertical line
+        # that bleeds one pixel into the opposite edge.
+        'fb_set': ('__cryo_fb_set', 'void', r"""
+fn __cryo_fb_set(int[] px, int w, int x, int y, int color) ={
+    if (x < 0 || y < 0 || x >= w) { return; }
+    int i = y * w + x;
+    if (i >= len(px)) { return; }
+    px[i] = color;
+}
+"""),
+        # Returns 0 outside, which is a readable transparent black rather
+        # than an abort. A sampler reading past the edge is as normal as a
+        # plotter writing past it.
+        'fb_get': ('__cryo_fb_get', 'int', r"""
+fn __cryo_fb_get(int[] px, int w, int x, int y) -> int ={
+    if (x < 0 || y < 0 || x >= w) { return 0; }
+    int i = y * w + x;
+    if (i >= len(px)) { return 0; }
+    return px[i];
+}
+"""),
+        'fb_fill': ('__cryo_fb_fill', 'void', r"""
+fn __cryo_fb_fill(int[] px, int color) ={
+    int i = 0;
+    int n = len(px);
+    while (i < n) {
+        px[i] = color;
+        i = i + 1;
+    }
+}
+"""),
+        # Clipped by construction: the loops are bounded to the rectangle and
+        # fb_set drops anything still outside, so a negative origin or an
+        # oversized extent costs nothing and corrupts nothing.
+        'fb_rect': ('__cryo_fb_rect', 'void', r"""
+fn __cryo_fb_rect(int[] px, int w, int x, int y, int rw, int rh, int color) ={
+    int j = 0;
+    while (j < rh) {
+        int i = 0;
+        while (i < rw) {
+            fb_set(px, w, x + i, y + j, color);
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+}
+"""),
+        # Bresenham, integer only. No floating point anywhere, so the same
+        # pixels are lit on every backend — a line drawn with a float slope
+        # would differ in the last bit between engines and make an image
+        # comparison useless as a test.
+        'fb_line': ('__cryo_fb_line', 'void', r"""
+fn __cryo_fb_line(int[] px, int w, int x0, int y0, int x1, int y1, int color) ={
+    int x = x0;
+    int y = y0;
+    int dx = abs(x1 - x0);
+    int dy = abs(y1 - y0);
+    int sx = 1;
+    if (x0 > x1) { sx = -1; }
+    int sy = 1;
+    if (y0 > y1) { sy = -1; }
+    int err = dx - dy;
+    bool going = true;
+    while (going) {
+        fb_set(px, w, x, y, color);
+        if (x == x1 && y == y1) {
+            going = false;
+        } else {
+            int e2 = err * 2;
+            if (e2 > 0 - dy) {
+                err = err - dy;
+                x = x + sx;
+            }
+            if (e2 < dx) {
+                err = err + dx;
+                y = y + sy;
+            }
+        }
+    }
+}
+"""),
+        # PPM, and the ASCII flavour "P3" rather than the binary "P6".
+        #
+        # NOT A CHOICE ABOUT FILE SIZE. P6 needs the BYTE VALUE of each
+        # channel written raw, and Cryo has no ord()/chr() — there is no way
+        # to turn a number into a byte in the language today, which is the
+        # same wall base64 and PNG hit. P3 is decimal text, so write_file
+        # handles it and no native is needed. Every image tool reads it, and
+        # a test can diff it as text.
+        #
+        # PNG was never on the table: it needs zlib, so a native, so the six
+        # mirrored tables again.
+        #
+        # THE ALPHA CHANNEL IS DROPPED, because PPM has nowhere to put it.
+        # Stated here rather than discovered downstream: a renderer
+        # compositing into this buffer must flatten onto a background first,
+        # or the transparency it carefully computed silently becomes opaque.
+        #
+        # COST: string building is quadratic (ERP requirement D3 — 40k
+        # concatenations measured at 157 ms), so this is for screenshots,
+        # golden-image tests and asset export. It is not a video encoder,
+        # and a renderer that calls it every frame will notice.
+        #
+        # Returns the text rather than writing it, so the caller owns the
+        # path and a test can assert on the result without touching a disk.
+        'fb_ppm': ('__cryo_fb_ppm', 'string', r"""
+fn __cryo_fb_ppm(int[] px, int w, int h) -> string ={
+    string out = "P3\n" + to_string(w) + " " + to_string(h) + "\n255\n";
+    int y = 0;
+    while (y < h) {
+        string row = "";
+        int x = 0;
+        while (x < w) {
+            int c = fb_get(px, w, x, y);
+            if (x > 0) { row = row + " "; }
+            row = row + to_string(color_r(c)) + " "
+                      + to_string(color_g(c)) + " "
+                      + to_string(color_b(c));
+            x = x + 1;
+        }
+        out = out + row + "\n";
+        y = y + 1;
+    }
+    return out;
+}
+"""),
         # ── graphics: colour and the arithmetic a renderer needs ──
         #
         # Groundwork for a game engine built on Cryo, and deliberately NOT a
@@ -3917,8 +4086,25 @@ fn __cryo_trim_end(string s) -> string ={
                 if fn.name not in self.user_defined_fns:
                     self.user_defined_fns.add(fn.name)
                     self.synthetic_fns.append(fn)
+            # BOTH loops can see the same function, and until a helper called
+            # another helper neither did. parse() ends by extending its
+            # statements with its own synthetic_fns (see the end of parse),
+            # so when fb_rect's body calls fb_set, the sub-parser hands back
+            # __cryo_fb_set TWICE: once in sub.synthetic_fns, adopted just
+            # above, and again inside prog.statements. Appending both gave
+            #
+            #   [Semantic Error] duplicate declaration '__cryo_fb_set'
+            #
+            # which is a hard error, so the whole feature was unusable.
+            #
+            # Guarding on the names already in synthetic_fns rather than on
+            # user_defined_fns: `helper` itself was registered there at the
+            # top of this function, so a user_defined_fns test would skip the
+            # very declaration this loop exists to add.
+            have = {f.name for f in self.synthetic_fns}
             for st in prog.statements:
-                if isinstance(st, FunctionDecl):
+                if isinstance(st, FunctionDecl) and st.name not in have:
+                    have.add(st.name)
                     self.synthetic_fns.append(st)
         return CallExpr(helper, args, line=line)
 
