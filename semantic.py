@@ -643,6 +643,11 @@ def check(program: Program, source: str = None, path: str = None) -> None:
     _Checker(program, source, path).run()
 
 
+def detailed_findings(program: Program):
+    """Structured (line, message, needle, note) findings without raising."""
+    return _Checker(program).analyze()
+
+
 def findings(program: Program):
     """(line, message) pairs without raising — used by the LSP.
 
