@@ -243,6 +243,32 @@ fn nativeId(string name) -> int ={
     if (name == "concat")      { return 44; }
     if (name == "count")       { return 45; }
     if (name == "sum")         { return 46; }
+    if (name == "now_ms")      { return 47; }
+    if (name == "monotonic_ms"){ return 48; }
+    if (name == "random")      { return 49; }
+    if (name == "random_int")  { return 50; }
+    if (name == "seed")        { return 51; }
+    if (name == "http_listen") { return 52; }
+    if (name == "http_accept") { return 53; }
+    if (name == "http_respond"){ return 54; }
+    if (name == "file_exists") { return 55; }
+    if (name == "is_dir")      { return 56; }
+    if (name == "list_dir")    { return 57; }
+    if (name == "make_dir")    { return 58; }
+    if (name == "delete_file") { return 59; }
+    if (name == "file_size")   { return 60; }
+    if (name == "write_file")  { return 61; }
+    if (name == "env")         { return 62; }
+    if (name == "exec")        { return 63; }
+    if (name == "write_file_atomic") { return 64; }
+    if (name == "url_decode")  { return 65; }
+    if (name == "url_encode")  { return 66; }
+    if (name == "asset")       { return 67; }
+    if (name == "asset_names") { return 68; }
+    if (name == "sha256")      { return 69; }
+    if (name == "hmac_sha256") { return 70; }
+    if (name == "random_token"){ return 71; }
+    if (name == "append_file") { return 72; }
     return -1;
 }
 // consumes a type annotation at the cursor: primitive/custom IDENT, map<...> /

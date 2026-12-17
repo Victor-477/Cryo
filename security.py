@@ -89,6 +89,10 @@ _TAINT_SINKS = {
                         "file path coming from untrusted input — "
                         "path traversal / arbitrary write risk (validate and "
                         "normalize the path; reject '..')."),
+    'append_file':     (0, 'HIGH', 'tainted-path',
+                        "file path coming from untrusted input in append_file() — "
+                        "path traversal / arbitrary write risk (validate and "
+                        "normalize the path; reject '..')."),
     'pyro_open':       (0, 'HIGH', 'tainted-open',
                         "target opened in OS from untrusted input — "
                         "do not open arbitrary paths/URLs."),

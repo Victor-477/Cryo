@@ -3013,6 +3013,9 @@ class Parser:
         'count_of': 2, 'last_index_of': 2,
         'strip_prefix': 2, 'strip_suffix': 2,
         'equals_ignore_case': 2, 'common_prefix': 2,
+        'date_from_ms': 2, 'ms_from_date': 7, 'format_datetime': 3,
+        'parse_datetime': 1, 'day_of_week': 2, 'days_between': 3,
+        'constant_time_eq': 2,
     }
 
     _STR_HELPERS = {
@@ -4059,6 +4062,177 @@ fn __cryo_trim_end(string s) -> string ={
         n = n - 1;
     }
     return substr(s, 0, n);
+}
+'''),
+        # ── Phase 16 / B1 (L-12): calendar date/time desugarings (0 natives) ──
+        'date_from_ms': ('__cryo_date_from_ms', 'int[]', r'''
+fn __cryo_date_from_ms(int ms, int tz_min) -> int[] ={
+    int adj = ms + tz_min * 60000;
+    int day_ms = 86400000;
+    int days = adj / day_ms;
+    int rem = adj - days * day_ms;
+    if (rem < 0) {
+        rem = rem + day_ms;
+        days = days - 1;
+    }
+    int z = days + 719468;
+    int era = (z >= 0 ? z : z - 146096) / 146097;
+    int doe = z - era * 146097;
+    int yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int y = yoe + era * 400;
+    int doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int mp = (5 * doy + 2) / 153;
+    int d = doy - (153 * mp + 2) / 5 + 1;
+    int m = mp + (mp < 10 ? 3 : -9);
+    if (m <= 2) { y = y + 1; }
+    int hour = rem / 3600000;
+    rem = rem - hour * 3600000;
+    int minute = rem / 60000;
+    rem = rem - minute * 60000;
+    int sec = rem / 1000;
+    int ms_part = rem - sec * 1000;
+    int[] res = [y, m, d, hour, minute, sec, ms_part];
+    return res;
+}
+'''),
+        'ms_from_date': ('__cryo_ms_from_date', 'int', r'''
+fn __cryo_ms_from_date(int year, int month, int day, int hour, int minute, int second, int tz_min) -> int ={
+    int y = year;
+    if (month <= 2) { y = y - 1; }
+    int era = (y >= 0 ? y : y - 399) / 400;
+    int yoe = y - era * 400;
+    int mp = month + (month > 2 ? -3 : 9);
+    int doy = (153 * mp + 2) / 5 + day - 1;
+    int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int days = era * 146097 + doe - 719468;
+    int utc_ms = days * 86400000 + hour * 3600000 + minute * 60000 + second * 1000;
+    return utc_ms - tz_min * 60000;
+}
+'''),
+        'format_datetime': ('__cryo_format_datetime', 'string', r'''
+fn __cryo_format_datetime(int ms, int tz_min, string fmt) -> string ={
+    int[] dt = date_from_ms(ms, tz_min);
+    string ys = to_string(dt[0]);
+    while (len(ys) < 4) { ys = "0" + ys; }
+    string ms_s = (dt[1] < 10 ? "0" : "") + to_string(dt[1]);
+    string ds = (dt[2] < 10 ? "0" : "") + to_string(dt[2]);
+    string hs = (dt[3] < 10 ? "0" : "") + to_string(dt[3]);
+    string mins = (dt[4] < 10 ? "0" : "") + to_string(dt[4]);
+    string ss = (dt[5] < 10 ? "0" : "") + to_string(dt[5]);
+    string zs = "Z";
+    if (tz_min != 0) {
+        string sgn = tz_min > 0 ? "+" : "-";
+        int atz = tz_min > 0 ? tz_min : -tz_min;
+        int tzh = atz / 60;
+        int tzm = atz - tzh * 60;
+        zs = sgn + (tzh < 10 ? "0" : "") + to_string(tzh) + ":" + (tzm < 10 ? "0" : "") + to_string(tzm);
+    }
+    string out = replace(fmt, "%Y", ys);
+    out = replace(out, "%m", ms_s);
+    out = replace(out, "%d", ds);
+    out = replace(out, "%H", hs);
+    out = replace(out, "%M", mins);
+    out = replace(out, "%S", ss);
+    out = replace(out, "%z", zs);
+    return out;
+}
+'''),
+        'parse_datetime': ('__cryo_parse_datetime', 'int?', r'''
+fn __cryo_parse_datetime(string iso) -> int? ={
+    string s = trim(iso);
+    int n = len(s);
+    if (n < 10) { return null; }
+    if (s[4] != "-" || s[7] != "-") { return null; }
+    int? y_opt = parse_int(substr(s, 0, 4));
+    int? m_opt = parse_int(substr(s, 5, 2));
+    int? d_opt = parse_int(substr(s, 8, 2));
+    if (y_opt == null || m_opt == null || d_opt == null) { return null; }
+    int y = y_opt!;
+    int m = m_opt!;
+    int d = d_opt!;
+    if (m < 1 || m > 12 || d < 1 || d > 31) { return null; }
+    int hour = 0;
+    int minute = 0;
+    int sec = 0;
+    int tz_min = 0;
+    if (n > 10) {
+        if (n < 19) { return null; }
+        string sep = s[10];
+        if (sep != "T" && sep != "t" && sep != " ") { return null; }
+        if (s[13] != ":" || s[16] != ":") { return null; }
+        int? h_opt = parse_int(substr(s, 11, 2));
+        int? mn_opt = parse_int(substr(s, 14, 2));
+        int? sc_opt = parse_int(substr(s, 17, 2));
+        if (h_opt == null || mn_opt == null || sc_opt == null) { return null; }
+        hour = h_opt!;
+        minute = mn_opt!;
+        sec = sc_opt!;
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || sec < 0 || sec > 59) { return null; }
+        if (n > 19) {
+            string tz = substr(s, 19, n - 19);
+            if (tz == "Z" || tz == "z") {
+                tz_min = 0;
+            } else if (len(tz) == 6 && (tz[0] == "+" || tz[0] == "-") && tz[3] == ":") {
+                int? th = parse_int(substr(tz, 1, 2));
+                int? tm = parse_int(substr(tz, 4, 2));
+                if (th == null || tm == null) { return null; }
+                int tzh = th!;
+                int tzm = tm!;
+                if (tzh < 0 || tzh > 23 || tzm < 0 || tzm > 59) { return null; }
+                tz_min = tzh * 60 + tzm;
+                if (tz[0] == "-") { tz_min = -tz_min; }
+            } else {
+                return null;
+            }
+        }
+    }
+    int ms = ms_from_date(y, m, d, hour, minute, sec, tz_min);
+    int[] chk = date_from_ms(ms, tz_min);
+    if (chk[0] != y || chk[1] != m || chk[2] != d) { return null; }
+    return ms;
+}
+'''),
+        'day_of_week': ('__cryo_day_of_week', 'int', r'''
+fn __cryo_day_of_week(int ms, int tz_min) -> int ={
+    int adj = ms + tz_min * 60000;
+    int day_ms = 86400000;
+    int days = adj / day_ms;
+    int rem = adj - days * day_ms;
+    if (rem < 0) { days = days - 1; }
+    int dow = (days + 4) % 7;
+    if (dow < 0) { dow = dow + 7; }
+    return dow;
+}
+'''),
+        'days_between': ('__cryo_days_between', 'int', r'''
+fn __cryo_days_between(int ms1, int ms2, int tz_min) -> int ={
+    int day_ms = 86400000;
+    int a1 = ms1 + tz_min * 60000;
+    int d1 = a1 / day_ms;
+    if (a1 - d1 * day_ms < 0) { d1 = d1 - 1; }
+    int a2 = ms2 + tz_min * 60000;
+    int d2 = a2 / day_ms;
+    if (a2 - d2 * day_ms < 0) { d2 = d2 - 1; }
+    return d2 - d1;
+}
+'''),
+        # ── Phase 16 / B2 (L-04): constant-time string comparison (0 natives) ──
+        'constant_time_eq': ('__cryo_constant_time_eq', 'bool', r'''
+fn __cryo_constant_time_eq(string a, string b) -> bool ={
+    int na = len(a);
+    int nb = len(b);
+    int diff = na ^ nb;
+    int n = na > nb ? na : nb;
+    int i = 0;
+    while (i < n) {
+        string ca = "";
+        if (i < na) { ca = a[i]; }
+        string cb = "";
+        if (i < nb) { cb = b[i]; }
+        if (ca != cb) { diff = diff | 1; }
+        i = i + 1;
+    }
+    return diff == 0;
 }
 '''),
     }
