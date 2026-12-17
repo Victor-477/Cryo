@@ -1,0 +1,37 @@
+// ============================================================
+//  PLC Example 1 — Conveyor Belt Controller (Controle de Esteira)
+//  Compile to CODESYS ST:  cryoc conveyor.cryo --backend st
+//  Compile to TIA Portal:  cryoc conveyor.cryo --backend scl
+// ============================================================
+
+struct ConveyorIO {
+    bool start_btn;
+    bool stop_btn;
+    bool estop_ok;
+    bool part_in;
+    bool part_out;
+    bool motor_run;
+    bool alarm;
+    number speed_hz;
+}
+
+fn eval_conveyor(bool start_btn, bool stop_btn, bool estop_ok,
+                 bool overload, bool running_prev) -> bool ={
+    if (!estop_ok || overload || stop_btn) {
+        return false;
+    }
+    if (start_btn) {
+        return true;
+    }
+    return running_prev;
+}
+
+fn target_speed_hz(bool motor_run, bool part_in, number nominal_hz) -> number ={
+    if (!motor_run) {
+        return 0.0;
+    }
+    if (part_in) {
+        return clamp(nominal_hz, 10.0, 60.0);
+    }
+    return nominal_hz * 0.5;
+}

@@ -1,0 +1,43 @@
+// ============================================================
+//  PLC Example 3 — Industrial State Machine (Máquina de Estados)
+//  Compile to CODESYS ST:  cryoc state_machine.cryo --backend st
+//  Compile to TIA Portal:  cryoc state_machine.cryo --backend scl
+// ============================================================
+
+enum MachineState {
+    Idle,
+    Starting,
+    Running,
+    Stopping,
+    Fault
+}
+
+fn next_state(MachineState cur, bool start_cmd, bool stop_cmd,
+              bool ready_ok, bool fault_active) -> MachineState ={
+    if (fault_active) {
+        return MachineState.Fault;
+    }
+    MachineState nxt = cur;
+    match cur {
+        Idle => {
+            if (start_cmd && ready_ok) { nxt = MachineState.Starting; }
+        }
+        Starting => {
+            if (stop_cmd) { nxt = MachineState.Stopping; }
+            else if (ready_ok) { nxt = MachineState.Running; }
+        }
+        Running => {
+            if (stop_cmd) { nxt = MachineState.Stopping; }
+        }
+        Stopping => {
+            if (!ready_ok) { nxt = MachineState.Idle; }
+        }
+        Fault => {
+            if (!fault_active && stop_cmd) { nxt = MachineState.Idle; }
+        }
+        _ => {
+            nxt = MachineState.Idle;
+        }
+    }
+    return nxt;
+}
