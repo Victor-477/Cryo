@@ -70,6 +70,7 @@ class TraitDecl(Node):
     name:    str
     methods: List[TraitMethodSig]
     line:    int = 0
+    is_pub:  bool = False
 
 @dataclass
 class ImplDecl(Node):
@@ -131,6 +132,7 @@ class ConstDecl(Node):
     name:     str
     value:    Node
     is_pub:   bool = False
+    line:     int = 0
 
 @dataclass
 class Assignment(Node):

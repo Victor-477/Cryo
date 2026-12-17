@@ -608,7 +608,7 @@ class Parser:
         if tok.type == TokenType.STRUCT:  return self._struct(is_pub=is_pub)
         if tok.type == TokenType.SCHEMA:  return self._struct(is_pub=is_pub)   # schema = struct
         if tok.type == TokenType.ENUM:    return self._enum(is_pub=is_pub)
-        if tok.type == TokenType.TRAIT:   return self._trait()
+        if tok.type == TokenType.TRAIT:   return self._trait(is_pub=is_pub)
         if tok.type == TokenType.IMPL:    return self._impl()
         if tok.type == TokenType.SKILL:   return self._skill()
         if tok.type == TokenType.CONST:   return self._const(is_pub=is_pub)
@@ -721,7 +721,7 @@ class Parser:
 
     # ── trait / impl ────────────────────────────────────────
 
-    def _trait(self):
+    def _trait(self, is_pub=False):
         tline = self._cur().line
         self._expect(TokenType.TRAIT)
         name = self._expect(TokenType.IDENT).value
@@ -746,7 +746,7 @@ class Parser:
             self._opt_semi()
             methods.append(TraitMethodSig(mname, params, ret))
         self._expect(TokenType.RBRACE)
-        return TraitDecl(name, methods, line=tline)
+        return TraitDecl(name, methods, line=tline, is_pub=is_pub)
 
     def _impl(self):
         iline = self._cur().line
@@ -900,7 +900,7 @@ class Parser:
     # ── const ───────────────────────────────────────────────
 
     def _const(self, is_pub=False):
-        self._expect(TokenType.CONST)
+        cline = self._expect(TokenType.CONST).line
         vtype = self._parse_type()
         name  = self._expect(TokenType.IDENT).value
         self._expect(TokenType.ASSIGN)
@@ -908,7 +908,7 @@ class Parser:
         self._retype_comprehension(val, vtype)          # ISSUES/26
         self._opt_semi()
         self._note_decl(name, vtype)
-        return ConstDecl(vtype, name, val, is_pub=is_pub)
+        return ConstDecl(vtype, name, val, is_pub=is_pub, line=cline)
 
     # ── import / library / foreign ──────────────────────────
 
