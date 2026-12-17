@@ -56,6 +56,7 @@ BUILTINS: Set[str] = {
     'url_decode', 'url_encode',
     'asset', 'asset_names',
     'sha256', 'hmac_sha256', 'random_token', 'append_file',   # Phase 16 / B2-B3
+    'typeof',                                                 # Phase 16 / B5
     'json_encode', 'json_decode',
     'http_get', 'http_post', 'sleep', 'write_bytes', 'read_file', 'args', 'http_serve',
     'schema_of', 'llm', 'tools', 'tools_json', 'tool_get', 'agent',

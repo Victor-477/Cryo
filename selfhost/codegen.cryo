@@ -269,6 +269,7 @@ fn nativeId(string name) -> int ={
     if (name == "hmac_sha256") { return 70; }
     if (name == "random_token"){ return 71; }
     if (name == "append_file") { return 72; }
+    if (name == "typeof")      { return 73; }
     return -1;
 }
 // consumes a type annotation at the cursor: primitive/custom IDENT, map<...> /

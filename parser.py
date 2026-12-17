@@ -405,6 +405,8 @@ class Parser:
                     f"[Syntax Error] Line {tok.line}: Expected type, got {tok.type.name} ({tok.value!r})"
                 )
             base = self._advance().value
+            if base == 'decimal':
+                base = 'int'  # Phase 16 / B4 (L-11): fixed-scale 10^4 over int64
             if self._match(TokenType.COLON_COLON):
                 self._advance()
                 member = self._expect(TokenType.IDENT).value
@@ -3016,6 +3018,9 @@ class Parser:
         'date_from_ms': 2, 'ms_from_date': 7, 'format_datetime': 3,
         'parse_datetime': 1, 'day_of_week': 2, 'days_between': 3,
         'constant_time_eq': 2,
+        'dec': 1, 'dec_parse': 1, 'dec_from_int': 1,
+        'dec_add': 2, 'dec_sub': 2, 'dec_mul': 2, 'dec_div': 2,
+        'dec_round': 2, 'dec_round_even': 2, 'dec_to_string': 2,
     }
 
     _STR_HELPERS = {
@@ -4233,6 +4238,184 @@ fn __cryo_constant_time_eq(string a, string b) -> bool ={
         i = i + 1;
     }
     return diff == 0;
+}
+'''),
+        # ── Phase 16 / B4 (L-11): fixed-scale (10^4) decimal over int64 ──
+        'dec_parse': ('__cryo_dec_parse', 'int?', r'''
+fn __cryo_dec_parse(string raw) -> int? ={
+    string s = trim(raw);
+    int n = len(s);
+    if (n == 0) { return null; }
+    int pos = 0;
+    bool neg = false;
+    if (s[0] == "-") { neg = true; pos = 1; }
+    else if (s[0] == "+") { pos = 1; }
+    if (pos >= n) { return null; }
+    string whole_s = "";
+    string frac_s = "";
+    bool seen_dot = false;
+    bool seen_digit = false;
+    while (pos < n) {
+        string ch = s[pos];
+        if (ch == ".") {
+            if (seen_dot) { return null; }
+            seen_dot = true;
+        } else if (ch >= "0" && ch <= "9") {
+            seen_digit = true;
+            if (!seen_dot) { whole_s = whole_s + ch; }
+            else { frac_s = frac_s + ch; }
+        } else {
+            return null;
+        }
+        pos = pos + 1;
+    }
+    if (!seen_digit) { return null; }
+    int whole = 0;
+    if (len(whole_s) > 0) {
+        int? w_opt = parse_int(whole_s);
+        if (w_opt == null) { return null; }
+        whole = w_opt!;
+    }
+    int frac = 0;
+    int round_up = 0;
+    int flen = len(frac_s);
+    if (flen > 0) {
+        string f4 = frac_s;
+        if (flen > 4) {
+            if (frac_s[4] >= "5") { round_up = 1; }
+            f4 = substr(frac_s, 0, 4);
+        } else {
+            while (len(f4) < 4) { f4 = f4 + "0"; }
+        }
+        int? f_opt = parse_int(f4);
+        if (f_opt == null) { return null; }
+        frac = f_opt! + round_up;
+    }
+    if (whole > 922337203685477 || (whole == 922337203685477 && frac > 5807)) {
+        return null;
+    }
+    int mag = whole * 10000 + frac;
+    return neg ? -mag : mag;
+}
+'''),
+        'dec': ('__cryo_dec', 'int', r'''
+fn __cryo_dec(string raw) -> int ={
+    int? r = dec_parse(raw);
+    if (r == null) {
+        throw("[Cryo Decimal] invalid decimal literal: " + raw);
+    }
+    return r!;
+}
+'''),
+        'dec_from_int': ('__cryo_dec_from_int', 'int', r'''
+fn __cryo_dec_from_int(int n) -> int ={
+    return n * 10000;
+}
+'''),
+        'dec_add': ('__cryo_dec_add', 'int', r'''
+fn __cryo_dec_add(int a, int b) -> int ={
+    return a + b;
+}
+'''),
+        'dec_sub': ('__cryo_dec_sub', 'int', r'''
+fn __cryo_dec_sub(int a, int b) -> int ={
+    return a - b;
+}
+'''),
+        'dec_mul': ('__cryo_dec_mul', 'int', r'''
+fn __cryo_dec_mul(int a, int b) -> int ={
+    bool neg = (a < 0) != (b < 0);
+    int ua = a < 0 ? -a : a;
+    int ub = b < 0 ? -b : b;
+    int ah = ua / 10000;
+    int al = ua - ah * 10000;
+    int bh = ub / 10000;
+    int bl = ub - bh * 10000;
+    int prod_hi = (ah * bh) * 10000 + ah * bl + al * bh;
+    int prod_lo = al * bl;
+    int q = prod_lo / 10000;
+    int rem = prod_lo - q * 10000;
+    if (rem >= 5000) { q = q + 1; }
+    int res = prod_hi + q;
+    return neg ? -res : res;
+}
+'''),
+        'dec_div': ('__cryo_dec_div', 'int', r'''
+fn __cryo_dec_div(int a, int b) -> int ={
+    if (b == 0) {
+        int boom = 1 / b;
+        return boom;
+    }
+    bool neg = (a < 0) != (b < 0);
+    int ua = a < 0 ? -a : a;
+    int ub = b < 0 ? -b : b;
+    int q_whole = ua / ub;
+    int r = ua - q_whole * ub;
+    int q_frac = 0;
+    int i = 0;
+    while (i < 4) {
+        r = r * 10;
+        int d = r / ub;
+        r = r - d * ub;
+        q_frac = q_frac * 10 + d;
+        i = i + 1;
+    }
+    if (r * 2 >= ub) { q_frac = q_frac + 1; }
+    int res = q_whole * 10000 + q_frac;
+    return neg ? -res : res;
+}
+'''),
+        'dec_round': ('__cryo_dec_round', 'int', r'''
+fn __cryo_dec_round(int d, int places) -> int ={
+    int p = places;
+    if (p < 0) { p = 0; }
+    if (p >= 4) { return d; }
+    int step = 1;
+    int k = 4 - p;
+    while (k > 0) { step = step * 10; k = k - 1; }
+    bool neg = d < 0;
+    int u = neg ? -d : d;
+    int q = u / step;
+    int rem = u - q * step;
+    if (rem * 2 >= step) { q = q + 1; }
+    int res = q * step;
+    return neg ? -res : res;
+}
+'''),
+        'dec_round_even': ('__cryo_dec_round_even', 'int', r'''
+fn __cryo_dec_round_even(int d, int places) -> int ={
+    int p = places;
+    if (p < 0) { p = 0; }
+    if (p >= 4) { return d; }
+    int step = 1;
+    int k = 4 - p;
+    while (k > 0) { step = step * 10; k = k - 1; }
+    bool neg = d < 0;
+    int u = neg ? -d : d;
+    int q = u / step;
+    int rem = u - q * step;
+    if (rem * 2 > step || (rem * 2 == step && (q % 2) != 0)) { q = q + 1; }
+    int res = q * step;
+    return neg ? -res : res;
+}
+'''),
+        'dec_to_string': ('__cryo_dec_to_string', 'string', r'''
+fn __cryo_dec_to_string(int d, int places) -> string ={
+    int p = places;
+    if (p < 0) { p = 0; }
+    if (p > 4) { p = 4; }
+    int r = dec_round(d, p);
+    bool neg = r < 0;
+    int u = neg ? -r : r;
+    int whole = u / 10000;
+    int frac = u - whole * 10000;
+    string sign = (neg && u != 0) ? "-" : "";
+    if (p == 0) {
+        return sign + to_string(whole);
+    }
+    string fs = to_string(frac);
+    while (len(fs) < 4) { fs = "0" + fs; }
+    return sign + to_string(whole) + "." + substr(fs, 0, p);
 }
 '''),
     }
