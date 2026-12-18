@@ -270,6 +270,7 @@ fn nativeId(string name) -> int ={
     if (name == "random_token"){ return 71; }
     if (name == "append_file") { return 72; }
     if (name == "typeof")      { return 73; }
+    if (name == "byte_len")    { return 74; }
     return -1;
 }
 // consumes a type annotation at the cursor: primitive/custom IDENT, map<...> /

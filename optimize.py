@@ -259,7 +259,20 @@ class _Rewriter:
                                self.expr(node.then_value),
                                self.expr(node.else_value))
         if isinstance(node, CallExpr):
-            return CallExpr(node.callee, [self.expr(a) for a in node.args],
+            new_args = [self.expr(a) for a in node.args]
+            # Constant-fold pure string length queries on string literals (#30).
+            if len(new_args) == 1 and isinstance(new_args[0], Literal) and new_args[0].kind == 'string':
+                if node.callee == 'len':
+                    n = len(new_args[0].value)
+                    self.hits += 1
+                    self._log("const-fold", f"len({new_args[0].value!r}) -> {n}", node.line)
+                    return _lit('int', n)
+                if node.callee == 'byte_len':
+                    n = len(new_args[0].value.encode('utf-8'))
+                    self.hits += 1
+                    self._log("const-fold", f"byte_len({new_args[0].value!r}) -> {n}", node.line)
+                    return _lit('int', n)
+            return CallExpr(node.callee, new_args,
                             line=node.line, type_args=node.type_args)
         if isinstance(node, MethodCallExpr):
             return MethodCallExpr(self.expr(node.obj), node.method,

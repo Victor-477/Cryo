@@ -3328,43 +3328,23 @@ fn __cryo_dist(number x1, number y1, number x2, number y2) -> number ={
         # offsets. ISSUES/30 holds the decision; this does not pre-empt it.
         'char_len': ('__cryo_char_len', 'int', r"""
 fn __cryo_char_len(string s) -> int ={
-    return len(split(s, ""));
+    return len(s);
 }
 """),
         # ABORTS out of range, exactly as s[i] does — "[Cryo Security]
         # IndexError". Returning "" instead would be the fail-open answer to
-        # a read past the end, and it would also differ from the byte
-        # indexing it mirrors. char_slice below is the clamping one.
+        # a read past the end. char_slice below is the clamping one.
         'char_at': ('__cryo_char_at', 'string', r"""
 fn __cryo_char_at(string s, int i) -> string ={
-    string[] cs = split(s, "");
-    return cs[i];
+    return s[i];
 }
 """),
         # CLAMPS, like substr: a start past the end gives "", and a length
-        # past the end stops at the end.
-        #
-        # `a + n` is only ever evaluated once n is known to be smaller than
-        # the characters remaining, so a caller passing a huge n cannot
-        # overflow the addition — the same discipline as checked_add, for
-        # the same reason.
+        # past the end stops at the end. Negative n returns "".
         'char_slice': ('__cryo_char_slice', 'string', r"""
 fn __cryo_char_slice(string s, int start, int n) -> string ={
-    string[] cs = split(s, "");
-    int ln = len(cs);
-    int a = start;
-    if (a < 0) { a = 0; }
-    if (a > ln) { a = ln; }
-    int b = ln;
-    if (n < ln - a) { b = a + n; }
-    if (n < 0) { b = a; }
-    string out = "";
-    int i = a;
-    while (i < b) {
-        out = out + cs[i];
-        i = i + 1;
-    }
-    return out;
+    if (n <= 0) { return ""; }
+    return substr(s, start, n);
 }
 """),
         # ── C1: arithmetic that reports overflow instead of guessing ──
