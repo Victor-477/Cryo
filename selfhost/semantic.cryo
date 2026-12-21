@@ -80,6 +80,10 @@ fn isBuiltin(string n) -> bool ={
     if (n == "typeof" || n == "byte_len") { return true; }
     if (n == "read_bytes" || n == "self_exe" || n == "run_pyro") { return true; }
     if (n == "pyro_run_capture" || n == "pyro_call" || n == "polyglot_exec") { return true; }
+    if (n == "cpu_count" || n == "thread_spawn" || n == "thread_join") { return true; }
+    if (n == "chan_new" || n == "chan_send" || n == "chan_recv" || n == "chan_try_recv" || n == "chan_close") { return true; }
+    if (n == "mutex_new" || n == "mutex_lock" || n == "mutex_unlock") { return true; }
+    if (n == "atomic_new" || n == "atomic_load" || n == "atomic_store" || n == "atomic_add" || n == "atomic_cas") { return true; }
     if (n == "json_encode" || n == "json_decode") { return true; }
     if (n == "http_get" || n == "http_post" || n == "sleep") { return true; }
     if (n == "write_bytes" || n == "read_file" || n == "args" || n == "http_serve") { return true; }

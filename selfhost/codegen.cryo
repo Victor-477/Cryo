@@ -277,6 +277,22 @@ fn nativeId(string name) -> int ={
     if (name == "pyro_run_capture") { return 78; }
     if (name == "pyro_call")   { return 79; }
     if (name == "polyglot_exec") { return 80; }
+    if (name == "cpu_count")   { return 81; }
+    if (name == "thread_spawn"){ return 82; }
+    if (name == "thread_join") { return 83; }
+    if (name == "chan_new")    { return 84; }
+    if (name == "chan_send")   { return 85; }
+    if (name == "chan_recv")   { return 86; }
+    if (name == "chan_try_recv"){ return 87; }
+    if (name == "chan_close")  { return 88; }
+    if (name == "mutex_new")   { return 89; }
+    if (name == "mutex_lock")  { return 90; }
+    if (name == "mutex_unlock"){ return 91; }
+    if (name == "atomic_new")  { return 92; }
+    if (name == "atomic_load") { return 93; }
+    if (name == "atomic_store"){ return 94; }
+    if (name == "atomic_add")  { return 95; }
+    if (name == "atomic_cas")  { return 96; }
     return -1;
 }
 // consumes a type annotation at the cursor: primitive/custom IDENT, map<...> /

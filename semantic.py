@@ -60,6 +60,11 @@ BUILTINS: Set[str] = {
     'byte_len',                                               # ISSUES/30 (UTF-8 byte length)
     'read_bytes', 'self_exe', 'run_pyro',                     # Phase 17 (native self-hosted CLI)
     'pyro_run_capture', 'pyro_call', 'polyglot_exec',         # Phase 18 (AI .pyro & polyglot bridge)
+    # Phase 19: true OS multi-threading, channels, mutexes & lock-free atomics
+    'cpu_count', 'thread_spawn', 'thread_join',
+    'chan_new', 'chan_send', 'chan_recv', 'chan_try_recv', 'chan_close',
+    'mutex_new', 'mutex_lock', 'mutex_unlock',
+    'atomic_new', 'atomic_load', 'atomic_store', 'atomic_add', 'atomic_cas',
     'json_encode', 'json_decode',
     'http_get', 'http_post', 'sleep', 'write_bytes', 'read_file', 'args', 'http_serve',
     'schema_of', 'llm', 'tools', 'tools_json', 'tool_get', 'agent',

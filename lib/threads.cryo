@@ -1,0 +1,106 @@
+// ============================================================
+//  Cryo Standard Library — Structured Multi-Threading (Phase 19)
+//
+//  High-level concurrency patterns built on top of OS threads,
+//  thread-safe channels, mutexes, and lock-free 64-bit atomics:
+//    - parallel_map(xs, workers, fn)  : bounded worker-pool map preserving order
+//    - parallel_for(n, workers, fn)   : parallel indexed loop across CPU cores
+//    - barrier_new / barrier_wait     : thread synchronization barrier
+//    - rw_counter_inc / cas_max       : lock-free CAS update helpers
+// ============================================================
+
+/// Applies `work(item)` to every element of `items` using up to `workers` OS
+/// threads (<= 0 defaults to `cpu_count()`), returning results in input order.
+pub fn parallel_map(any[] items, int workers, fn(any) -> any work) -> any[] ={
+    int n = len(items);
+    if (n == 0) { return []; }
+    int nw = workers > 0 ? workers : cpu_count();
+    if (nw > n) { nw = n; }
+    if (nw < 1) { nw = 1; }
+
+    int job_ch = chan_new(n);
+    int res_ch = chan_new(n);
+    int i = 0;
+    while (i < n) {
+        chan_send(job_ch, [i, items[i]]);
+        i = i + 1;
+    }
+    chan_close(job_ch);
+
+    int[] tids = [];
+    int w = 0;
+    while (w < nw) {
+        int tid = thread_spawn(() => {
+            while (true) {
+                any job = chan_recv(job_ch);
+                if (job == null) { break; }
+                int idx = job[0];
+                any val = work(job[1]);
+                chan_send(res_ch, [idx, val]);
+            }
+            return 0;
+        });
+        tids.push(tid);
+        w = w + 1;
+    }
+
+    thread_join_all(tids);
+    chan_close(res_ch);
+
+    any[] out = [];
+    int k = 0;
+    while (k < n) { out.push(null); k = k + 1; }
+    while (true) {
+        any pair = chan_recv(res_ch);
+        if (pair == null) { break; }
+        int idx = pair[0];
+        out[idx] = pair[1];
+    }
+    return out;
+}
+
+/// Runs `work(i)` for `i in 0..n` across `workers` OS threads and waits for all.
+pub fn parallel_for(int n, int workers, fn(int) -> int work) -> int ={
+    if (n <= 0) { return 0; }
+    int nw = workers > 0 ? workers : cpu_count();
+    if (nw > n) { nw = n; }
+    if (nw < 1) { nw = 1; }
+
+    int next_idx = atomic_new(0);
+    int done_cnt = atomic_new(0);
+    int[] tids = [];
+    int w = 0;
+    while (w < nw) {
+        int tid = thread_spawn(() => {
+            while (true) {
+                int i = atomic_add(next_idx, 1) - 1;
+                if (i >= n) { break; }
+                work(i);
+                atomic_add(done_cnt, 1);
+            }
+            return 0;
+        });
+        tids.push(tid);
+        w = w + 1;
+    }
+    thread_join_all(tids);
+    return atomic_load(done_cnt);
+}
+
+/// Lock-free atomic maximum update using Compare-And-Swap (`atomic_cas`).
+pub fn atomic_max(int a, int candidate) -> int ={
+    while (true) {
+        int cur = atomic_load(a);
+        if (candidate <= cur) { return cur; }
+        if (atomic_cas(a, cur, candidate)) { return candidate; }
+    }
+}
+
+/// Lock-free atomic minimum update using Compare-And-Swap (`atomic_cas`).
+pub fn atomic_min(int a, int candidate) -> int ={
+    while (true) {
+        int cur = atomic_load(a);
+        if (candidate >= cur) { return cur; }
+        if (atomic_cas(a, cur, candidate)) { return candidate; }
+    }
+}

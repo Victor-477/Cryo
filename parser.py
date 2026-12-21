@@ -46,7 +46,10 @@ _BUILTIN_NAMES = {
     'or_else',                                            # 11.4 Result default
     'agent_call', 'agent_try',                            # 11.20 agent
     'input', 'json_encode', 'json_decode', 'http_get', 'http_post', 'sleep',
-    'write_bytes', 'read_bytes', 'self_exe', 'run_pyro', 'pyro_run_capture', 'pyro_call', 'polyglot_exec', 'read_file', 'args', 'http_serve', 'to_string', 'to_int', 'to_number',
+    'write_bytes', 'read_bytes', 'self_exe', 'run_pyro', 'pyro_run_capture', 'pyro_call', 'polyglot_exec',
+    'cpu_count', 'thread_spawn', 'thread_join', 'chan_new', 'chan_send', 'chan_recv', 'chan_try_recv', 'chan_close',
+    'mutex_new', 'mutex_lock', 'mutex_unlock', 'atomic_new', 'atomic_load', 'atomic_store', 'atomic_add', 'atomic_cas',
+    'read_file', 'args', 'http_serve', 'to_string', 'to_int', 'to_number',
     'true', 'false', 'null'
 }
 
@@ -3218,6 +3221,7 @@ class Parser:
             body = self._block()
         else:
             body = [Return(self._expr())]
+        body = self._lower_defers(body, ret_type=None)
         return Lambda(params, None, body, line=line)
 
     def _maybe_desugar_call(self, name, args, id_line):
@@ -3522,6 +3526,7 @@ class Parser:
         'dec_round': 2, 'dec_round_even': 2, 'dec_to_string': 2,
         'popcount': 1, 'rotl32': 2, 'rotr32': 2,
         'in_range': 3, 'lerp': 3, 'implies': 2, 'xor_bool': 2,
+        'thread_join_all': 1, 'with_lock': 2,
     }
 
     _STR_HELPERS = {
@@ -4949,6 +4954,25 @@ fn __cryo_implies(bool a, bool b) -> bool ={
         'xor_bool': ('__cryo_xor_bool', 'bool', r'''
 fn __cryo_xor_bool(bool a, bool b) -> bool ={
     return a != b;
+}
+'''),
+        # ── Phase 19: structured multi-threading helpers (0 extra natives) ──
+        'thread_join_all': ('__cryo_thread_join_all', 'any[]', r'''
+fn __cryo_thread_join_all(int[] handles) -> any[] ={
+    any[] out = [];
+    int i = 0;
+    while (i < len(handles)) {
+        out.push(thread_join(handles[i]));
+        i = i + 1;
+    }
+    return out;
+}
+'''),
+        'with_lock': ('__cryo_with_lock', 'any', r'''
+fn __cryo_with_lock(int m, fn() -> any work) -> any ={
+    mutex_lock(m);
+    defer mutex_unlock(m);
+    return work();
 }
 '''),
     }
