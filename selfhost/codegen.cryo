@@ -271,6 +271,9 @@ fn nativeId(string name) -> int ={
     if (name == "append_file") { return 72; }
     if (name == "typeof")      { return 73; }
     if (name == "byte_len")    { return 74; }
+    if (name == "read_bytes")  { return 75; }
+    if (name == "self_exe")    { return 76; }
+    if (name == "run_pyro")    { return 77; }
     return -1;
 }
 // consumes a type annotation at the cursor: primitive/custom IDENT, map<...> /

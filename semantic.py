@@ -58,6 +58,7 @@ BUILTINS: Set[str] = {
     'sha256', 'hmac_sha256', 'random_token', 'append_file',   # Phase 16 / B2-B3
     'typeof',                                                 # Phase 16 / B5
     'byte_len',                                               # ISSUES/30 (UTF-8 byte length)
+    'read_bytes', 'self_exe', 'run_pyro',                     # Phase 17 (native self-hosted CLI)
     'json_encode', 'json_decode',
     'http_get', 'http_post', 'sleep', 'write_bytes', 'read_file', 'args', 'http_serve',
     'schema_of', 'llm', 'tools', 'tools_json', 'tool_get', 'agent',
@@ -107,7 +108,7 @@ class _Scope:
 # runtime gates in pyro_runtime.c / main.go; a builtin missing from here would
 # be checked at runtime but not at compile time, which is the wrong way round.
 GATED_BUILTINS = {
-    'read_file': 'read',
+    'read_file': 'read', 'read_bytes': 'read', 'run_pyro': 'read',
     'write_bytes': 'write', 'write_file': 'write',
     'write_file_atomic': 'write', 'make_dir': 'write', 'delete_file': 'write',
     'http_get': 'net', 'http_post': 'net',

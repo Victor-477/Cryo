@@ -78,6 +78,7 @@ fn isBuiltin(string n) -> bool ={
     if (n == "asset" || n == "asset_names") { return true; }
     if (n == "sha256" || n == "hmac_sha256" || n == "random_token" || n == "append_file") { return true; }
     if (n == "typeof" || n == "byte_len") { return true; }
+    if (n == "read_bytes" || n == "self_exe" || n == "run_pyro") { return true; }
     if (n == "json_encode" || n == "json_decode") { return true; }
     if (n == "http_get" || n == "http_post" || n == "sleep") { return true; }
     if (n == "write_bytes" || n == "read_file" || n == "args" || n == "http_serve") { return true; }

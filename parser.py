@@ -46,7 +46,7 @@ _BUILTIN_NAMES = {
     'or_else',                                            # 11.4 Result default
     'agent_call', 'agent_try',                            # 11.20 agent
     'input', 'json_encode', 'json_decode', 'http_get', 'http_post', 'sleep',
-    'write_bytes', 'read_file', 'args', 'http_serve', 'to_string', 'to_int', 'to_number',
+    'write_bytes', 'read_bytes', 'self_exe', 'run_pyro', 'read_file', 'args', 'http_serve', 'to_string', 'to_int', 'to_number',
     'true', 'false', 'null'
 }
 
