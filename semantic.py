@@ -59,6 +59,7 @@ BUILTINS: Set[str] = {
     'typeof',                                                 # Phase 16 / B5
     'byte_len',                                               # ISSUES/30 (UTF-8 byte length)
     'read_bytes', 'self_exe', 'run_pyro',                     # Phase 17 (native self-hosted CLI)
+    'pyro_run_capture', 'pyro_call', 'polyglot_exec',         # Phase 18 (AI .pyro & polyglot bridge)
     'json_encode', 'json_decode',
     'http_get', 'http_post', 'sleep', 'write_bytes', 'read_file', 'args', 'http_serve',
     'schema_of', 'llm', 'tools', 'tools_json', 'tool_get', 'agent',
@@ -109,11 +110,12 @@ class _Scope:
 # be checked at runtime but not at compile time, which is the wrong way round.
 GATED_BUILTINS = {
     'read_file': 'read', 'read_bytes': 'read', 'run_pyro': 'read',
+    'pyro_run_capture': 'read', 'pyro_call': 'read',
     'write_bytes': 'write', 'write_file': 'write',
     'write_file_atomic': 'write', 'make_dir': 'write', 'delete_file': 'write',
     'http_get': 'net', 'http_post': 'net',
     'http_serve': 'net', 'http_listen': 'net',
-    'exec': 'exec',
+    'exec': 'exec', 'polyglot_exec': 'exec',
     'env': 'env',
 }
 
