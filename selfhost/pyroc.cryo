@@ -10,6 +10,9 @@
 //    bundle <file.cryo|.pyro> [-o out.exe]  Emit standalone native executable
 //    check <file.cryo>                Lex & semantic check without emitting
 //    dis <file.cryo|.pyro>            Disassemble .pyro bytecode
+//    inspect <file.pyro> [--json]     AI-ready inspection of .pyro binary
+//    audit <file.pyro>                Security capability audit of .pyro binary
+//    call <file.pyro> <fn> [args...]  Call an exported function in a .pyro
 //    tokens <file.cryo>               Dump lexer token stream
 //    test <file.cryo>                 Discover & run `test fn` declarations
 //    version                          Print native toolchain version
@@ -492,6 +495,203 @@ fn runTestFile(string path) -> int ={
     return rc;
 }
 
+// ── Native AI Inspection, Audit & Function Call on .pyro ─────
+
+fn nativeNameById(int nid) -> string ={
+    if (nid == 24) { return "http_get"; }
+    if (nid == 25) { return "http_post"; }
+    if (nid == 27) { return "write_bytes"; }
+    if (nid == 28) { return "read_file"; }
+    if (nid == 30) { return "http_serve"; }
+    if (nid == 52) { return "http_listen"; }
+    if (nid == 53) { return "http_accept"; }
+    if (nid == 54) { return "http_respond"; }
+    if (nid == 58) { return "make_dir"; }
+    if (nid == 59) { return "delete_file"; }
+    if (nid == 61) { return "write_file"; }
+    if (nid == 62) { return "env"; }
+    if (nid == 63) { return "exec"; }
+    if (nid == 64) { return "write_file_atomic"; }
+    if (nid == 72) { return "append_file"; }
+    if (nid == 75) { return "read_bytes"; }
+    if (nid == 76) { return "self_exe"; }
+    if (nid == 77) { return "run_pyro"; }
+    if (nid == 78) { return "pyro_run_capture"; }
+    if (nid == 79) { return "pyro_call"; }
+    if (nid == 80) { return "polyglot_exec"; }
+    return "native_" + to_string(nid);
+}
+
+fn nativeCapById(int nid) -> string ={
+    if (nid == 28 || nid == 75) { return "fs.read"; }
+    if (nid == 27 || nid == 58 || nid == 59 || nid == 61 || nid == 64 || nid == 72) { return "fs.write"; }
+    if (nid == 24 || nid == 25 || nid == 30 || nid == 52 || nid == 53 || nid == 54) { return "net"; }
+    if (nid == 63) { return "exec"; }
+    if (nid == 62) { return "env"; }
+    if (nid == 77 || nid == 78 || nid == 79) { return "vm.nest"; }
+    if (nid == 80) { return "polyglot"; }
+    return "";
+}
+
+fn pushUniqueStr(string[] xs, string v) -> void ={
+    if (!strInList(xs, v)) { xs.push(v); }
+}
+
+fn inspectOrAuditPyro(string pyroPath, bool auditOnly, bool asJson) -> void ={
+    int[] b = read_bytes(pyroPath);
+    if (len(b) < 8 || b[0] != 80 || b[1] != 89 || b[2] != 82 || b[3] != 79) {
+        throw("[cryoc_native] invalid .pyro file: " + pyroPath);
+    }
+    int ver = b[4];
+    int flags = b[5];
+    bool isEnc = (flags & 1) != 0;
+    bool hasDbg = (flags & 2) != 0;
+    bool isSb = (flags & 4) != 0;
+    bool isSigned = (flags & 32) != 0;
+
+    int pos = 6;
+    int nconsts = rdU16Le(b, pos);
+    pos = pos + 2;
+    string[] cdisp = [];
+    int ci = 0;
+    while (ci < nconsts) {
+        int tag = b[pos];
+        pos = pos + 1;
+        if (tag == 1) { cdisp.push(to_string(rdI64Le(b, pos))); pos = pos + 8; }
+        else if (tag == 2) { cdisp.push("<float>"); pos = pos + 8; }
+        else if (tag == 3) {
+            int slen = 0;
+            if (ver >= 3) { slen = rdU32Le(b, pos); pos = pos + 4; }
+            else { slen = rdU16Le(b, pos); pos = pos + 2; }
+            string s = "";
+            int show = slen;
+            if (show > 64) { show = 64; }
+            int si = 0;
+            while (si < show) { s = s + byteToAscii(b[pos + si]); si = si + 1; }
+            pos = pos + slen;
+            cdisp.push(s);
+        } else if (tag == 4) {
+            cdisp.push(b[pos] != 0 ? "true" : "false");
+            pos = pos + 1;
+        }
+        ci = ci + 1;
+    }
+
+    int nfuncs = rdU16Le(b, pos);
+    pos = pos + 2;
+    string[] fnames = [];
+    int[] farities = [];
+    int fi = 0;
+    while (fi < nfuncs) {
+        int nameIdx = rdU16Le(b, pos);
+        int nparams = b[pos + 6];
+        pos = pos + 9;
+        string fnLabel = nameIdx < len(cdisp) ? cdisp[nameIdx] : ("#" + to_string(nameIdx));
+        fnames.push(fnLabel);
+        farities.push(nparams);
+        fi = fi + 1;
+    }
+
+    int entryFn = rdU16Le(b, pos);
+    pos = pos + 2;
+    int codeLen = rdU32Le(b, pos);
+    pos = pos + 4;
+    int[] code = slice(b, pos, pos + codeLen);
+    if (isEnc) {
+        int key = 90;
+        int di = 0;
+        while (di < len(code)) {
+            int dec = code[di] ^ key;
+            code[di] = dec;
+            key = (key * 31 + 7 + dec) & 255;
+            di = di + 1;
+        }
+    }
+
+    string[] natives = [];
+    string[] caps = [];
+    int pc = 0;
+    while (pc < len(code)) {
+        int op = code[pc];
+        pc = pc + 1;
+        if (op == 1 || op == 6 || op == 7 || op == 66 || op == 96 || op == 97 || op == 118 || op == 119) { pc = pc + 2; }
+        else if (op == 48 || op == 49 || op == 50) { pc = pc + 4; }
+        else if (op == 64 || op == 68) { pc = pc + 3; }
+        else if (op == 67) { pc = pc + 1; }
+        else if (op == 112) {
+            int nid = code[pc];
+            pc = pc + 2;
+            pushUniqueStr(natives, nativeNameById(nid));
+            string cap = nativeCapById(nid);
+            if (cap != "") { pushUniqueStr(caps, cap); }
+        } else if (op == 113) { pc = pc + 6; }
+    }
+
+    bool hasHigh = strInList(caps, "exec") || strInList(caps, "polyglot") || strInList(caps, "fs.write") || strInList(caps, "net");
+    string risk = "low";
+    if (hasHigh && !isSb) { risk = "high"; }
+    else if (hasHigh || len(caps) > 0) { risk = "medium"; }
+
+    if (asJson) {
+        map<string, any> out = {
+            "path": pyroPath,
+            "version": ver,
+            "size_bytes": len(b),
+            "code_size": codeLen,
+            "entry_fn": entryFn,
+            "sandboxed": isSb,
+            "signed": isSigned,
+            "has_debug": hasDbg,
+            "risk_level": risk,
+            "functions": fnames,
+            "natives_used": natives,
+            "capabilities": caps
+        };
+        print(json_encode(out));
+        return;
+    }
+
+    if (auditOnly) {
+        print("=== PYRO SECURITY AUDIT (" + pyroPath + ") ===");
+        print("risk_level   : " + risk);
+        print("sandboxed    : " + to_string(isSb));
+        print("signed       : " + to_string(isSigned));
+        print("capabilities : " + (len(caps) > 0 ? join(caps, ", ") : "none (pure)"));
+        print("natives_used : " + (len(natives) > 0 ? join(natives, ", ") : "none"));
+        return;
+    }
+
+    print("=== PYRO INSPECT (" + pyroPath + ") ===");
+    print("version=" + to_string(ver) + " size=" + to_string(len(b)) + "B code=" + to_string(codeLen) + "B risk=" + risk);
+    print("flags: encoded=" + to_string(isEnc) + " debug=" + to_string(hasDbg) + " sandbox=" + to_string(isSb) + " signed=" + to_string(isSigned));
+    print("functions (" + to_string(len(fnames)) + "):");
+    int j = 0;
+    while (j < len(fnames)) {
+        print("  - " + fnames[j] + "(" + to_string(farities[j]) + " args)");
+        j = j + 1;
+    }
+    print("capabilities: " + (len(caps) > 0 ? join(caps, ", ") : "none (pure)"));
+}
+
+fn parseCliArgVal(string raw) -> any ={
+    if (raw == "true")  { return true; }
+    if (raw == "false") { return false; }
+    if (raw == "null")  { return null; }
+    // Check if integer literal (optional leading '-')
+    int start = 0;
+    if (len(raw) > 1 && raw[0] == "-") { start = 1; }
+    if (len(raw) > start) {
+        bool allDig = true;
+        int i = start;
+        while (i < len(raw)) {
+            if (!isDigit(raw[i])) { allDig = false; break; }
+            i = i + 1;
+        }
+        if (allDig) { return to_int(raw); }
+    }
+    return raw;
+}
+
 // ── CLI Help & Dispatch ──────────────────────────────────────
 
 fn printUsage() -> void ={
@@ -504,6 +704,9 @@ fn printUsage() -> void ={
     print("                                                Build standalone native executable");
     print("  cryoc_native check <file.cryo>                Run lexer + semantic analysis");
     print("  cryoc_native dis <file.cryo|.pyro>            Disassemble .pyro bytecode");
+    print("  cryoc_native inspect <file.pyro> [--json]     AI-ready inspection of .pyro binary");
+    print("  cryoc_native audit <file.pyro>                Security capability audit of .pyro");
+    print("  cryoc_native call <file.pyro> <fn> [args...]  Call an exported function in .pyro");
     print("  cryoc_native tokens <file.cryo>               Print lexer tokens");
     print("  cryoc_native test <file.cryo>                 Run `test fn` declarations");
     print("  cryoc_native version                          Show toolchain version");
@@ -655,6 +858,41 @@ fn mainCli() -> void ={
         if (!cok) { throw("[cryoc_native] compile failed for " + inPath); }
         disassemblePyro(tmpPyro);
         delete_file(tmpPyro);
+        return;
+    }
+
+    if (cmd == "inspect") {
+        if (len(a) < 2) { throw("usage: cryoc_native inspect <file.pyro> [--json]"); }
+        bool asJson = len(a) >= 3 && a[2] == "--json";
+        inspectOrAuditPyro(a[1], false, asJson);
+        return;
+    }
+
+    if (cmd == "audit") {
+        if (len(a) < 2) { throw("usage: cryoc_native audit <file.pyro> [--json]"); }
+        bool asJson = len(a) >= 3 && a[2] == "--json";
+        inspectOrAuditPyro(a[1], true, asJson);
+        return;
+    }
+
+    if (cmd == "call") {
+        if (len(a) < 3) { throw("usage: cryoc_native call <file.pyro> <fn_name> [args...]"); }
+        string pyroPath = a[1];
+        string fnName = a[2];
+        any[] callArgs = [];
+        int i = 3;
+        while (i < len(a)) {
+            callArgs.push(parseCliArgVal(a[i]));
+            i = i + 1;
+        }
+        map<string, any> res = pyro_call(pyroPath, fnName, callArgs, false);
+        if (!res["ok"]) {
+            throw("[cryoc_native] call failed: " + to_string(res["error"]));
+        }
+        if (len(res["stdout"]) > 0) {
+            print(trim(res["stdout"]));
+        }
+        print(to_string(res["result"]));
         return;
     }
 

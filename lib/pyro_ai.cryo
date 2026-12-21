@@ -1,0 +1,469 @@
+// ============================================================
+//  Cryo Standard Library — AI .pyro Introspection, Audit & Execution
+//
+//  Enables AI agents and Cryo programs to read, inspect, audit,
+//  disassemble, expose as LLM tools, and safely execute `.pyro`
+//  bytecode binaries in-process on the Pyro VM.
+//
+//  Usage:
+//      import "lib/pyro_ai.cryo"
+//      map<string, any> info  = pyro_inspect("plugin.pyro");
+//      map<string, any> audit = pyro_audit("plugin.pyro");
+//      string tools_json      = pyro_to_tools_json("plugin.pyro");
+//      map<string, any> res   = pyro_ai_safe_call("plugin.pyro", "add", [2, 3]);
+// ============================================================
+
+fn _pa_u16(int[] b, int off) -> int ={
+    return (b[off] & 255) | ((b[off + 1] & 255) << 8);
+}
+
+fn _pa_u32(int[] b, int off) -> int ={
+    return (b[off] & 255)
+         | ((b[off + 1] & 255) << 8)
+         | ((b[off + 2] & 255) << 16)
+         | ((b[off + 3] & 255) << 24);
+}
+
+fn _pa_i32(int[] b, int off) -> int ={
+    int u = _pa_u32(b, off);
+    if (u >= 2147483648) { return u - 4294967296; }
+    return u;
+}
+
+fn _pa_i64(int[] b, int off) -> int ={
+    int v = 0;
+    int i = 7;
+    while (i >= 0) {
+        v = (v << 8) | (b[off + i] & 255);
+        i = i - 1;
+    }
+    return v;
+}
+
+fn _pa_ascii(int c) -> string ={
+    if (c == 9)  { return "\t"; }
+    if (c == 10) { return "\n"; }
+    if (c == 13) { return "\r"; }
+    string tbl = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    if (c >= 32 && c <= 126) { return substr(tbl, c - 32, 1); }
+    return "?";
+}
+
+fn _pa_read_str(int[] b, int off, int n) -> string ={
+    string out = "";
+    int i = 0;
+    while (i < n) {
+        out = out + _pa_ascii(b[off + i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _pa_push_unique(string[] xs, string v) -> void ={
+    int i = 0;
+    while (i < len(xs)) {
+        if (xs[i] == v) { return; }
+        i = i + 1;
+    }
+    xs.push(v);
+}
+
+/// Maps a Pyro VM native ID (0..80) to its canonical builtin name.
+pub fn pyro_native_name(int nid) -> string ={
+    return match nid {
+        0 => "sqrt", 1 => "pow", 2 => "abs", 3 => "min", 4 => "max",
+        5 => "floor", 6 => "ceil", 7 => "round",
+        8 => "to_string", 9 => "to_int", 10 => "to_number", 11 => "remove",
+        12 => "upper", 13 => "lower", 14 => "trim", 15 => "contains",
+        16 => "find", 17 => "replace", 18 => "substr", 19 => "split", 20 => "join",
+        21 => "input", 22 => "json_encode", 23 => "json_decode",
+        24 => "http_get", 25 => "http_post", 26 => "sleep",
+        27 => "write_bytes", 28 => "read_file", 29 => "args", 30 => "http_serve",
+        31 => "clamp", 32 => "sign", 33 => "gcd", 34 => "hypot",
+        35 => "starts_with", 36 => "ends_with", 37 => "repeat",
+        38 => "sort", 39 => "reverse", 40 => "slice", 41 => "index_of",
+        42 => "pad_start", 43 => "pad_end", 44 => "concat", 45 => "count", 46 => "sum",
+        47 => "now_ms", 48 => "monotonic_ms", 49 => "random", 50 => "random_int", 51 => "seed",
+        52 => "http_listen", 53 => "http_accept", 54 => "http_respond",
+        55 => "file_exists", 56 => "is_dir", 57 => "list_dir",
+        58 => "make_dir", 59 => "delete_file", 60 => "file_size",
+        61 => "write_file", 62 => "env", 63 => "exec",
+        64 => "write_file_atomic", 65 => "url_decode", 66 => "url_encode",
+        67 => "asset", 68 => "asset_names",
+        69 => "sha256", 70 => "hmac_sha256", 71 => "random_token", 72 => "append_file",
+        73 => "typeof", 74 => "byte_len",
+        75 => "read_bytes", 76 => "self_exe", 77 => "run_pyro",
+        78 => "pyro_run_capture", 79 => "pyro_call", 80 => "polyglot_exec",
+        _ => "native_" + to_string(nid)
+    };
+}
+
+/// Maps a Pyro VM native ID to its security capability category ("" if pure).
+pub fn pyro_native_capability(int nid) -> string ={
+    return match nid {
+        28 | 75 => "fs.read",
+        27 | 58 | 59 | 61 | 64 | 72 => "fs.write",
+        24 | 25 | 30 | 52 | 53 | 54 => "net",
+        63 => "exec",
+        62 => "env",
+        77 | 78 | 79 => "vm.nest",
+        80 => "polyglot",
+        _ => ""
+    };
+}
+
+fn _pa_op_name(int op) -> string ={
+    return match op {
+        0 => "HALT", 1 => "CONST", 2 => "TRUE", 3 => "FALSE", 4 => "NULL",
+        5 => "POP", 6 => "LOAD", 7 => "STORE",
+        16 => "ADD", 17 => "SUB", 18 => "MUL", 19 => "DIV", 20 => "MOD", 21 => "NEG",
+        22 => "BAND", 23 => "BOR", 24 => "BXOR", 25 => "SHL", 26 => "SHR", 27 => "BNOT",
+        32 => "EQ", 33 => "NE", 34 => "LT", 35 => "GT", 36 => "LE", 37 => "GE", 38 => "NOT",
+        48 => "JMP", 49 => "JMPF", 50 => "JMPT",
+        64 => "CALL", 65 => "RET", 66 => "PUSHFN", 67 => "CALL_VALUE", 68 => "CLOSURE",
+        80 => "PRINT", 81 => "ASSERT", 82 => "PRINTLN",
+        96 => "NEWARR", 97 => "NEWMAP", 98 => "INDEX", 99 => "SETIDX",
+        100 => "LEN", 101 => "APPEND", 102 => "HAS", 103 => "KEYS",
+        112 => "NATIVE", 113 => "TRYPUSH", 114 => "TRYPOP", 115 => "THROW",
+        116 => "COALESCE", 117 => "UNWRAP", 118 => "GETGLOBAL", 119 => "SETGLOBAL",
+        120 => "SPAWN", 121 => "AWAIT",
+        _ => "OP_" + to_string(op)
+    };
+}
+
+/// Parses a `.pyro` binary artifact into a rich structured map for AI inspection.
+pub fn pyro_inspect(string path) -> map<string, any> ={
+    int[] b = read_bytes(path);
+    int total = len(b);
+    if (total < 8 || b[0] != 80 || b[1] != 89 || b[2] != 82 || b[3] != 79) {
+        return {
+            "valid": false,
+            "path": path,
+            "error": "invalid or unreadable .pyro header"
+        };
+    }
+    int ver = b[4];
+    int flags = b[5];
+    bool is_encoded = (flags & 1) != 0;
+    bool has_debug  = (flags & 2) != 0;
+    bool is_sandbox = (flags & 4) != 0;
+    bool has_assets = (flags & 8) != 0;
+    bool has_perms  = (flags & 16) != 0;
+    bool is_signed  = (flags & 32) != 0;
+
+    int pos = 6;
+    int nconsts = _pa_u16(b, pos);
+    pos = pos + 2;
+    string[] consts = [];
+    int ci = 0;
+    while (ci < nconsts) {
+        int tag = b[pos];
+        pos = pos + 1;
+        if (tag == 1) {
+            consts.push(to_string(_pa_i64(b, pos)));
+            pos = pos + 8;
+        } else if (tag == 2) {
+            consts.push("<float>");
+            pos = pos + 8;
+        } else if (tag == 3) {
+            int slen = ver >= 3 ? _pa_u32(b, pos) : _pa_u16(b, pos);
+            pos = pos + (ver >= 3 ? 4 : 2);
+            int show = slen > 120 ? 120 : slen;
+            consts.push(_pa_read_str(b, pos, show));
+            pos = pos + slen;
+        } else if (tag == 4) {
+            consts.push(b[pos] != 0 ? "true" : "false");
+            pos = pos + 1;
+        } else {
+            return {
+                "valid": false,
+                "path": path,
+                "error": "unknown constant tag " + to_string(tag)
+            };
+        }
+        ci = ci + 1;
+    }
+
+    int nfuncs = _pa_u16(b, pos);
+    pos = pos + 2;
+    any[] funcs = [];
+    string[] fnames = [];
+    int fi = 0;
+    while (fi < nfuncs) {
+        int nameIdx = _pa_u16(b, pos);
+        int entry   = _pa_u32(b, pos + 2);
+        int nparams = b[pos + 6];
+        int nlocals = _pa_u16(b, pos + 7);
+        pos = pos + 9;
+        string fnName = nameIdx < len(consts) ? consts[nameIdx] : ("#" + to_string(nameIdx));
+        fnames.push(fnName);
+        funcs.push({
+            "index": fi,
+            "name": fnName,
+            "entry": entry,
+            "nparams": nparams,
+            "nlocals": nlocals
+        });
+        fi = fi + 1;
+    }
+
+    int entryFn = _pa_u16(b, pos);
+    pos = pos + 2;
+    int codeLen = _pa_u32(b, pos);
+    pos = pos + 4;
+    int[] code = slice(b, pos, pos + codeLen);
+    pos = pos + codeLen;
+
+    if (is_encoded) {
+        int key = 90;
+        int di = 0;
+        while (di < len(code)) {
+            int dec = code[di] ^ key;
+            code[di] = dec;
+            key = (key * 31 + 7 + dec) & 255;
+            di = di + 1;
+        }
+    }
+
+    // Parse optional trailing sections (debug -> assets -> permissions)
+    int debug_entries = 0;
+    if (has_debug && pos + 4 <= total) {
+        debug_entries = _pa_u32(b, pos);
+        pos = pos + 4 + debug_entries * 8;
+    }
+    string[] asset_list = [];
+    if (has_assets && pos + 4 <= total) {
+        int nassets = _pa_u32(b, pos);
+        pos = pos + 4;
+        int ai = 0;
+        while (ai < nassets && pos + 4 <= total) {
+            int nl = _pa_u32(b, pos);
+            pos = pos + 4;
+            string aname = _pa_read_str(b, pos, nl);
+            pos = pos + nl;
+            int dl = _pa_u32(b, pos);
+            pos = pos + 4 + dl;
+            asset_list.push(aname);
+            ai = ai + 1;
+        }
+    }
+    string perms_str = "";
+    if (has_perms && pos + 4 <= total) {
+        int plen = _pa_u32(b, pos);
+        pos = pos + 4;
+        if (pos + plen <= total) {
+            perms_str = _pa_read_str(b, pos, plen);
+            pos = pos + plen;
+        }
+    }
+
+    // Scan bytecode: decode instructions, natives used, and capability categories
+    string[] natives_used = [];
+    string[] caps = [];
+    string[] disasm = [];
+    int pc = 0;
+    while (pc < len(code)) {
+        int at = pc;
+        int op = code[pc];
+        pc = pc + 1;
+        string nm = _pa_op_name(op);
+        string operand = "";
+        if (op == 1 || op == 6 || op == 7 || op == 66 || op == 96 || op == 97 || op == 118 || op == 119) {
+            int u = _pa_u16(code, pc);
+            pc = pc + 2;
+            operand = to_string(u);
+            if (op == 1 && u < len(consts)) { operand = operand + " (" + consts[u] + ")"; }
+            if (op == 66 && u < len(fnames)) { operand = operand + " (" + fnames[u] + ")"; }
+        } else if (op == 48 || op == 49 || op == 50) {
+            int rel = _pa_i32(code, pc);
+            pc = pc + 4;
+            operand = "@" + to_string(pc + rel);
+        } else if (op == 64 || op == 68) {
+            int idx = _pa_u16(code, pc);
+            int argc = code[pc + 2];
+            pc = pc + 3;
+            string fl = idx < len(fnames) ? fnames[idx] : ("#" + to_string(idx));
+            operand = fl + " argc=" + to_string(argc);
+        } else if (op == 67) {
+            int argc = code[pc];
+            pc = pc + 1;
+            operand = "argc=" + to_string(argc);
+        } else if (op == 112) {
+            int nid = code[pc];
+            int argc = code[pc + 1];
+            pc = pc + 2;
+            string nname = pyro_native_name(nid);
+            _pa_push_unique(natives_used, nname);
+            string cap = pyro_native_capability(nid);
+            if (cap != "") { _pa_push_unique(caps, cap); }
+            operand = nname + " (id=" + to_string(nid) + ", argc=" + to_string(argc) + ")";
+        } else if (op == 113) {
+            int rel = _pa_i32(code, pc);
+            int slot = _pa_u16(code, pc + 4);
+            pc = pc + 6;
+            operand = "catch=@" + to_string(pc + rel) + " slot=" + to_string(slot);
+        }
+        disasm.push(to_string(at) + ": " + nm + (operand != "" ? (" " + operand) : ""));
+    }
+
+    return {
+        "valid": true,
+        "path": path,
+        "size_bytes": total,
+        "version": ver,
+        "flags": {
+            "encoded": is_encoded,
+            "has_debug": has_debug,
+            "sandbox": is_sandbox,
+            "has_assets": has_assets,
+            "has_permissions": has_perms,
+            "signed": is_signed
+        },
+        "constants": consts,
+        "functions": funcs,
+        "entry_fn": entryFn,
+        "code_size": codeLen,
+        "debug_entries": debug_entries,
+        "assets": asset_list,
+        "permissions": perms_str,
+        "natives_used": natives_used,
+        "capabilities": caps,
+        "disassembly": disasm
+    };
+}
+
+/// Audits a `.pyro` binary's security posture and capability footprint for AI decision-making.
+pub fn pyro_audit(string path) -> map<string, any> ={
+    map<string, any> info = pyro_inspect(path);
+    if (!info["valid"]) {
+        return {
+            "valid": false,
+            "risk_level": "high",
+            "safe_unsandboxed": false,
+            "findings": ["invalid .pyro file: " + to_string(info["error"])]
+        };
+    }
+    map<string, any> fl = info["flags"];
+    bool is_sandbox = fl["sandbox"];
+    bool is_signed  = fl["signed"];
+    string[] caps = info["capabilities"];
+    string[] natives = info["natives_used"];
+    string[] findings = [];
+
+    bool has_high = false;
+    bool has_med  = false;
+    int i = 0;
+    while (i < len(caps)) {
+        string c = caps[i];
+        if (c == "exec" || c == "polyglot" || c == "fs.write" || c == "net") {
+            has_high = true;
+            findings.push("uses privileged capability `" + c + "`");
+        } else {
+            has_med = true;
+            findings.push("uses capability `" + c + "`");
+        }
+        i = i + 1;
+    }
+    if (!is_sandbox && (has_high || has_med)) {
+        findings.push("artifact is NOT compiled with --sandbox; pass force_sandbox=true when executing");
+    }
+    if (!is_signed) {
+        findings.push("artifact is unsigned (no HMAC-SHA256 trailer)");
+    }
+
+    string risk = "low";
+    if (has_high && !is_sandbox) { risk = "high"; }
+    else if (has_high || has_med) { risk = "medium"; }
+
+    return {
+        "valid": true,
+        "path": path,
+        "risk_level": risk,
+        "safe_unsandboxed": risk == "low",
+        "sandboxed": is_sandbox,
+        "signed": is_signed,
+        "capabilities": caps,
+        "natives_used": natives,
+        "permissions": info["permissions"],
+        "findings": findings
+    };
+}
+
+/// Produces a compact JSON manifest of a `.pyro` file optimized for LLM context windows.
+pub fn pyro_ai_manifest(string path) -> string ={
+    map<string, any> info  = pyro_inspect(path);
+    map<string, any> audit = pyro_audit(path);
+    if (!info["valid"]) { return json_encode(info); }
+    any[] fns = info["functions"];
+    any[] exported = [];
+    int i = 0;
+    while (i < len(fns)) {
+        map<string, any> f = fns[i];
+        string nm = f["name"];
+        if (nm != "<entry>" && nm != "main" && !starts_with(nm, "__cryo_")) {
+            exported.push({ "name": nm, "nparams": f["nparams"] });
+        }
+        i = i + 1;
+    }
+    return json_encode({
+        "path": path,
+        "version": info["version"],
+        "size_bytes": info["size_bytes"],
+        "code_size": info["code_size"],
+        "risk_level": audit["risk_level"],
+        "capabilities": audit["capabilities"],
+        "natives_used": audit["natives_used"],
+        "assets": info["assets"],
+        "permissions": info["permissions"],
+        "exported_functions": exported,
+        "findings": audit["findings"]
+    });
+}
+
+/// Generates OpenAI/Anthropic-compatible JSON tool definitions for every exported function in a `.pyro` file.
+pub fn pyro_to_tools_json(string path) -> string ={
+    map<string, any> info = pyro_inspect(path);
+    if (!info["valid"]) { return "[]"; }
+    any[] fns = info["functions"];
+    any[] tools = [];
+    int i = 0;
+    while (i < len(fns)) {
+        map<string, any> f = fns[i];
+        string nm = f["name"];
+        if (nm != "<entry>" && nm != "main" && !starts_with(nm, "__cryo_")) {
+            int np = f["nparams"];
+            map<string, any> props = {};
+            string[] req = [];
+            int p = 0;
+            while (p < np) {
+                string pn = "arg" + to_string(p);
+                props[pn] = { "description": "argument " + to_string(p) };
+                req.push(pn);
+                p = p + 1;
+            }
+            tools.push({
+                "type": "function",
+                "function": {
+                    "name": nm,
+                    "description": "Exported Pyro bytecode function `" + nm + "` (" + to_string(np) + " arg(s)) from " + path,
+                    "parameters": {
+                        "type": "object",
+                        "properties": props,
+                        "required": req
+                    }
+                }
+            });
+        }
+        i = i + 1;
+    }
+    return json_encode(tools);
+}
+
+/// Audits and invokes an exported function inside a `.pyro` file under forced sandbox mode.
+pub fn pyro_ai_safe_call(string path, string fn_name, any[] fn_args) -> map<string, any> ={
+    map<string, any> audit = pyro_audit(path);
+    map<string, any> res   = pyro_call(path, fn_name, fn_args, true);
+    res["audit_risk"] = audit["risk_level"];
+    res["capabilities"] = audit["capabilities"];
+    return res;
+}

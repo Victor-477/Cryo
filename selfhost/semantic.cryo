@@ -227,6 +227,7 @@ fn analyze(string[] tt, string[] tv, string[] errs) -> bool ={
     string[] fnNames = [];
     int[] fnArity = [];
     string[] typeNames = [];
+    typeNames.push("any");
     string[] members = [];
     string[] structFields = [];
     scanDecls(tt, tv, fnNames, fnArity, typeNames, members, structFields);
