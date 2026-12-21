@@ -60,6 +60,7 @@ fn kw(string s) -> string ={
     if (s == "try")      { return "TRY"; }
     if (s == "catch")    { return "CATCH"; }
     if (s == "finally")  { return "FINALLY"; }
+    if (s == "defer")    { return "DEFER"; }
     if (s == "break")    { return "BREAK"; }
     if (s == "continue") { return "CONTINUE"; }
     if (s == "switch")   { return "SWITCH"; }
@@ -262,6 +263,7 @@ fn lex(string src, string[] tt, string[] tv) -> void ={
         if (c == "&" && d == "&") { pushTok(tt, tv, "AND", "&&");         i = i + 2; continue; }
         if (c == "|" && d == "|") { pushTok(tt, tv, "OR", "||");          i = i + 2; continue; }
         if (c == "?" && d == "?") { pushTok(tt, tv, "NULL_COAL", "??");   i = i + 2; continue; }
+        if (c == "?" && d == ".") { pushTok(tt, tv, "QUESTION_DOT", "?."); i = i + 2; continue; }
         if (c == "+" && d == "+") { pushTok(tt, tv, "PLUS_PLUS", "++");   i = i + 2; continue; }
         if (c == "-" && d == "-") { pushTok(tt, tv, "MINUS_MINUS", "--"); i = i + 2; continue; }
         if (c == "+" && d == "=") { pushTok(tt, tv, "PLUS_ASSIGN", "+=");    i = i + 2; continue; }

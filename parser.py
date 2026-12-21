@@ -100,6 +100,13 @@ def _extract_identifiers(node, found):
             _extract_identifiers(fval, found)
 
 
+class _DeferMarker(Node):
+    """Internal parser-only marker lowered out before parse() returns."""
+    def __init__(self, body, line=0):
+        self.body = body
+        self.line = line
+
+
 class ParseError(Exception):
     pass
 
@@ -580,9 +587,138 @@ class Parser:
             raise ParseErrors(self._errors, self._truncated)
         if self.synthetic_fns:
             stmts.extend(self.synthetic_fns)
+        stmts = self._lower_defers(stmts, ret_type=None)
         if self._fn_defaults:
             self._expand_default_args(stmts)
         return Program(stmts)
+
+    def _lower_defers(self, stmts, ret_type=None, inherited=None, loop_defers=None):
+        """Lower lexical `defer` statements into LIFO cleanup at block exit,
+        early `return`, and loop `break`/`continue` across all backends."""
+        import copy
+        inherited = list(inherited or [])
+        in_loop = loop_defers is not None
+        loop_defers = list(loop_defers) if in_loop else []
+        local_defers = []
+        out = []
+
+        def _all_defers():
+            return list(reversed(local_defers)) + list(reversed(inherited))
+
+        def _active_loop_defers():
+            return list(reversed(local_defers)) + list(reversed(loop_defers))
+
+        def _emit_cleanup(blocks):
+            res = []
+            for blk in blocks:
+                res.extend(copy.deepcopy(blk))
+            return res
+
+        for s in stmts:
+            if isinstance(s, _DeferMarker):
+                local_defers.append(s.body)
+                continue
+            active = inherited + local_defers
+            cur_loop = (loop_defers + local_defers) if in_loop else None
+            if isinstance(s, Return):
+                if active:
+                    if s.value is not None:
+                        rt = ret_type if ret_type and ret_type != 'void' else 'any'
+                        tmp = f"__defer_ret_{self._gen_id()}"
+                        out.append(VarDecl(rt, tmp, s.value))
+                        out.extend(_emit_cleanup(_all_defers()))
+                        out.append(Return(Identifier(tmp)))
+                    else:
+                        out.extend(_emit_cleanup(_all_defers()))
+                        out.append(s)
+                else:
+                    out.append(s)
+                continue
+            if isinstance(s, (Break, Continue)) and in_loop:
+                ld = _active_loop_defers()
+                if ld:
+                    out.extend(_emit_cleanup(ld))
+                out.append(s)
+                continue
+            if isinstance(s, If):
+                then_b = self._lower_defers(s.then_body, ret_type, active, cur_loop)
+                else_b = (self._lower_defers(s.else_body, ret_type, active, cur_loop)
+                          if s.else_body is not None else None)
+                ni = If(s.condition, then_b, else_b)
+                ni.line = getattr(s, 'line', 0)
+                out.append(ni)
+                continue
+            if isinstance(s, Block):
+                nb = Block(self._lower_defers(s.body, ret_type, active, cur_loop))
+                nb.line = getattr(s, 'line', 0)
+                out.append(nb)
+                continue
+            if isinstance(s, While):
+                nw = While(s.condition, self._lower_defers(s.body, ret_type, active, []))
+                nw.line = getattr(s, 'line', 0)
+                out.append(nw)
+                continue
+            if isinstance(s, For):
+                nf = For(s.init, s.condition, s.update,
+                         self._lower_defers(s.body, ret_type, active, []))
+                nf.line = getattr(s, 'line', 0)
+                out.append(nf)
+                continue
+            if isinstance(s, DoWhile):
+                nd = DoWhile(self._lower_defers(s.body, ret_type, active, []), s.condition)
+                nd.line = getattr(s, 'line', 0)
+                out.append(nd)
+                continue
+            if isinstance(s, ForEach):
+                nfe = ForEach(s.var_type, s.var_name, s.iterable,
+                              self._lower_defers(s.body, ret_type, active, []))
+                nfe.line = getattr(s, 'line', 0)
+                out.append(nfe)
+                continue
+            if isinstance(s, MatchStatement):
+                nm = MatchStatement(
+                    s.subject,
+                    [MatchCase(c.pattern_name, c.pattern_vars,
+                               self._lower_defers(c.body, ret_type, active, cur_loop),
+                               c.line, c.guard)
+                     for c in s.cases],
+                    s.line,
+                )
+                out.append(nm)
+                continue
+            if isinstance(s, Switch):
+                ns = Switch(
+                    s.subject,
+                    [SwitchCase(c.values, self._lower_defers(c.body, ret_type, active, cur_loop))
+                     for c in s.cases],
+                    (self._lower_defers(s.default_body, ret_type, active, cur_loop)
+                     if s.default_body is not None else None),
+                )
+                ns.line = getattr(s, 'line', 0)
+                out.append(ns)
+                continue
+            if isinstance(s, SafetyBlock):
+                nsb = SafetyBlock(s.safe, self._lower_defers(s.body, ret_type, active, cur_loop))
+                nsb.line = getattr(s, 'line', 0)
+                out.append(nsb)
+                continue
+            if isinstance(s, TryCatch):
+                nt = TryCatch(
+                    self._lower_defers(s.try_body, ret_type, active, cur_loop),
+                    s.catch_type, s.catch_name,
+                    (self._lower_defers(s.catch_body, ret_type, active, cur_loop)
+                     if s.catch_body is not None else None),
+                    (self._lower_defers(s.finally_body, ret_type, active, cur_loop)
+                     if s.finally_body is not None else None),
+                )
+                nt.line = getattr(s, 'line', 0)
+                out.append(nt)
+                continue
+            out.append(s)
+
+        if local_defers and (not out or not isinstance(out[-1], (Return, Break, Continue))):
+            out.extend(_emit_cleanup(list(reversed(local_defers))))
+        return out
 
     def _expand_default_args(self, node, _depth=0):
         """Fill in omitted trailing arguments for functions declared with default values."""
@@ -657,8 +793,10 @@ class Parser:
         if tok.type == TokenType.DO:      return self._do_while()
         if tok.type == TokenType.FOR:     return self._for()
         if tok.type == TokenType.TRY:     return self._try()
+        if tok.type == TokenType.DEFER:   return self._defer()
         if tok.type == TokenType.SWITCH:  return self._switch()
         if tok.type == TokenType.MATCH:   return self._match_stmt()
+        if tok.type == TokenType.LBRACKET: return self._destructure_array()
         if tok.type == TokenType.ASSERT:  return self._assert()
         if tok.type in (TokenType.SAFE, TokenType.UNSAFE): return self._safety()
         if tok.type == TokenType.BREAK:
@@ -920,7 +1058,7 @@ class Parser:
         else:
             self._expect(TokenType.ASSIGN)
             self._expect(TokenType.LBRACE)
-        body = self._body()
+        body = self._lower_defers(self._body(), ret_type=ret)
         return FunctionDecl(name, params, ret, body, is_tool=is_tool, is_test=is_test, line=fn_line, type_params=type_params, type_bounds=type_bounds, is_pub=is_pub)
 
     def _body(self):
@@ -1908,78 +2046,273 @@ class Parser:
 
     # ── match ───────────────────────────────────────────────
 
-    def _match_expr(self, wrap_fn):
-        """Lower `match subject { Pat => expr, ... }` into a MatchStatement
-        whose arm bodies apply `wrap_fn` (e.g. `Return` or `Assignment`)."""
+    def _defer(self):
+        """Parse `defer { ... }` or `defer stmt;` — lowered at scope/function exit (LIFO)."""
+        dtok = self._expect(TokenType.DEFER)
+        if self._match(TokenType.LBRACE):
+            stmts = self._block()
+        else:
+            st = self._stmt()
+            stmts = st if isinstance(st, list) else [st]
+        return _DeferMarker(stmts, line=dtok.line)
+
+    def _destructure_array(self):
+        """Parse `[T a, T b, ...T[] rest] = expr;` — desugared to typed VarDecls."""
+        ltok = self._expect(TokenType.LBRACKET)
+        bindings = []  # list of (kind: 'elem'|'skip'|'rest', vtype, vname)
+        seen_rest = False
+        while not self._match(TokenType.RBRACKET, TokenType.EOF):
+            if seen_rest:
+                raise ParseError(
+                    f"[Syntax Error] Line {self._cur().line}: rest binding `...` "
+                    f"must be the last item in array destructuring")
+            if self._match(TokenType.RANGE) and self._peek().type == TokenType.DOT:
+                self._advance()
+                self._advance()
+                rtype = self._parse_type()
+                rname = self._expect(TokenType.IDENT).value
+                bindings.append(('rest', rtype, rname))
+                seen_rest = True
+            elif self._match(TokenType.IDENT) and self._cur().value == '_' and self._peek().type in (TokenType.COMMA, TokenType.RBRACKET):
+                self._advance()
+                bindings.append(('skip', None, '_'))
+            else:
+                vtype = self._parse_type()
+                vname = self._expect(TokenType.IDENT).value
+                bindings.append(('elem', vtype, vname))
+            if self._match(TokenType.COMMA):
+                self._advance()
+            elif not self._match(TokenType.RBRACKET):
+                t = self._cur()
+                raise ParseError(
+                    f"[Syntax Error] Line {t.line}: expected ',' or ']' in array "
+                    f"destructuring, got {t.type.name} ({t.value!r})")
+        self._expect(TokenType.RBRACKET)
+        self._expect(TokenType.ASSIGN)
+        rhs = self._expr()
+        self._opt_semi()
+        elem_types = {bt for kind, bt, _ in bindings if kind == 'elem' and bt}
+        for kind, bt, _ in bindings:
+            if kind == 'rest' and bt and bt.endswith('[]'):
+                elem_types.add(bt[:-2])
+        if len(elem_types) == 1:
+            arr_type = next(iter(elem_types)) + '[]'
+        else:
+            arr_type = self._static_type(rhs) or 'any'
+        tmp = f"__dst_{self._gen_id()}"
+        out = [VarDecl(arr_type, tmp, rhs)]
+        out[0].line = ltok.line
+        idx = 0
+        for kind, bt, bn in bindings:
+            if kind == 'skip':
+                idx += 1
+            elif kind == 'elem':
+                vd = VarDecl(bt, bn, IndexAccess(Identifier(tmp), Literal('int', idx)))
+                vd.line = ltok.line
+                out.append(vd)
+                self._note_decl(bn, bt)
+                idx += 1
+            elif kind == 'rest':
+                vd = VarDecl(bt, bn, CallExpr('slice', [
+                    Identifier(tmp), Literal('int', idx), CallExpr('len', [Identifier(tmp)])
+                ], line=ltok.line))
+                vd.line = ltok.line
+                out.append(vd)
+                self._note_decl(bn, bt)
+        return out
+
+    def _parse_match_atom_lit(self):
+        """Parse a literal (optionally signed numeric) inside a value/range match pattern."""
+        t = self._cur()
+        if t.type == TokenType.MINUS and self._peek().type in (TokenType.INT_LIT, TokenType.FLOAT_LIT):
+            self._advance()
+            nt = self._advance()
+            if nt.type == TokenType.INT_LIT:
+                return Literal('int', -int(nt.value))
+            return Literal('float', -float(nt.value))
+        if t.type == TokenType.INT_LIT:
+            self._advance()
+            return Literal('int', int(t.value))
+        if t.type == TokenType.FLOAT_LIT:
+            self._advance()
+            return Literal('float', float(t.value))
+        if t.type == TokenType.STR_LIT:
+            self._advance()
+            return self._string_literal(t.value, t.line)
+        if t.type == TokenType.BOOL_LIT:
+            self._advance()
+            return Literal('bool', t.value == 'true')
+        if t.type == TokenType.NULL:
+            self._advance()
+            return Literal('null', None)
+        return None
+
+    def _parse_match_core(self, wrap_fn=None):
+        """Unified match parser for both tagged-enum `match` AND scalar/range/OR
+        value `match` (statement or expression)."""
         m_tok = self._expect(TokenType.MATCH)
         subject = self._expr()
         self._expect(TokenType.LBRACE)
-        cases = []
+        arms = []
         _NON_EXPR_STMTS = (
             VarDecl, ConstDecl, Assignment, CompoundAssignment, IndexAssignment,
             FieldAssignment, Increment, Return, If, While, For, DoWhile, ForEach,
             TryCatch, Block, Break, Continue, Switch, MatchStatement, Assert,
-            SafetyBlock, ForeignBlock,
+            SafetyBlock, ForeignBlock, _DeferMarker,
         )
         while not self._match(TokenType.RBRACE, TokenType.EOF):
-            pat_tok = self._expect(TokenType.IDENT)
-            pat_name = pat_tok.value
-            pat_vars = []
-            if self._match(TokenType.LPAREN):
-                self._advance()
-                while not self._match(TokenType.RPAREN, TokenType.EOF):
-                    pat_vars.append(self._expect(TokenType.IDENT).value)
-                    if self._match(TokenType.COMMA):
+            arm_line = self._cur().line
+            pats = []
+            while True:
+                lit = self._parse_match_atom_lit()
+                if lit is not None:
+                    if self._match(TokenType.RANGE, TokenType.RANGE_INCL):
+                        inc = self._advance().type == TokenType.RANGE_INCL
+                        hi = self._parse_match_atom_lit()
+                        if hi is None:
+                            raise ParseError(
+                                f"[Syntax Error] Line {self._cur().line}: expected upper bound literal in match range pattern")
+                        pats.append(('range', lit, hi, inc))
+                    else:
+                        pats.append(('lit', lit))
+                else:
+                    pat_tok = self._expect(TokenType.IDENT)
+                    pname = pat_tok.value
+                    if pname == '_':
+                        pats.append(('wild',))
+                    elif self._match(TokenType.LPAREN):
                         self._advance()
-                self._expect(TokenType.RPAREN)
+                        pvars = []
+                        while not self._match(TokenType.RPAREN, TokenType.EOF):
+                            pvars.append(self._expect(TokenType.IDENT).value)
+                            if self._match(TokenType.COMMA):
+                                self._advance()
+                        self._expect(TokenType.RPAREN)
+                        pats.append(('enum', pname, pvars))
+                    else:
+                        pats.append(('ident', pname))
+                if self._match(TokenType.PIPE):
+                    self._advance()
+                    continue
+                break
             guard = self._match_guard() if self._match(TokenType.IF) else None
             self._expect(TokenType.FAT_ARROW)
-            if self._match(TokenType.LBRACE):
-                body = self._block()
-                if body and not isinstance(body[-1], _NON_EXPR_STMTS):
-                    body[-1] = wrap_fn(body[-1])
-            elif self._match(TokenType.MATCH):
-                body = [self._match_expr(wrap_fn)]
+            if wrap_fn is not None:
+                if self._match(TokenType.LBRACE):
+                    body = self._block()
+                    if body and not isinstance(body[-1], _NON_EXPR_STMTS):
+                        body[-1] = wrap_fn(body[-1])
+                elif self._match(TokenType.MATCH):
+                    body = [self._parse_match_core(wrap_fn)]
+                else:
+                    val = self._expr()
+                    body = [wrap_fn(val)]
+                if self._match(TokenType.COMMA, TokenType.SEMICOLON):
+                    self._advance()
             else:
-                val = self._expr()
-                body = [wrap_fn(val)]
-            if self._match(TokenType.COMMA, TokenType.SEMICOLON):
-                self._advance()
-            cases.append(MatchCase(pat_name, pat_vars, body, pat_tok.line, guard))
+                if self._match(TokenType.LBRACE):
+                    body = self._block()
+                else:
+                    st = self._stmt()
+                    body = st if isinstance(st, list) else [st]
+                if self._match(TokenType.COMMA):
+                    self._advance()
+            arms.append((pats, guard, body, arm_line))
         self._expect(TokenType.RBRACE)
-        return self._lower_match_guards(subject, cases, m_tok.line)
+
+        is_value_match = any(
+            len(pats) > 1 or any(p[0] in ('lit', 'range') for p in pats)
+            for pats, _g, _b, _l in arms
+        )
+        if not is_value_match:
+            cases = []
+            for pats, guard, body, arm_line in arms:
+                p = pats[0]
+                if p[0] == 'wild':
+                    cases.append(MatchCase('_', [], body, arm_line, guard))
+                elif p[0] == 'enum':
+                    cases.append(MatchCase(p[1], p[2], body, arm_line, guard))
+                else:
+                    cases.append(MatchCase(p[1], [], body, arm_line, guard))
+            return self._lower_match_guards(subject, cases, m_tok.line)
+
+        # Value / range / OR pattern match -> clean if/else-if chain across all backends
+        subj_type = self._static_type(subject)
+        if not subj_type:
+            for pats, _g, _b, _l in arms:
+                for p in pats:
+                    if p[0] == 'range':
+                        subj_type = 'int' if p[1].kind == 'int' else 'number'
+                        break
+                    if p[0] == 'lit' and isinstance(p[1], Literal) and p[1].kind != 'null':
+                        subj_type = 'number' if p[1].kind == 'float' else p[1].kind
+                        break
+                if subj_type:
+                    break
+        subj_type = subj_type or 'any'
+        pre = []
+        if isinstance(subject, Identifier):
+            subj_ref = subject
+        else:
+            tname = f"__match_{self._gen_id()}"
+            vd = VarDecl(subj_type, tname, subject)
+            vd.line = m_tok.line
+            pre.append(vd)
+            subj_ref = Identifier(tname)
+
+        def _pat_cond(p):
+            if p[0] == 'lit':
+                return BinaryExpr('==', subj_ref, p[1])
+            if p[0] == 'range':
+                lo, hi, inc = p[1], p[2], p[3]
+                hi_op = '<=' if inc else '<'
+                return BinaryExpr('&&', BinaryExpr('>=', subj_ref, lo), BinaryExpr(hi_op, subj_ref, hi))
+            return None
+
+        def _build_chain(idx):
+            if idx >= len(arms):
+                return []
+            pats, guard, body, arm_line = arms[idx]
+            rest = _build_chain(idx + 1)
+            # Wildcard or scalar variable binding arm
+            if len(pats) == 1 and pats[0][0] in ('wild', 'ident'):
+                bind_stmt = []
+                if pats[0][0] == 'ident':
+                    bvd = VarDecl(subj_type, pats[0][1], subj_ref)
+                    bvd.line = arm_line
+                    bind_stmt = [bvd]
+                if guard is not None:
+                    node = If(guard, body, rest if rest else None)
+                    node.line = arm_line
+                    return bind_stmt + [node]
+                return bind_stmt + body
+            conds = [_pat_cond(p) for p in pats]
+            cond = conds[0]
+            for c in conds[1:]:
+                cond = BinaryExpr('||', cond, c)
+            if guard is not None:
+                cond = BinaryExpr('&&', cond, guard)
+            node = If(cond, body, rest if rest else None)
+            node.line = arm_line
+            return [node]
+
+        chain = _build_chain(0)
+        if pre:
+            blk = Block(pre + chain)
+            blk.line = m_tok.line
+            return blk
+        if len(chain) == 1:
+            return chain[0]
+        blk = Block(chain)
+        blk.line = m_tok.line
+        return blk
+
+    def _match_expr(self, wrap_fn):
+        """Lower `match subject { ... }` expression into statement form via `wrap_fn`."""
+        return self._parse_match_core(wrap_fn)
 
     def _match_stmt(self):
-        m_tok = self._expect(TokenType.MATCH)
-        subject = self._expr()
-        self._expect(TokenType.LBRACE)
-        cases = []
-        while not self._match(TokenType.RBRACE, TokenType.EOF):
-            pat_tok = self._expect(TokenType.IDENT)
-            pat_name = pat_tok.value
-            pat_vars = []
-            if self._match(TokenType.LPAREN):
-                self._advance()
-                while not self._match(TokenType.RPAREN, TokenType.EOF):
-                    pat_vars.append(self._expect(TokenType.IDENT).value)
-                    if self._match(TokenType.COMMA):
-                        self._advance()
-                self._expect(TokenType.RPAREN)
-            guard = self._match_guard() if self._match(TokenType.IF) else None
-            self._expect(TokenType.FAT_ARROW)
-            if self._match(TokenType.LBRACE):
-                # 13.6 — _block() rather than an inline statement loop, so an
-                # arm body recovers like any other block. Its own loop had no
-                # recovery, so one bad statement in an arm unwound the whole
-                # match and left the parser reading the NEXT arm's `Err(e) =>`
-                # as a top-level expression — reporting a valid `=>` as a
-                # second problem.
-                body = self._block()
-            else:
-                body = [self._stmt()]
-            cases.append(MatchCase(pat_name, pat_vars, body, pat_tok.line, guard))
-        self._expect(TokenType.RBRACE)
-        return self._lower_match_guards(subject, cases, m_tok.line)
+        return self._parse_match_core(None)
 
     # ── match guards: `Ok(v) if v > 0 => ...`  (roadmap 11.4) ──
 
@@ -2395,10 +2728,41 @@ class Parser:
         self._expect(TokenType.RBRACKET)
         return CallExpr('slice', [obj, start, end], line=lb.line)
 
+    def _apply_opt_chain(self, expr, apply_fn):
+        """Lower optional chaining `a?.b?.c` without losing static receiver types."""
+        if (isinstance(expr, TernaryExpr)
+                and isinstance(expr.then_value, Literal)
+                and expr.then_value.kind == 'null'):
+            return TernaryExpr(
+                expr.condition,
+                Literal('null', None),
+                self._apply_opt_chain(expr.else_value, apply_fn),
+            )
+        return TernaryExpr(
+            BinaryExpr('==', expr, Literal('null', None)),
+            Literal('null', None),
+            apply_fn(expr),
+        )
+
     def _postfix(self):
         expr = self._primary()
         while True:
-            if self._match(TokenType.LBRACKET):
+            if self._match(TokenType.QUESTION_DOT):
+                self._advance()
+                if self._match(TokenType.LBRACKET):
+                    self._advance()
+                    idx = self._expr()
+                    self._expect(TokenType.RBRACKET)
+                    expr = self._apply_opt_chain(expr, lambda recv, _i=idx: IndexAccess(recv, _i))
+                else:
+                    member = self._expect(TokenType.IDENT).value
+                    if self._match(TokenType.LPAREN):
+                        self._advance()
+                        cargs = self._call_args()
+                        expr = self._apply_opt_chain(expr, lambda recv, _m=member, _a=cargs: MethodCallExpr(recv, _m, _a))
+                    else:
+                        expr = self._apply_opt_chain(expr, lambda recv, _m=member: FieldAccess(recv, _m))
+            elif self._match(TokenType.LBRACKET):
                 lb = self._advance()
                 # `x[..b]` — open start. Checked before parsing an index so the
                 # leading `..` is not mistaken for a malformed expression.
@@ -3156,6 +3520,8 @@ class Parser:
         'dec': 1, 'dec_parse': 1, 'dec_from_int': 1,
         'dec_add': 2, 'dec_sub': 2, 'dec_mul': 2, 'dec_div': 2,
         'dec_round': 2, 'dec_round_even': 2, 'dec_to_string': 2,
+        'popcount': 1, 'rotl32': 2, 'rotr32': 2,
+        'in_range': 3, 'lerp': 3, 'implies': 2, 'xor_bool': 2,
     }
 
     _STR_HELPERS = {
@@ -4531,6 +4897,58 @@ fn __cryo_dec_to_string(int d, int places) -> string ={
     string fs = to_string(frac);
     while (len(fs) < 4) { fs = "0" + fs; }
     return sign + to_string(whole) + "." + substr(fs, 0, p);
+}
+'''),
+        # ── Phase 18: advanced bit-level & logic helpers (0 natives) ──
+        'popcount': ('__cryo_popcount', 'int', r'''
+fn __cryo_popcount(int x) -> int ={
+    int c = 0;
+    int v = x;
+    if (v < 0) {
+        c = c + (v & 1);
+        v = (v >> 1) & 9223372036854775807;
+    }
+    while (v > 0) {
+        c = c + (v & 1);
+        v = v >> 1;
+    }
+    return c;
+}
+'''),
+        'rotl32': ('__cryo_rotl32', 'int', r'''
+fn __cryo_rotl32(int x, int n) -> int ={
+    int u = x & 4294967295;
+    int k = n & 31;
+    if (k == 0) { return u; }
+    return ((u << k) | (u >> (32 - k))) & 4294967295;
+}
+'''),
+        'rotr32': ('__cryo_rotr32', 'int', r'''
+fn __cryo_rotr32(int x, int n) -> int ={
+    int u = x & 4294967295;
+    int k = n & 31;
+    if (k == 0) { return u; }
+    return ((u >> k) | (u << (32 - k))) & 4294967295;
+}
+'''),
+        'in_range': ('__cryo_in_range', 'bool', r'''
+fn __cryo_in_range(int x, int lo, int hi) -> bool ={
+    return x >= lo && x <= hi;
+}
+'''),
+        'lerp': ('__cryo_lerp', 'number', r'''
+fn __cryo_lerp(number a, number b, number t) -> number ={
+    return a + (b - a) * t;
+}
+'''),
+        'implies': ('__cryo_implies', 'bool', r'''
+fn __cryo_implies(bool a, bool b) -> bool ={
+    return !a || b;
+}
+'''),
+        'xor_bool': ('__cryo_xor_bool', 'bool', r'''
+fn __cryo_xor_bool(bool a, bool b) -> bool ={
+    return a != b;
 }
 '''),
     }
