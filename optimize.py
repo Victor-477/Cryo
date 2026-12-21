@@ -44,7 +44,7 @@ from ast_nodes import (
     Program, Node, FunctionDecl, VarDecl, ConstDecl, Assignment,
     CompoundAssignment, IndexAssignment, FieldAssignment, Increment, Return, If, While, For,
     DoWhile, ForEach, Block, TryCatch, Switch, SwitchCase, MatchStatement,
-    MatchCase, BinaryExpr, TernaryExpr, UnaryExpr, CallExpr, MethodCallExpr,
+    MatchCase, Continue, BinaryExpr, TernaryExpr, UnaryExpr, CallExpr, MethodCallExpr,
     CallValueExpr, FieldAccess, IndexAccess, ArrayLiteral, MapLiteral,
     StructInit, Lambda, Identifier, Literal, CastExpr, UnwrapExpr, TryExpr,
     SpawnExpr, AwaitExpr, Assert, SafetyBlock, ForeignBlock, carry_meta,
@@ -909,6 +909,146 @@ def _deep_clone(node):
     return node
 
 
+# ── 6. automatic self-tail-call optimization (TCO) ──────────
+
+def _is_self_tail_expr(expr, fn_name: str, arity: int) -> bool:
+    """True if `expr` is a direct self-call or a ternary with one in tail position."""
+    if isinstance(expr, CallExpr) and expr.callee == fn_name and len(expr.args) == arity:
+        return True
+    if isinstance(expr, TernaryExpr):
+        return (_is_self_tail_expr(expr.then_value, fn_name, arity)
+                or _is_self_tail_expr(expr.else_value, fn_name, arity))
+    return False
+
+
+def _eliminate_tail_calls(fn: FunctionDecl,
+                          report: Optional[List[Dict[str, Any]]] = None) -> List[Node]:
+    """Rewrite direct self-tail-recursive calls into a `while (true)` loop.
+
+    Runs on the AST before codegen so every backend (Pyro VM, Go, Node, Python,
+    C, C++, C#, WASM) executes tail recursion in O(1) stack space.
+
+    Safety guards:
+    - Skips functions with `TryCatch`, `Lambda`, `SpawnExpr`, or `ForeignBlock`
+      (tail position is not preserved across catch/finally or closure capture).
+    - Never rewrites tail calls nested inside an inner loop or `switch`, where
+      `continue` would target the inner construct rather than the TCO loop.
+    - Simultaneous parameter updates use fresh temps whenever 2+ params change.
+    """
+    if getattr(fn, 'is_tool', False) or fn.name == 'main' or getattr(fn, 'type_params', None):
+        return fn.body
+    param_names = {pn for _pt, pn in fn.params}
+    if fn.name in param_names or fn.name in _bound_names(fn.body):
+        return fn.body
+    for n in _walk(fn.body):
+        if isinstance(n, (TryCatch, Lambda, SpawnExpr, ForeignBlock)):
+            return fn.body
+
+    arity = len(fn.params)
+    is_void = fn.return_type is None
+    site_counter = [0]
+
+    def _emit_tail_jump(args: List[Node], line: int) -> List[Node]:
+        site = site_counter[0]
+        site_counter[0] += 1
+        changes = []
+        for idx, ((pt, pn), arg) in enumerate(zip(fn.params, args)):
+            if isinstance(arg, Identifier) and arg.name == pn:
+                continue
+            changes.append((idx, pt, pn, arg))
+        stmts: List[Node] = []
+        if len(changes) == 1:
+            _idx, _pt, pn, arg = changes[0]
+            a = Assignment(pn, arg)
+            a.line = line
+            stmts.append(a)
+        elif len(changes) > 1:
+            temps = []
+            for idx, pt, pn, arg in changes:
+                tname = f"__tco_{site}_{idx}"
+                vd = VarDecl(pt, tname, arg)
+                vd.line = line
+                stmts.append(vd)
+                temps.append((pn, tname))
+            for pn, tname in temps:
+                a = Assignment(pn, Identifier(tname))
+                a.line = line
+                stmts.append(a)
+        c = Continue()
+        c.line = line
+        stmts.append(c)
+        return stmts
+
+    def _rewrite_return_expr(expr: Node, line: int) -> List[Node]:
+        if isinstance(expr, CallExpr) and expr.callee == fn.name and len(expr.args) == arity:
+            return _emit_tail_jump(expr.args, line)
+        if isinstance(expr, TernaryExpr) and _is_self_tail_expr(expr, fn.name, arity):
+            node = If(expr.condition,
+                      _rewrite_return_expr(expr.then_value, line),
+                      _rewrite_return_expr(expr.else_value, line))
+            node.line = line
+            return [node]
+        r = Return(expr)
+        r.line = line
+        return [r]
+
+    def _rewrite_stmts(stmts: List[Node], at_tail_end: bool) -> List[Node]:
+        out: List[Node] = []
+        last_idx = len(stmts) - 1
+        for i, s in enumerate(stmts):
+            is_last = at_tail_end and (i == last_idx)
+            ln = getattr(s, 'line', 0)
+            if isinstance(s, Return) and s.value is not None and _is_self_tail_expr(s.value, fn.name, arity):
+                out.extend(_rewrite_return_expr(s.value, ln))
+            elif (is_void and is_last and isinstance(s, CallExpr)
+                  and s.callee == fn.name and len(s.args) == arity):
+                out.extend(_emit_tail_jump(s.args, ln))
+            elif isinstance(s, If):
+                ni = If(s.condition,
+                        _rewrite_stmts(s.then_body, is_last),
+                        _rewrite_stmts(s.else_body, is_last) if s.else_body else None)
+                carry_meta(s, ni)
+                out.append(ni)
+            elif isinstance(s, Block):
+                nb = Block(_rewrite_stmts(s.body, is_last))
+                carry_meta(s, nb)
+                out.append(nb)
+            elif isinstance(s, MatchStatement):
+                nm = MatchStatement(
+                    s.subject,
+                    [MatchCase(c.pattern_name, c.pattern_vars,
+                               _rewrite_stmts(c.body, is_last), c.line, c.guard)
+                     for c in s.cases],
+                    s.line,
+                )
+                carry_meta(s, nm)
+                out.append(nm)
+            elif isinstance(s, SafetyBlock):
+                ns = SafetyBlock(s.safe, _rewrite_stmts(s.body, is_last))
+                carry_meta(s, ns)
+                out.append(ns)
+            else:
+                out.append(s)
+        return out
+
+    new_body = _rewrite_stmts(fn.body, at_tail_end=True)
+    if site_counter[0] == 0:
+        return fn.body
+    if is_void and (not new_body or not isinstance(new_body[-1], (Return, Continue))):
+        ret_end = Return(None)
+        ret_end.line = fn.line
+        new_body.append(ret_end)
+    loop = While(Literal('bool', True), new_body)
+    loop.line = fn.line
+    if report is not None:
+        report.append({
+            "pass": "tail-call",
+            "line": fn.line,
+            "detail": f"eliminated {site_counter[0]} self-tail-call(s) in `{fn.name}`",
+        })
+    return [loop]
+
+
 # ── entry point ──────────────────────────────────────────────
 
 def format_report(events: List[Dict[str, Any]]) -> str:
@@ -991,7 +1131,7 @@ def _optimize_once(program: Program,
     out: List[Node] = []
     for n in program.statements:
         if isinstance(n, FunctionDecl):
-            body = n.body
+            body = _eliminate_tail_calls(n, report=report)
             param_names = {pn for _pt, pn in n.params}
             if table:
                 # Never into itself, and never over a name the function binds

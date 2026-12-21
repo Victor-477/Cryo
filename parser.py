@@ -174,6 +174,8 @@ class Parser:
         # helper is generated per use and called exactly once, so the
         # declaration it initialises can retype it afterwards.
         self._comp_helpers = {}
+        # fn_name -> list[Optional[Node]] of default parameter values (Phase 17).
+        self._fn_defaults = {}
 
     def _gen_id(self):
         self._gen_id_count += 1
@@ -561,7 +563,11 @@ class Parser:
                 continue
             before = self.pos
             try:
-                stmts.append(self._stmt())
+                st = self._stmt()
+                if isinstance(st, list):
+                    stmts.extend(st)
+                else:
+                    stmts.append(st)
             except ParseError as e:
                 if not self._record(e, before):
                     break
@@ -574,7 +580,34 @@ class Parser:
             raise ParseErrors(self._errors, self._truncated)
         if self.synthetic_fns:
             stmts.extend(self.synthetic_fns)
+        if self._fn_defaults:
+            self._expand_default_args(stmts)
         return Program(stmts)
+
+    def _expand_default_args(self, node, _depth=0):
+        """Fill in omitted trailing arguments for functions declared with default values."""
+        if node is None or _depth > 32:
+            return
+        if isinstance(node, list):
+            for item in node:
+                self._expand_default_args(item, _depth)
+            return
+        if isinstance(node, tuple):
+            for item in node:
+                self._expand_default_args(item, _depth)
+            return
+        if not isinstance(node, Node):
+            return
+        if isinstance(node, CallExpr) and node.callee in self._fn_defaults:
+            defs = self._fn_defaults[node.callee]
+            n_total = len(defs)
+            n_req = sum(1 for d in defs if d is None)
+            if n_req <= len(node.args) < n_total:
+                import copy
+                for i in range(len(node.args), n_total):
+                    node.args.append(copy.deepcopy(defs[i]))
+        for f in getattr(node, '__dataclass_fields__', {}):
+            self._expand_default_args(getattr(node, f), _depth + 1)
 
     # ── statements ──────────────────────────────────────────
 
@@ -584,8 +617,10 @@ class Parser:
         node = self._stmt_inner(tok)
         # annotate source line in the node (for debugging table)
         try:
-            if getattr(node, 'line', 0) in (0, None):
-                node.line = _line
+            items = node if isinstance(node, list) else [node]
+            for it in items:
+                if getattr(it, 'line', 0) in (0, None):
+                    it.line = _line
         except Exception:
             pass
         return node
@@ -765,7 +800,7 @@ class Parser:
         methods = []
         while not self._match(TokenType.RBRACE, TokenType.EOF):
             if self._match(TokenType.FN):
-                methods.append(self._fn())
+                methods.append(self._fn(is_method=True))
             else:
                 self._advance()
         self._expect(TokenType.RBRACE)
@@ -832,7 +867,7 @@ class Parser:
         self._advance()                   # the identifier 'test'
         return self._fn(is_test=True, is_pub=is_pub)
 
-    def _fn(self, is_tool=False, is_pub=False, is_test=False):
+    def _fn(self, is_tool=False, is_pub=False, is_test=False, is_method=False):
         fn_line = self._cur().line
         self._expect(TokenType.FN)
         name = self._expect(TokenType.IDENT).value
@@ -853,14 +888,29 @@ class Parser:
         self.user_defined_fns.add(name)
         self._expect(TokenType.LPAREN)
         params = []
+        defaults = []
+        seen_default = False
         while not self._match(TokenType.RPAREN):
             ptype = self._parse_type()
-            pname = self._expect(TokenType.IDENT).value
+            pname_tok = self._expect(TokenType.IDENT)
+            pname = pname_tok.value
+            default_val = None
+            if self._match(TokenType.ASSIGN):
+                self._advance()
+                default_val = self._expr()
+                seen_default = True
+            elif seen_default:
+                raise ParseError(
+                    f"[Syntax Error] Line {pname_tok.line}: required parameter '{pname}' "
+                    f"cannot follow a parameter with a default value")
             params.append((ptype, pname))
+            defaults.append(default_val)
             self._note_decl(pname, ptype)               # ISSUES/26
             if self._match(TokenType.COMMA):
                 self._advance()
         self._expect(TokenType.RPAREN)
+        if not is_method and any(d is not None for d in defaults):
+            self._fn_defaults[name] = defaults
         ret = None
         if self._match(TokenType.ARROW):
             self._advance()
@@ -887,7 +937,11 @@ class Parser:
         while not self._match(TokenType.RBRACE, TokenType.EOF):
             before = self.pos
             try:
-                stmts.append(self._stmt())
+                st = self._stmt()
+                if isinstance(st, list):
+                    stmts.extend(st)
+                else:
+                    stmts.append(st)
             except ParseError as e:
                 if not self._record(e, before):
                     break
@@ -1451,6 +1505,10 @@ class Parser:
         if self._match(TokenType.SEMICOLON, TokenType.RBRACE):
             self._opt_semi()
             return Return(None)
+        if self._match(TokenType.MATCH):
+            node = self._match_expr(lambda e: Return(e))
+            self._opt_semi()
+            return node
         val = self._expr()
         self._opt_semi()
         return Return(val)
@@ -1837,7 +1895,11 @@ class Parser:
         while not self._match(*ends, TokenType.RBRACE, TokenType.EOF):
             before = self.pos
             try:
-                stmts.append(self._stmt())
+                st = self._stmt()
+                if isinstance(st, list):
+                    stmts.extend(st)
+                else:
+                    stmts.append(st)
             except ParseError as e:
                 if not self._record(e, before):
                     break
@@ -1845,6 +1907,47 @@ class Parser:
         return stmts
 
     # ── match ───────────────────────────────────────────────
+
+    def _match_expr(self, wrap_fn):
+        """Lower `match subject { Pat => expr, ... }` into a MatchStatement
+        whose arm bodies apply `wrap_fn` (e.g. `Return` or `Assignment`)."""
+        m_tok = self._expect(TokenType.MATCH)
+        subject = self._expr()
+        self._expect(TokenType.LBRACE)
+        cases = []
+        _NON_EXPR_STMTS = (
+            VarDecl, ConstDecl, Assignment, CompoundAssignment, IndexAssignment,
+            FieldAssignment, Increment, Return, If, While, For, DoWhile, ForEach,
+            TryCatch, Block, Break, Continue, Switch, MatchStatement, Assert,
+            SafetyBlock, ForeignBlock,
+        )
+        while not self._match(TokenType.RBRACE, TokenType.EOF):
+            pat_tok = self._expect(TokenType.IDENT)
+            pat_name = pat_tok.value
+            pat_vars = []
+            if self._match(TokenType.LPAREN):
+                self._advance()
+                while not self._match(TokenType.RPAREN, TokenType.EOF):
+                    pat_vars.append(self._expect(TokenType.IDENT).value)
+                    if self._match(TokenType.COMMA):
+                        self._advance()
+                self._expect(TokenType.RPAREN)
+            guard = self._match_guard() if self._match(TokenType.IF) else None
+            self._expect(TokenType.FAT_ARROW)
+            if self._match(TokenType.LBRACE):
+                body = self._block()
+                if body and not isinstance(body[-1], _NON_EXPR_STMTS):
+                    body[-1] = wrap_fn(body[-1])
+            elif self._match(TokenType.MATCH):
+                body = [self._match_expr(wrap_fn)]
+            else:
+                val = self._expr()
+                body = [wrap_fn(val)]
+            if self._match(TokenType.COMMA, TokenType.SEMICOLON):
+                self._advance()
+            cases.append(MatchCase(pat_name, pat_vars, body, pat_tok.line, guard))
+        self._expect(TokenType.RBRACE)
+        return self._lower_match_guards(subject, cases, m_tok.line)
 
     def _match_stmt(self):
         m_tok = self._expect(TokenType.MATCH)
@@ -2033,6 +2136,11 @@ class Parser:
         val   = None
         if self._match(TokenType.ASSIGN):
             self._advance()
+            if semi and self._match(TokenType.MATCH):
+                m_stmt = self._match_expr(lambda e: Assignment(name, e))
+                self._opt_semi()
+                self._note_decl(name, vtype)
+                return [VarDecl(vtype, name, None), m_stmt]
             val = self._expr()
             # ISSUES/26 — `int[] ys = [f(x) for x in xs]` states the result
             # type, so the lowering does not have to guess it.
@@ -2045,6 +2153,10 @@ class Parser:
     def _assign(self, semi=True):
         name = self._expect(TokenType.IDENT).value
         self._expect(TokenType.ASSIGN)
+        if semi and self._match(TokenType.MATCH):
+            m_stmt = self._match_expr(lambda e: Assignment(name, e))
+            self._opt_semi()
+            return m_stmt
         val  = self._expr()
         if semi:
             self._opt_semi()
@@ -2066,7 +2178,30 @@ class Parser:
 
     # ── expressoes (precedencia crescente) ──────────────────
 
-    def _expr(self):  return self._range()
+    def _expr(self):  return self._pipe()
+
+    def _pipe(self):
+        """Pipe operator: `x |> f` -> `f(x)`, `x |> f(a, b)` -> `f(x, a, b)`.
+
+        Desugared entirely in the parser so all backends support pipelines
+        uniformly with zero runtime overhead.
+        """
+        left = self._range()
+        while self._match(TokenType.PIPE_GT):
+            tok = self._advance()
+            rhs = self._range()
+            if isinstance(rhs, Identifier):
+                left = CallExpr(rhs.name, [left], line=tok.line)
+            elif isinstance(rhs, CallExpr):
+                left = CallExpr(rhs.callee, [left] + list(rhs.args),
+                                line=rhs.line or tok.line, type_args=rhs.type_args)
+            elif isinstance(rhs, MethodCallExpr):
+                left = MethodCallExpr(rhs.obj, rhs.method, [left] + list(rhs.args))
+            elif isinstance(rhs, CallValueExpr):
+                left = CallValueExpr(rhs.callee, [left] + list(rhs.args), line=tok.line)
+            else:
+                left = CallValueExpr(rhs, [left], line=tok.line)
+        return left
 
     def _no_range(self):
         """An expression that stops before `..`.

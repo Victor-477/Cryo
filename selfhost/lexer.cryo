@@ -274,6 +274,7 @@ fn lex(string src, string[] tt, string[] tv) -> void ={
         // `::` before the single ":".
         if (c == "&" && d == "=") { pushTok(tt, tv, "AMP_ASSIGN", "&=");     i = i + 2; continue; }
         if (c == "|" && d == "=") { pushTok(tt, tv, "PIPE_ASSIGN", "|=");    i = i + 2; continue; }
+        if (c == "|" && d == ">") { pushTok(tt, tv, "PIPE_GT", "|>");        i = i + 2; continue; }
         if (c == "^" && d == "=") { pushTok(tt, tv, "CARET_ASSIGN", "^=");   i = i + 2; continue; }
         if (c == "." && d == ".") { pushTok(tt, tv, "RANGE", "..");          i = i + 2; continue; }
         if (c == ":" && d == ":") { pushTok(tt, tv, "COLON_COLON", "::");    i = i + 2; continue; }

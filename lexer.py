@@ -96,6 +96,7 @@ class TokenType(Enum):
     # Bitwise
     AMP   = auto()   # &
     PIPE  = auto()   # |
+    PIPE_GT = auto() # |> (pipe operator)
     CARET = auto()   # ^
     TILDE = auto()   # ~
     SHL   = auto()   # <<
@@ -491,6 +492,8 @@ class Lexer:
                     self._advance(); tokens.append(Token(TokenType.OR, '||', sl, sc))
                 elif self._peek() == '=':
                     self._advance(); tokens.append(Token(TokenType.PIPE_ASSIGN, '|=', sl, sc))
+                elif self._peek() == '>':
+                    self._advance(); tokens.append(Token(TokenType.PIPE_GT, '|>', sl, sc))
                 else:
                     tokens.append(Token(TokenType.PIPE, '|', sl, sc))
             elif ch == '^':
