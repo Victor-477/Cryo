@@ -1,0 +1,49 @@
+// ============================================================
+//  Advanced Example 3 — Polyglot Analytics Pipeline on Pyro VM
+//
+//  Showcases:
+//    - Mixing Cryo core logic with inline `>Python(...)` and `>Node(...)`
+//      blocks directly on `--backend pyro` (no need to write 100% in Cryo!)
+//    - Automatic `<k = v>` JSON variable marshaling into `CRYO_INPUT`
+//    - Direct `polyglot_exec(lang, code, json_in)` with structured results
+//
+//  Run:
+//      python Burnout/cryoc.py Cryo/examples/advanced/polyglot_analytics.cryo --backend pyro --run
+// ============================================================
+import >Python<
+import >Node<
+
+int[] sales = [120, 340, 210, 480, 190, 360];
+string region = "LATAM";
+
+// 1. Inline Python block running directly from Pyro VM
+>Python(
+import json, os, statistics
+d = json.loads(os.environ["CRYO_INPUT"])
+vals = d["sales"]
+mean_v = round(statistics.mean(vals), 2)
+med_v = round(statistics.median(vals), 2)
+print(f"python_stats:{d['region']}:mean={mean_v}:median={med_v}")
+)<sales = sales, region = region>
+
+// 2. Inline Node.js block running directly from Pyro VM
+>Node(
+const d = JSON.parse(process.env.CRYO_INPUT);
+const total = d.sales.reduce((a, b) => a + b, 0);
+const peak = Math.max(...d.sales);
+console.log(`node_summary:${d.region}:total=${total}:peak=${peak}`);
+)<sales = sales, region = region>
+
+// 3. Programmatic polyglot_exec returning structured map to Cryo
+string payload = json_encode({"values": sales, "tax_pct": 10});
+map<string, any> py_res = polyglot_exec(
+    "python",
+    "import json, os; d = json.loads(os.environ['CRYO_INPUT']); net = int(sum(d['values']) * (100 - d['tax_pct']) / 100); print(json.dumps({'net_total': net, 'count': len(d['values'])}))",
+    payload
+);
+if (py_res["ok"]) {
+    map<string, any> parsed = json_decode(trim(to_string(py_res["stdout"])));
+    print("cryo_received_net=" + to_string(parsed["net_total"]) + "|count=" + to_string(parsed["count"]));
+} else {
+    throw("polyglot failed: " + to_string(py_res["stderr"]));
+}

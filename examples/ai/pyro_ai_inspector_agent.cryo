@@ -1,0 +1,49 @@
+// ============================================================
+//  AI Example 1 — Autonomous .pyro Security Inspector & Tool Agent
+//
+//  Shows how an AI agent written in Cryo reads any `.pyro` bytecode
+//  artifact, audits its capabilities, generates OpenAI/Anthropic
+//  tool schemas, enforces a risk policy, and safely calls exported
+//  functions in-process under forced sandbox mode.
+//
+//  Run:
+//      python Burnout/cryoc.py Cryo/examples/ai/pyro_ai_inspector_agent.cryo --backend pyro -o build/ai_inspector.pyro
+//      build/pyrovm.exe build/ai_inspector.pyro <path/to/plugin.pyro> [fn_name] [arg0] [arg1]
+// ============================================================
+import "../../lib/pyro_ai.cryo"
+
+fn decide_policy(string risk) -> string ={
+    return match risk {
+        "low" => "ALLOW_DIRECT",
+        "medium" => "REQUIRE_SANDBOX",
+        "high" => "QUARANTINE_SANDBOX_ONLY",
+        _ => "DENY"
+    };
+}
+
+string[] cli = args();
+if (len(cli) < 1) {
+    print("usage: pyro_ai_inspector_agent <plugin.pyro> [fn_name] [int_arg0] [int_arg1]");
+} else {
+    string target = cli[0];
+    map<string, any> audit = pyro_audit(target);
+    string risk = to_string(audit["risk_level"]);
+    string policy = decide_policy(risk);
+
+    print("target=" + target);
+    print("risk=" + risk + "|policy=" + policy);
+    print("manifest=" + pyro_ai_manifest(target));
+    print("tools=" + pyro_to_tools_json(target));
+
+    if (len(cli) >= 2) {
+        string fn_name = cli[1];
+        any[] call_args = [];
+        int i = 2;
+        while (i < len(cli)) {
+            call_args.push(to_int(cli[i]));
+            i = i + 1;
+        }
+        map<string, any> res = pyro_ai_safe_call(target, fn_name, call_args);
+        print("call_ok=" + to_string(res["ok"]) + "|result=" + to_string(res["result"]) + "|err=" + to_string(res["error"]));
+    }
+}

@@ -1,0 +1,93 @@
+// ============================================================
+//  Advanced Example 4 — Resilient Financial & Event Workflow
+//
+//  Showcases:
+//    - Struct destructuring `{string sku, int qty: count} = item;`
+//    - Array destructuring `[int lead, ...int[] tail] = ids;`
+//    - Array & map spread `[...a, ...b]` and `{...defaults, ...overrides}`
+//    - Optional chaining `?.` + null-coalescing assignment `??=`
+//    - Value / OR / range `match` expressions
+//    - Exact fixed-scale `decimal` arithmetic + `hmac_sha256` signing
+//    - `defer` LIFO audit cleanup + `retry(attempts, fn)` resilience
+//    - Functional helpers: `chunk`, `unique`, `take`, `drop`, `zip_arr`
+//
+//  Run:
+//      python Burnout/cryoc.py Cryo/examples/advanced/resilient_workflow.cryo --backend pyro --run
+// ============================================================
+
+struct Address {
+    string city;
+}
+
+struct Customer {
+    string name;
+    Address? addr;
+}
+
+struct LineItem {
+    string sku;
+    int qty;
+    decimal unit_price;
+}
+
+fn tier_discount_pct(int total_units) -> int ={
+    return match total_units {
+        0 => 0,
+        1 | 2 => 5,
+        3..=9 => 10,
+        10..=50 => 15,
+        _ => 20
+    };
+}
+
+fn process_order(Customer? cust, LineItem item, map<string, any> overrides) -> string ={
+    defer print("[audit] checkout_scope_closed");
+
+    // Struct destructuring with alias
+    {string sku, int qty: count, decimal unit_price} = item;
+
+    // Optional chaining + null-coalescing assignment
+    string? ship_city = cust?.addr?.city;
+    ship_city ??= "PICKUP-STORE";
+
+    // Map spread merging config defaults with overrides
+    map<string, any> base_cfg = {"currency": "BRL", "retries": 3, "channel": "web"};
+    map<string, any> cfg = {...base_cfg, ...overrides};
+
+    // Exact decimal math (no floating-point penny drift!)
+    decimal gross = dec_mul(unit_price, dec_from_int(count));
+    int disc_pct = tier_discount_pct(count);
+    decimal disc = dec_div(dec_mul(gross, dec_from_int(disc_pct)), dec_from_int(100));
+    decimal net = dec_sub(gross, disc);
+
+    // Retry transient gateway failure cleanly
+    int[] attempt_box = [0];
+    string tx_id = to_string(retry(3, () => {
+        attempt_box[0] = attempt_box[0] + 1;
+        if (attempt_box[0] < 2) {
+            throw("transient_timeout");
+        }
+        return "TX-" + sku + "-" + to_string(attempt_box[0]);
+    }));
+
+    string sig = substr(hmac_sha256("order-secret", tx_id + "|" + dec_to_string(net, 2)), 0, 12);
+    return tx_id + "|" + to_string(ship_city) + "|" + to_string(cfg["currency"]) + "|" + dec_to_string(net, 2) + "|disc=" + to_string(disc_pct) + "%|sig=" + sig;
+}
+
+Customer? c1 = Customer { name: "Ana", addr: Address { city: "Curitiba" } };
+Customer? c2 = Customer { name: "Joao", addr: null };
+
+LineItem li = LineItem { sku: "CRYO-PRO", qty: 5, unit_price: dec("19.99") };
+string r1 = process_order(c1, li, {"currency": "USD"});
+string r2 = process_order(c2, li, {});
+print("order1=" + r1);
+print("order2=" + r2);
+
+// Array spread, destructuring & functional collection pipeline
+int[] batch_a = [10, 20, 10, 30];
+int[] batch_b = [30, 40, 50];
+int[] merged = [5, ...batch_a, ...batch_b];
+any[] dedup = unique(merged);
+any[] chunks = chunk(dedup, 2);
+[int first_id, _, ...int[] rest_ids] = merged;
+print("unique_count=" + to_string(len(dedup)) + "|chunks=" + to_string(len(chunks)) + "|first=" + to_string(first_id) + "|rest_len=" + to_string(len(rest_ids)));

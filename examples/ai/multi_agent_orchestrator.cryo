@@ -1,0 +1,63 @@
+// ============================================================
+//  AI Example 2 — Native Multi-Agent LLM Orchestrator
+//
+//  Showcases Cryo's native AI primitives (`schema`, `skill`, `tool fn`,
+//  `schema_of`, `tools_json`, `skills_json`, `llm_try` with typed
+//  `LlmOk`/`LlmFailed` match, and concurrent `spawn`/`await` agents).
+//
+//  Works BOTH:
+//    - Live: set CRYO_LLM_URL=http://localhost:11434/v1/chat/completions
+//            (or OpenAI/Anthropic/local mock server)
+//    - Offline: degrades gracefully via `LlmFailed` without crashing!
+//
+//  Run:
+//      python Burnout/cryoc.py Cryo/examples/ai/multi_agent_orchestrator.cryo --backend go --run
+// ============================================================
+
+schema SecurityReview {
+    string status;
+    int score;
+    string summary;
+}
+
+skill CodeReviewer {
+    role: "Senior Cryo security and architecture reviewer",
+    focus: "memory safety, capability least-privilege, tail recursion"
+}
+
+tool fn calc_risk_score(int high_findings, int med_findings) -> int ={
+    int raw = 100 - high_findings * 30 - med_findings * 10;
+    return clamp(raw, 0, 100);
+}
+
+fn ask_specialist(string role, string question) -> string ={
+    string prompt = "[" + role + "] " + question;
+    LlmOutcome out = llm_try("gpt-4o-mini", prompt, {
+        "temperature": 0.0,
+        "max_tokens": 64
+    });
+    return match out {
+        LlmOk(text) => "LLM_OK:" + trim(text),
+        LlmFailed(kind, detail) => "FALLBACK:" + kind
+    };
+}
+
+// 1. Introspect declarative schemas, tools & skills at runtime
+string review_schema = schema_of(SecurityReview);
+string tool_specs = tools_json();
+bool has_reviewer = skill_has("CodeReviewer");
+int local_score = calc_risk_score(1, 2);
+
+print("schema_has_score=" + to_string(contains(review_schema, "score")));
+print("tools_has_calc=" + to_string(contains(tool_specs, "calc_risk_score")));
+print("skill_loaded=" + to_string(has_reviewer));
+print("local_risk_score=" + to_string(local_score));
+
+// 2. Concurrent specialist agent calls via spawn / await
+future<string> f_arch = spawn ask_specialist("Architect", "Evaluate modular Pyro VM boundaries.");
+future<string> f_sec  = spawn ask_specialist("Auditor", "Check capability sandbox invariants.");
+
+string r_arch = await f_arch;
+string r_sec  = await f_sec;
+print("agent_arch=" + r_arch);
+print("agent_sec=" + r_sec);
