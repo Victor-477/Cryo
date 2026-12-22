@@ -44,7 +44,8 @@ pub fn parallel_map(any[] items, int workers, fn(any) -> any work) -> any[] ={
         w = w + 1;
     }
 
-    thread_join_all(tids);
+    int ji0 = 0;
+    while (ji0 < len(tids)) { thread_join(tids[ji0]); ji0 = ji0 + 1; }
     chan_close(res_ch);
 
     any[] out = [];
@@ -83,7 +84,8 @@ pub fn parallel_for(int n, int workers, fn(int) -> int work) -> int ={
         tids.push(tid);
         w = w + 1;
     }
-    thread_join_all(tids);
+    int ji1 = 0;
+    while (ji1 < len(tids)) { thread_join(tids[ji1]); ji1 = ji1 + 1; }
     return atomic_load(done_cnt);
 }
 
@@ -139,7 +141,8 @@ pub fn parallel_for_chunked(int n, int workers, int chunk_size, fn(int, int) -> 
         tids.push(tid);
         w = w + 1;
     }
-    thread_join_all(tids);
+    int ji2 = 0;
+    while (ji2 < len(tids)) { thread_join(tids[ji2]); ji2 = ji2 + 1; }
     return atomic_load(total);
 }
 
@@ -171,7 +174,8 @@ pub fn parallel_tiles(int height, int workers, fn(int, int) -> int render_band) 
         }
         w = w + 1;
     }
-    thread_join_all(tids);
+    int ji3 = 0;
+    while (ji3 < len(tids)) { thread_join(tids[ji3]); ji3 = ji3 + 1; }
     return atomic_load(total);
 }
 

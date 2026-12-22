@@ -1,0 +1,441 @@
+// ============================================================
+//  Burnout Native — Intelligent Diagnostics, Code Advisor &
+//                   Offline Error Explainer (Phase 22)
+//
+//  Written strictly in the self-hosted Cryo subset so Burnout
+//  compiles itself cleanly in Stage-2 with zero external tools.
+// ============================================================
+
+fn diagMin3(int a, int b, int c) -> int ={
+    int m = a;
+    if (b < m) { m = b; }
+    if (c < m) { m = c; }
+    return m;
+}
+
+// Pure Cryo Levenshtein edit distance for "did you mean ...?" hints
+fn diagEditDist(string a, string b) -> int ={
+    int la = len(a);
+    int lb = len(b);
+    if (la == 0) { return lb; }
+    if (lb == 0) { return la; }
+    if (la > 32 || lb > 32) { return 99; }
+    int[] prev = [];
+    int[] curr = [];
+    int j = 0;
+    while (j <= lb) {
+        prev.push(j);
+        curr.push(0);
+        j = j + 1;
+    }
+    int i = 1;
+    while (i <= la) {
+        curr[0] = i;
+        string ca = a[i - 1];
+        j = 1;
+        while (j <= lb) {
+            int cost = 1;
+            if (ca == b[j - 1]) { cost = 0; }
+            curr[j] = diagMin3(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+            j = j + 1;
+        }
+        j = 0;
+        while (j <= lb) {
+            prev[j] = curr[j];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return prev[lb];
+}
+
+fn diagExtractQuoted(string msg) -> string ={
+    int q1 = find(msg, "'");
+    if (q1 < 0) { return ""; }
+    string rest = substr(msg, q1 + 1, len(msg) - q1 - 1);
+    int q2 = find(rest, "'");
+    if (q2 < 0) { return ""; }
+    return substr(rest, 0, q2);
+}
+
+fn diagCollectSymbols(string[] tt, string[] tv, string[] out) -> void ={
+    int i = 0;
+    int n = len(tt);
+    while (i < n) {
+        string t = tt[i];
+        if (t == "FN" && i + 1 < n && tt[i + 1] == "IDENT") {
+            out.push(tv[i + 1]);
+        } else if (t == "IDENT" && i + 1 < n && tt[i + 1] == "ASSIGN") {
+            out.push(tv[i]);
+        } else if (t == "STRUCT" && i + 1 < n && tt[i + 1] == "IDENT") {
+            out.push(tv[i + 1]);
+        }
+        i = i + 1;
+    }
+    // Common builtins for typo suggestions
+    string[] common = [
+        "print", "len", "substr", "split", "join", "trim", "upper", "lower",
+        "contains", "find", "replace", "to_string", "to_int", "to_number",
+        "read_file", "write_file", "file_exists", "json_encode", "json_decode",
+        "sha256", "hmac_sha256", "http_get", "http_post", "sleep", "monotonic_us",
+        "sqrt", "pow", "abs", "min", "max", "clamp", "sin", "cos", "tan", "atan2",
+        "cpu_count", "thread_spawn", "thread_join", "chan_new", "mutex_new", "atomic_new",
+        "fbuf_new", "fbuf_get", "fbuf_set", "surf_new", "surf_clear", "surf_rect",
+        "surf_line", "surf_circle", "surf_tri", "surf_blit", "surf_save_bmp", "surf_free"
+    ];
+    int ci = 0;
+    while (ci < len(common)) {
+        out.push(common[ci]);
+        ci = ci + 1;
+    }
+}
+
+fn diagClosestMatch(string target, string[] cands) -> string ={
+    if (target == "" || len(target) < 2) { return ""; }
+    string best = "";
+    int bestD = 3;
+    int i = 0;
+    while (i < len(cands)) {
+        string c = cands[i];
+        if (c != target) {
+            int d = diagEditDist(lower(target), lower(c));
+            if (d < bestD) {
+                bestD = d;
+                best = c;
+            }
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+fn diagClassifyCode(string msg) -> string ={
+    if (contains(msg, "undeclared variable")) { return "CRY-E0101"; }
+    if (contains(msg, "unknown function")) { return "CRY-E0102"; }
+    if (contains(msg, "expects ") && contains(msg, "argument")) { return "CRY-E0103"; }
+    if (contains(msg, "has no field")) { return "CRY-E0104"; }
+    if (contains(msg, "strings are immutable")) { return "CRY-E0105"; }
+    if (contains(msg, "duplicate") || contains(msg, "already declared")) { return "CRY-E0106"; }
+    return "CRY-E0100";
+}
+
+fn diagFixHint(string code, string sym, string suggestion) -> string ={
+    if (suggestion != "") {
+        return "Did you mean '" + suggestion + "'? Replace '" + sym + "' or declare it before use.";
+    }
+    if (code == "CRY-E0101") {
+        return "Declare '" + sym + "' with an explicit type before using it (e.g. `int " + sym + " = 0;`).";
+    }
+    if (code == "CRY-E0102") {
+        return "Define `fn " + sym + "(...)` or import the module that exports it (`import \"@std/...\";`).";
+    }
+    if (code == "CRY-E0103") {
+        return "Check the function signature and pass the exact number of arguments expected.";
+    }
+    if (code == "CRY-E0104") {
+        return "Check the struct declaration for valid field names (field names are case-sensitive).";
+    }
+    if (code == "CRY-E0105") {
+        return "Cryo strings are immutable; build a new string with `substr(...)` + concatenation instead of `s[i] = ...`.";
+    }
+    return "Run `burnout explain " + code + "` for details and examples.";
+}
+
+fn diagLocateLineCol(string[] lines, string sym, int[] outLC) -> void ={
+    outLC[0] = 1;
+    outLC[1] = 1;
+    if (sym == "") { return; }
+    int i = 0;
+    while (i < len(lines)) {
+        int col = find(lines[i], sym);
+        if (col >= 0) {
+            outLC[0] = i + 1;
+            outLC[1] = col + 1;
+            return;
+        }
+        i = i + 1;
+    }
+}
+
+fn diagEmitSmartErrors(string filePath, string src, string[] errs, string[] tt, string[] tv, bool asJson) -> void ={
+    string clean = replace(src, "\r\n", "\n");
+    string[] lines = split(clean, "\n");
+    string[] syms = [];
+    diagCollectSymbols(tt, tv, syms);
+
+    any[] jsonItems = [];
+    int i = 0;
+    while (i < len(errs)) {
+        string msg = errs[i];
+        string code = diagClassifyCode(msg);
+        string sym = diagExtractQuoted(msg);
+        string sugg = diagClosestMatch(sym, syms);
+        string hint = diagFixHint(code, sym, sugg);
+        int[] lc = [1, 1];
+        diagLocateLineCol(lines, sym, lc);
+        int lnNum = lc[0];
+        int colNum = lc[1];
+
+        if (asJson) {
+            map<string, any> item = {
+                "file": filePath,
+                "line": lnNum,
+                "column": colNum,
+                "code": code,
+                "severity": "error",
+                "message": msg,
+                "suggestion": sugg,
+                "hint": hint
+            };
+            jsonItems.push(item);
+        } else {
+            print("error[" + code + "]: " + msg);
+            print("  --> " + filePath + ":" + to_string(lnNum) + ":" + to_string(colNum));
+            if (lnNum >= 1 && lnNum <= len(lines)) {
+                string srcLine = lines[lnNum - 1];
+                string lnStr = to_string(lnNum);
+                print("   " + lnStr + " | " + srcLine);
+                string pad = repeat(" ", len(lnStr) + 4 + (colNum > 1 ? colNum - 1 : 0));
+                int carets = len(sym) > 0 ? len(sym) : 1;
+                print("  " + pad + repeat("^", carets));
+            }
+            print("  help: " + hint);
+            print("");
+        }
+        i = i + 1;
+    }
+
+    if (asJson) {
+        map<string, any> envl = {
+            "ok": false,
+            "file": filePath,
+            "error_count": len(errs),
+            "diagnostics": jsonItems
+        };
+        print(json_encode(envl));
+    }
+}
+
+// ── Smart Code Advisor (`burnout analyze <file> [--json]`) ──
+
+fn diagAnalyzeFile(string filePath, string src, bool asJson) -> int ={
+    string clean = replace(src, "\r\n", "\n");
+    string[] lines = split(clean, "\n");
+    any[] findings = [];
+
+    bool inLoop = false;
+    int loopDepth = 0;
+    bool sawMutexLock = false;
+    bool sawMutexUnlock = false;
+    bool sawPerms = false;
+    bool sawPriv = false;
+    int privLine = 1;
+    int prevReturnedAt = 0;
+    int braceDepth = 0;
+    int retDepth = 0 - 1;
+
+    int i = 0;
+    while (i < len(lines)) {
+        string raw = lines[i];
+        string tr = trim(raw);
+        int lno = i + 1;
+
+        if (starts_with(tr, "//") || tr == "") {
+            i = i + 1;
+            continue;
+        }
+
+        // Dead code immediately following an unconditional return at same depth
+        if (retDepth == braceDepth && !starts_with(tr, "}") && !starts_with(tr, "else")) {
+            map<string, any> d = {
+                "file": filePath, "line": lno, "code": "QUAL-001", "severity": "warning",
+                "message": "unreachable code after `return` (line " + to_string(prevReturnedAt) + ")",
+                "hint": "Remove dead statements or move them before the `return`."
+            };
+            findings.push(d);
+            retDepth = 0 - 1;
+        }
+
+        if (starts_with(tr, "permissions")) { sawPerms = true; }
+        if (contains(tr, "exec(") || contains(tr, "write_file(") || contains(tr, "http_post(")) {
+            if (!sawPriv) { sawPriv = true; privLine = lno; }
+        }
+        if (contains(tr, "mutex_lock(")) { sawMutexLock = true; }
+        if (contains(tr, "mutex_unlock(") || contains(tr, "with_lock(")) { sawMutexUnlock = true; }
+
+        // PERF-001: legacy bytecode framebuffer where native surf_* is >200x faster
+        if (contains(tr, "fb_new(") || contains(tr, "fb_rect(") || contains(tr, "fb_ppm(")) {
+            map<string, any> d = {
+                "file": filePath, "line": lno, "code": "PERF-001", "severity": "hint",
+                "message": "bytecode framebuffer helper (`fb_*`) detected in hot rendering path",
+                "hint": "Use native `surf_new`/`surf_rect`/`surf_tri`/`surf_save_bmp` (>200x faster & thread-safe)."
+            };
+            findings.push(d);
+        }
+
+        // PERF-002: per-item atomic parallel_for -> parallel_for_chunked
+        if (contains(tr, "parallel_for(") && !contains(tr, "parallel_for_chunked(")) {
+            map<string, any> d = {
+                "file": filePath, "line": lno, "code": "PERF-002", "severity": "hint",
+                "message": "per-item `parallel_for(...)` incurs an atomic fetch-add per iteration",
+                "hint": "For large entity/data loops, switch to `parallel_for_chunked(n, workers, chunk, fn)` (>3x faster)."
+            };
+            findings.push(d);
+        }
+
+        // Track loop scope for O(n^2) string concat detection
+        if (starts_with(tr, "while ") || starts_with(tr, "while(") || starts_with(tr, "for ") || starts_with(tr, "for(")) {
+            inLoop = true;
+            loopDepth = braceDepth + 1;
+        }
+        if (inLoop && contains(tr, " + \"") && contains(tr, " = ")) {
+            map<string, any> d = {
+                "file": filePath, "line": lno, "code": "PERF-003", "severity": "warning",
+                "message": "repeated string concatenation inside a loop can be O(n^2)",
+                "hint": "Accumulate pieces in a `string[]` buffer and call `join(parts, \"\")` once after the loop."
+            };
+            findings.push(d);
+        }
+
+        // Track braces & unconditional returns
+        int ci = 0;
+        while (ci < len(tr)) {
+            string ch = tr[ci];
+            if (ch == "{") { braceDepth = braceDepth + 1; }
+            if (ch == "}") {
+                braceDepth = braceDepth - 1;
+                if (braceDepth < 0) { braceDepth = 0; }
+                if (retDepth > braceDepth) { retDepth = 0 - 1; }
+                if (inLoop && braceDepth < loopDepth) { inLoop = false; }
+            }
+            ci = ci + 1;
+        }
+        if ((starts_with(tr, "return ") || tr == "return;") && !contains(tr, "if ") && !contains(tr, "if(")) {
+            prevReturnedAt = lno;
+            retDepth = braceDepth;
+        }
+
+        i = i + 1;
+    }
+
+    if (sawMutexLock && !sawMutexUnlock) {
+        map<string, any> d = {
+            "file": filePath, "line": 1, "code": "QUAL-002", "severity": "warning",
+            "message": "`mutex_lock()` found without a matching `mutex_unlock()` or `with_lock()`",
+            "hint": "Pair every `mutex_lock(m)` with `defer mutex_unlock(m);` or use `with_lock(m, () => { ... })`."
+        };
+        findings.push(d);
+    }
+    if (sawPriv && !sawPerms) {
+        map<string, any> d = {
+            "file": filePath, "line": privLine, "code": "SEC-001", "severity": "hint",
+            "message": "privileged I/O or process call without an explicit `permissions { ... }` block",
+            "hint": "Declare minimal capabilities (`permissions { write = \"...\"; }`) or verify with `burnout audit`."
+        };
+        findings.push(d);
+    }
+
+    if (asJson) {
+        map<string, any> rep = {
+            "file": filePath,
+            "count": len(findings),
+            "advisories": findings
+        };
+        print(json_encode(rep));
+        return len(findings);
+    }
+
+    print("=== BURNOUT CODE ADVISOR (" + filePath + ") ===");
+    if (len(findings) == 0) {
+        print("  OK — no performance, quality, or security advisories found.");
+        return 0;
+    }
+    int fi = 0;
+    while (fi < len(findings)) {
+        map<string, any> item = findings[fi];
+        print("  " + to_string(item["severity"]) + "[" + to_string(item["code"]) + "] "
+            + filePath + ":" + to_string(item["line"]) + " — " + to_string(item["message"]));
+        print("    tip: " + to_string(item["hint"]));
+        fi = fi + 1;
+    }
+    print("Total advisories: " + to_string(len(findings)) + " (run `burnout explain <CODE>` for details)");
+    return len(findings);
+}
+
+// ── Offline Error & Hint Explainer (`burnout explain <CODE>`) ──
+
+fn diagExplainCode(string rawCode) -> void ={
+    string c = upper(trim(rawCode));
+    if (c == "CRY-E0101") {
+        print("[CRY-E0101] Undeclared variable");
+        print("  Why   : A variable was read or assigned before being declared in scope.");
+        print("  Wrong : total = 42;");
+        print("  Fixed : int total = 42;");
+        return;
+    }
+    if (c == "CRY-E0102") {
+        print("[CRY-E0102] Unknown function");
+        print("  Why   : Called a function that is neither a builtin nor declared/imported.");
+        print("  Wrong : int r = double_it(5);");
+        print("  Fixed : fn double_it(int x) -> int ={ return x * 2; }  int r = double_it(5);");
+        return;
+    }
+    if (c == "CRY-E0103") {
+        print("[CRY-E0103] Function argument count mismatch");
+        print("  Why   : The call passed fewer or more arguments than the function declares.");
+        print("  Wrong : add(10);   // when fn add(int a, int b)");
+        print("  Fixed : add(10, 20);");
+        return;
+    }
+    if (c == "CRY-E0104") {
+        print("[CRY-E0104] Unknown struct field");
+        print("  Why   : Assigned or read a field name that does not exist on the struct.");
+        print("  Wrong : p.z = 1;   // when struct Point { int x; int y; }");
+        print("  Fixed : Add `int z;` to `struct Point` or fix the typo.");
+        return;
+    }
+    if (c == "CRY-E0105") {
+        print("[CRY-E0105] Strings are immutable");
+        print("  Why   : Cryo strings cannot be mutated in place via `s[i] = ...`.");
+        print("  Wrong : s[0] = \"A\";");
+        print("  Fixed : s = \"A\" + substr(s, 1, len(s) - 1);");
+        return;
+    }
+    if (c == "PERF-001") {
+        print("[PERF-001] Bytecode framebuffer vs Native Surface (`surf_*`)");
+        print("  Why   : `fb_new`/`fb_rect`/`fb_ppm` run pixel loops in bytecode (~26 ms).");
+        print("  Fixed : Use `surf_new(w, h)`, `surf_rect(...)`, `surf_tri(...)`, `surf_save_bmp(...)` (>200x faster).");
+        return;
+    }
+    if (c == "PERF-002") {
+        print("[PERF-002] Per-item atomic contention in `parallel_for`");
+        print("  Why   : Claiming 1 index per atomic causes heavy cache-line bouncing.");
+        print("  Fixed : Use `parallel_for_chunked(n, workers, 256, (int s, int e) => { ... })` (>3x faster).");
+        return;
+    }
+    if (c == "PERF-003") {
+        print("[PERF-003] Repeated string concatenation in a loop");
+        print("  Why   : `s = s + chunk` copies the entire string every iteration (O(n^2)).");
+        print("  Fixed : Push into `string[] buf = [];` and call `join(buf, \"\")` once.");
+        return;
+    }
+    if (c == "QUAL-001") {
+        print("[QUAL-001] Unreachable code after `return`");
+        print("  Why   : Statements after an unconditional `return` in the same block never execute.");
+        print("  Fixed : Remove dead statements or move them before `return`.");
+        return;
+    }
+    if (c == "QUAL-002") {
+        print("[QUAL-002] Mutex lock without unlock");
+        print("  Why   : Leaving a mutex locked deadlocks any waiting OS thread.");
+        print("  Fixed : Pair `mutex_lock(m)` with `defer mutex_unlock(m);` or use `with_lock(m, fn)`.");
+        return;
+    }
+    if (c == "SEC-001") {
+        print("[SEC-001] Privileged call without declared `permissions`");
+        print("  Why   : Declaring `permissions { ... }` enforces least-privilege at compile and VM runtime.");
+        print("  Fixed : Add `permissions { read = \"./data\"; write = \"./out\"; }` and audit with `burnout audit`.");
+        return;
+    }
+    print("Unknown code '" + c + "'. Known codes: CRY-E0101..CRY-E0105, PERF-001..PERF-003, QUAL-001..QUAL-002, SEC-001.");
+}

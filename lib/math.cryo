@@ -1,0 +1,53 @@
+// ============================================================
+//  Cryo Standard Library — Pure Math Utilities (`@std/math.cryo`)
+//  100% compatible with both the reference compiler AND native
+//  self-hosted Burnout (`burnout.exe`, zero external runtime).
+// ============================================================
+
+pub fn deg_to_rad(number deg) -> number ={
+    return deg * 3.141592653589793 / 180.0;
+}
+
+pub fn rad_to_deg(number rad) -> number ={
+    return rad * 180.0 / 3.141592653589793;
+}
+
+pub fn clamp_num(number x, number lo, number hi) -> number ={
+    if (x < lo) { return lo; }
+    if (x > hi) { return hi; }
+    return x;
+}
+
+pub fn lerp_num(number a, number b, number t) -> number ={
+    return a + (b - a) * t;
+}
+
+pub fn vec2_dist(number x0, number y0, number x1, number y1) -> number ={
+    number dx = x1 - x0;
+    number dy = y1 - y0;
+    return sqrt(dx * dx + dy * dy);
+}
+
+pub fn factorial(int n) -> int ={
+    int acc = 1;
+    int i = 2;
+    while (i <= n) {
+        acc = acc * i;
+        i = i + 1;
+    }
+    return acc;
+}
+
+pub fn fibonacci(int n) -> int ={
+    if (n <= 1) { return n; }
+    int a = 0;
+    int b = 1;
+    int i = 2;
+    while (i <= n) {
+        int c = a + b;
+        a = b;
+        b = c;
+        i = i + 1;
+    }
+    return b;
+}
