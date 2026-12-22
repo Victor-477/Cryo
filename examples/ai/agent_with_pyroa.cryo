@@ -1,0 +1,59 @@
+// ============================================================
+//  Phase 24 Example — Dual Output (.pyro + .pyroa) AI Agent
+//
+//  Compiling this file emits TWO artifacts automatically:
+//    1. agent_with_pyroa.pyro   — executable Pyro VM bytecode
+//    2. agent_with_pyroa.pyroa  — AI-native binary instructions
+//
+//  Build with Burnout native (zero Python):
+//    burnout build Cryo/examples/ai/agent_with_pyroa.cryo
+//    burnout pyroa inspect Cryo/examples/ai/agent_with_pyroa.pyroa
+//    burnout pyroa decode  Cryo/examples/ai/agent_with_pyroa.pyroa
+//    burnout run   Cryo/examples/ai/agent_with_pyroa.pyro
+// ============================================================
+
+/// @role Industrial Telemetry & Anomaly Triage AI Agent
+/// @goal Evaluate live sensor metrics deterministically and trigger safe alerts
+/// @rule Always validate sensor bounds before emitting a maintenance ticket
+/// @rule Strictly enforce read-only behavior when telemetry is out of range
+/// @deny Never execute shell commands or modify production PLC registers directly
+/// @flow ingest_reading
+/// @flow classify_severity
+/// @flow emit_structured_verdict
+/// @ctx Operates inside Pyro VM sandbox with companion .pyroa contract
+
+schema SensorReading {
+    int sensor_id;
+    number temp_c;
+    number pressure_bar;
+}
+
+schema TriageVerdict {
+    int sensor_id;
+    string severity;
+    bool requires_shutdown;
+}
+
+tool fn classify_severity(number temp_c, number pressure_bar) -> string ={
+    if (temp_c >= 95.0 || pressure_bar >= 12.0) {
+        return "CRITICAL";
+    }
+    if (temp_c >= 75.0 || pressure_bar >= 9.0) {
+        return "WARN";
+    }
+    return "OK";
+}
+
+tool fn requires_shutdown(number temp_c, number pressure_bar) -> bool ={
+    return temp_c >= 95.0 || pressure_bar >= 12.0;
+}
+
+pub fn triage_summary(int sid, number temp_c, number pressure_bar) -> string ={
+    string sev = classify_severity(temp_c, pressure_bar);
+    bool stop = requires_shutdown(temp_c, pressure_bar);
+    return "sensor=" + to_string(sid) + " severity=" + sev + " shutdown=" + to_string(stop);
+}
+
+print(triage_summary(101, 68.5, 6.2));
+print(triage_summary(202, 82.0, 9.5));
+print(triage_summary(303, 98.4, 13.1));

@@ -248,6 +248,7 @@ fn lex(string src, string[] tt, string[] tv) -> void ={
         // two-character ones below, or "..=" is eaten as ".." and "<<=" as
         // "<<", and the trailing "=" then reads as an assignment (11.28).
         if (c == "." && d == "." && e == "=") { pushTok(tt, tv, "RANGE_INCL", "..="); i = i + 3; continue; }
+        if (c == "?" && d == "?" && e == "=") { pushTok(tt, tv, "NULL_COAL_ASSIGN", "??="); i = i + 3; continue; }
         if (c == "<" && d == "<" && e == "=") { pushTok(tt, tv, "SHL_ASSIGN", "<<="); i = i + 3; continue; }
         if (c == ">" && d == ">" && e == "=") { pushTok(tt, tv, "SHR_ASSIGN", ">>="); i = i + 3; continue; }
 

@@ -49,6 +49,10 @@ _BUILTIN_NAMES = {
     'write_bytes', 'read_bytes', 'self_exe', 'run_pyro', 'pyro_run_capture', 'pyro_call', 'polyglot_exec',
     'cpu_count', 'thread_spawn', 'thread_join', 'chan_new', 'chan_send', 'chan_recv', 'chan_try_recv', 'chan_close',
     'mutex_new', 'mutex_lock', 'mutex_unlock', 'atomic_new', 'atomic_load', 'atomic_store', 'atomic_add', 'atomic_cas',
+    'sin', 'cos', 'tan', 'atan2', 'exp', 'log', 'monotonic_us',
+    'fbuf_new', 'fbuf_get', 'fbuf_set', 'fbuf_len', 'fbuf_free',
+    'surf_new', 'surf_clear', 'surf_set', 'surf_get', 'surf_rect',
+    'surf_line', 'surf_circle', 'surf_tri', 'surf_blit', 'surf_save_bmp', 'surf_free',
     'read_file', 'args', 'http_serve', 'to_string', 'to_int', 'to_number',
     'true', 'false', 'null'
 }
@@ -800,6 +804,8 @@ class Parser:
         if tok.type == TokenType.SWITCH:  return self._switch()
         if tok.type == TokenType.MATCH:   return self._match_stmt()
         if tok.type == TokenType.LBRACKET: return self._destructure_array()
+        if tok.type == TokenType.LBRACE and self._is_struct_destructure_ahead():
+            return self._destructure_struct()
         if tok.type == TokenType.ASSERT:  return self._assert()
         if tok.type in (TokenType.SAFE, TokenType.UNSAFE): return self._safety()
         if tok.type == TokenType.BREAK:
@@ -831,23 +837,49 @@ class Parser:
                 return self._var_decl()
             if nt.type == TokenType.ASSIGN:
                 return self._assign()
+            if nt.type == TokenType.NULL_COAL_ASSIGN:
+                name = self._advance().value
+                self._advance()
+                val = self._expr()
+                self._opt_semi()
+                node = If(BinaryExpr('==', Identifier(name), Literal('null', None)),
+                          [Assignment(name, val)], None)
+                node.line = tok.line
+                return node
             if nt.type in COMPOUND_OPS:
                 return self._compound()
             if nt.type in (TokenType.PLUS_PLUS, TokenType.MINUS_MINUS):
                 return self._increment()
             # expression (possible target of indexed or field assignment: m[k] = v, s.f = v)
             expr = self._postfix()
-            if isinstance(expr, IndexAccess) and self._match(TokenType.ASSIGN):
-                self._advance()
-                val = self._expr()
-                self._opt_semi()
-                return IndexAssignment(expr.obj, expr.index, val, line=tok.line)
+            if isinstance(expr, IndexAccess):
+                if self._match(TokenType.ASSIGN):
+                    self._advance()
+                    val = self._expr()
+                    self._opt_semi()
+                    return IndexAssignment(expr.obj, expr.index, val, line=tok.line)
+                if self._match(TokenType.NULL_COAL_ASSIGN):
+                    self._advance()
+                    val = self._expr()
+                    self._opt_semi()
+                    node = If(BinaryExpr('==', expr, Literal('null', None)),
+                              [IndexAssignment(expr.obj, expr.index, val, line=tok.line)], None)
+                    node.line = tok.line
+                    return node
             if isinstance(expr, FieldAccess):
                 if self._match(TokenType.ASSIGN):
                     self._advance()
                     val = self._expr()
                     self._opt_semi()
                     return FieldAssignment(expr.obj, expr.field, val, line=tok.line)
+                if self._match(TokenType.NULL_COAL_ASSIGN):
+                    self._advance()
+                    val = self._expr()
+                    self._opt_semi()
+                    node = If(BinaryExpr('==', expr, Literal('null', None)),
+                              [FieldAssignment(expr.obj, expr.field, val, line=tok.line)], None)
+                    node.line = tok.line
+                    return node
                 if self._match(*COMPOUND_OPS):
                     op_tok = self._advance()
                     bin_op = op_tok.value[:-1]
@@ -2124,6 +2156,64 @@ class Parser:
                 self._note_decl(bn, bt)
         return out
 
+    def _is_struct_destructure_ahead(self) -> bool:
+        """True if `{ ... }` is immediately followed by `=` (struct/map destructuring)."""
+        i = self.pos
+        n = len(self.tokens)
+        depth = 0
+        while i < n:
+            t = self.tokens[i].type
+            if t == TokenType.LBRACE:
+                depth += 1
+            elif t == TokenType.RBRACE:
+                depth -= 1
+                if depth == 0:
+                    return (i + 1 < n and self.tokens[i + 1].type == TokenType.ASSIGN)
+            elif t == TokenType.EOF:
+                return False
+            i += 1
+        return False
+
+    def _destructure_struct(self):
+        """Parse `{T field, T other: alias} = expr;` -> typed VarDecls reading fields."""
+        ltok = self._expect(TokenType.LBRACE)
+        bindings = []  # (vtype, field_name, local_name)
+        while not self._match(TokenType.RBRACE, TokenType.EOF):
+            vtype = self._parse_type()
+            fname = self._expect(TokenType.IDENT).value
+            lname = fname
+            if self._match(TokenType.COLON):
+                self._advance()
+                lname = self._expect(TokenType.IDENT).value
+            bindings.append((vtype, fname, lname))
+            if self._match(TokenType.COMMA):
+                self._advance()
+            elif not self._match(TokenType.RBRACE):
+                t = self._cur()
+                raise ParseError(
+                    f"[Syntax Error] Line {t.line}: expected ',' or '}}' in struct "
+                    f"destructuring, got {t.type.name} ({t.value!r})")
+        self._expect(TokenType.RBRACE)
+        self._expect(TokenType.ASSIGN)
+        rhs = self._expr()
+        self._opt_semi()
+        out = []
+        if isinstance(rhs, Identifier):
+            recv = rhs
+        else:
+            t = self._static_type(rhs) or 'any'
+            tmp = f"__sdst_{self._gen_id()}"
+            vd0 = VarDecl(t, tmp, rhs)
+            vd0.line = ltok.line
+            out.append(vd0)
+            recv = Identifier(tmp)
+        for vt, fname, lname in bindings:
+            vd = VarDecl(vt, lname, FieldAccess(recv, fname))
+            vd.line = ltok.line
+            out.append(vd)
+            self._note_decl(lname, vt)
+        return out
+
     def _parse_match_atom_lit(self):
         """Parse a literal (optionally signed numeric) inside a value/range match pattern."""
         t = self._cur()
@@ -2883,42 +2973,93 @@ class Parser:
             if self._match(TokenType.RBRACKET):
                 self._advance()
                 return ArrayLiteral([])
-            first = self._expr()
-            if self._match(TokenType.FOR):
-                return self._parse_list_comprehension(first)
-            elems = [first]
+            # Check for leading spread `...expr` or normal element / comprehension
+            if self._match(TokenType.RANGE) and self._peek().type == TokenType.DOT:
+                self._advance(); self._advance()
+                items = [('spread', self._expr())]
+            else:
+                first = self._expr()
+                if self._match(TokenType.FOR):
+                    return self._parse_list_comprehension(first)
+                items = [('elem', first)]
             if self._match(TokenType.COMMA):
                 self._advance()
             while not self._match(TokenType.RBRACKET):
-                elems.append(self._expr())
+                if self._match(TokenType.RANGE) and self._peek().type == TokenType.DOT:
+                    self._advance(); self._advance()
+                    items.append(('spread', self._expr()))
+                else:
+                    items.append(('elem', self._expr()))
                 if self._match(TokenType.COMMA):
                     self._advance()
             self._expect(TokenType.RBRACKET)
-            return ArrayLiteral(elems)
+            if not any(k == 'spread' for k, _ in items):
+                return ArrayLiteral([v for _k, v in items])
+            chunks = []
+            buf = []
+            for kind, val in items:
+                if kind == 'spread':
+                    if buf:
+                        chunks.append(ArrayLiteral(buf))
+                        buf = []
+                    chunks.append(val)
+                else:
+                    buf.append(val)
+            if buf:
+                chunks.append(ArrayLiteral(buf))
+            acc = chunks[0]
+            for ch in chunks[1:]:
+                acc = CallExpr('concat', [acc, ch], line=tok.line)
+            return acc
 
-        # map literal or map comprehension
+        # map literal, map spread `{...base, "k": v}`, or map comprehension
         if tok.type == TokenType.LBRACE:
             self._advance()
             if self._match(TokenType.RBRACE):
                 self._advance()
                 return MapLiteral([])
-            first_k = self._expr()
-            self._expect(TokenType.COLON)
-            first_v = self._expr()
-            if self._match(TokenType.FOR):
-                return self._parse_map_comprehension(first_k, first_v)
-            pairs = [(first_k, first_v)]
+            if self._match(TokenType.RANGE) and self._peek().type == TokenType.DOT:
+                self._advance(); self._advance()
+                mitems = [('spread', self._expr())]
+            else:
+                first_k = self._expr()
+                self._expect(TokenType.COLON)
+                first_v = self._expr()
+                if self._match(TokenType.FOR):
+                    return self._parse_map_comprehension(first_k, first_v)
+                mitems = [('pair', (first_k, first_v))]
             if self._match(TokenType.COMMA):
                 self._advance()
             while not self._match(TokenType.RBRACE):
-                k = self._expr()
-                self._expect(TokenType.COLON)
-                v = self._expr()
-                pairs.append((k, v))
+                if self._match(TokenType.RANGE) and self._peek().type == TokenType.DOT:
+                    self._advance(); self._advance()
+                    mitems.append(('spread', self._expr()))
+                else:
+                    k = self._expr()
+                    self._expect(TokenType.COLON)
+                    v = self._expr()
+                    mitems.append(('pair', (k, v)))
                 if self._match(TokenType.COMMA):
                     self._advance()
             self._expect(TokenType.RBRACE)
-            return MapLiteral(pairs)
+            if not any(k == 'spread' for k, _ in mitems):
+                return MapLiteral([v for _k, v in mitems])
+            mchunks = []
+            pbuf = []
+            for kind, val in mitems:
+                if kind == 'spread':
+                    if pbuf:
+                        mchunks.append(MapLiteral(pbuf))
+                        pbuf = []
+                    mchunks.append(val)
+                else:
+                    pbuf.append(val)
+            if pbuf:
+                mchunks.append(MapLiteral(pbuf))
+            acc = mchunks[0]
+            for mc in mchunks[1:]:
+                acc = self._desugar_str_builtin('map_merge', [acc, mc], tok.line)
+            return acc
 
         # new StructName { campo: val, ... }
         if tok.type == TokenType.NEW:
@@ -3527,6 +3668,8 @@ class Parser:
         'popcount': 1, 'rotl32': 2, 'rotr32': 2,
         'in_range': 3, 'lerp': 3, 'implies': 2, 'xor_bool': 2,
         'thread_join_all': 1, 'with_lock': 2,
+        'map_merge': 2, 'take': 2, 'drop': 2, 'chunk': 2,
+        'unique': 1, 'flatten': 1, 'zip_arr': 2, 'retry': 2,
     }
 
     _STR_HELPERS = {
@@ -4973,6 +5116,118 @@ fn __cryo_with_lock(int m, fn() -> any work) -> any ={
     mutex_lock(m);
     defer mutex_unlock(m);
     return work();
+}
+'''),
+        # ── Phase 20: spread merge, functional collection & reliability helpers (0 natives) ──
+        'map_merge': ('__cryo_map_merge', 'map<string,any>', r'''
+fn __cryo_map_merge(map<string, any> a, map<string, any> b) -> map<string, any> ={
+    map<string, any> out = {};
+    string[] ka = keys(a);
+    int i = 0;
+    while (i < len(ka)) {
+        string k = ka[i];
+        out[k] = a[k];
+        i = i + 1;
+    }
+    string[] kb = keys(b);
+    int j = 0;
+    while (j < len(kb)) {
+        string k = kb[j];
+        out[k] = b[k];
+        j = j + 1;
+    }
+    return out;
+}
+'''),
+        'take': ('__cryo_take', 'any[]', r'''
+fn __cryo_take(any[] xs, int n) -> any[] ={
+    if (n <= 0) { return []; }
+    int end = n > len(xs) ? len(xs) : n;
+    return slice(xs, 0, end);
+}
+'''),
+        'drop': ('__cryo_drop', 'any[]', r'''
+fn __cryo_drop(any[] xs, int n) -> any[] ={
+    if (n <= 0) { return slice(xs, 0, len(xs)); }
+    if (n >= len(xs)) { return []; }
+    return slice(xs, n, len(xs));
+}
+'''),
+        'chunk': ('__cryo_chunk', 'any[]', r'''
+fn __cryo_chunk(any[] xs, int size) -> any[] ={
+    if (size <= 0) { return []; }
+    any[] out = [];
+    int n = len(xs);
+    int i = 0;
+    while (i < n) {
+        int end = i + size;
+        if (end > n) { end = n; }
+        out.push(slice(xs, i, end));
+        i = i + size;
+    }
+    return out;
+}
+'''),
+        'unique': ('__cryo_unique', 'any[]', r'''
+fn __cryo_unique(any[] xs) -> any[] ={
+    any[] out = [];
+    int i = 0;
+    while (i < len(xs)) {
+        if (index_of(out, xs[i]) < 0) {
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+'''),
+        'flatten': ('__cryo_flatten', 'any[]', r'''
+fn __cryo_flatten(any[] xs) -> any[] ={
+    any[] out = [];
+    int i = 0;
+    while (i < len(xs)) {
+        any[] sub = xs[i];
+        int j = 0;
+        while (j < len(sub)) {
+            out.push(sub[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+'''),
+        'zip_arr': ('__cryo_zip_arr', 'any[]', r'''
+fn __cryo_zip_arr(any[] a, any[] b) -> any[] ={
+    int n = len(a) < len(b) ? len(a) : len(b);
+    any[] out = [];
+    int i = 0;
+    while (i < n) {
+        out.push([a[i], b[i]]);
+        i = i + 1;
+    }
+    return out;
+}
+'''),
+        'retry': ('__cryo_retry', 'any', r'''
+fn __cryo_retry(int attempts, fn() -> any work) -> any ={
+    int max_try = attempts < 1 ? 1 : attempts;
+    int i = 0;
+    string last_err = "";
+    while (i < max_try) {
+        bool failed = false;
+        any res = null;
+        try {
+            res = work();
+        } catch (string e) {
+            failed = true;
+            last_err = e;
+        }
+        if (!failed) { return res; }
+        i = i + 1;
+    }
+    throw(last_err);
+    return null;
 }
 '''),
     }

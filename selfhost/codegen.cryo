@@ -293,6 +293,29 @@ fn nativeId(string name) -> int ={
     if (name == "atomic_store"){ return 94; }
     if (name == "atomic_add")  { return 95; }
     if (name == "atomic_cas")  { return 96; }
+    if (name == "sin")         { return 97; }
+    if (name == "cos")         { return 98; }
+    if (name == "tan")         { return 99; }
+    if (name == "atan2")       { return 100; }
+    if (name == "exp")         { return 101; }
+    if (name == "log")         { return 102; }
+    if (name == "monotonic_us"){ return 103; }
+    if (name == "fbuf_new")    { return 104; }
+    if (name == "fbuf_get")    { return 105; }
+    if (name == "fbuf_set")    { return 106; }
+    if (name == "fbuf_len")    { return 107; }
+    if (name == "fbuf_free")   { return 108; }
+    if (name == "surf_new")    { return 109; }
+    if (name == "surf_clear")  { return 110; }
+    if (name == "surf_set")    { return 111; }
+    if (name == "surf_get")    { return 112; }
+    if (name == "surf_rect")   { return 113; }
+    if (name == "surf_line")   { return 114; }
+    if (name == "surf_circle") { return 115; }
+    if (name == "surf_tri")    { return 116; }
+    if (name == "surf_blit")   { return 117; }
+    if (name == "surf_save_bmp"){ return 118; }
+    if (name == "surf_free")   { return 119; }
     return -1;
 }
 // consumes a type annotation at the cursor: primitive/custom IDENT, map<...> /

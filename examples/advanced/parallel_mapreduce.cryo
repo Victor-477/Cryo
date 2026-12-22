@@ -1,0 +1,98 @@
+// ============================================================
+//  Advanced Example 2 — Multi-Core Parallel Map-Reduce Engine
+//
+//  Showcases:
+//    - Real OS-scheduled threads (`thread_spawn`, `thread_join_all`, `cpu_count`)
+//    - Thread-safe CSP channels (`chan_new`, `chan_send`, `chan_recv`, `chan_close`)
+//    - Lock-free 64-bit atomics (`atomic_new`, `atomic_add`, `atomic_max`)
+//    - Mutexes with `defer mutex_unlock(m)` inside thread closures
+//    - `Cryo/lib/threads.cryo` (`parallel_map`, `parallel_for`, `atomic_max`)
+//
+//  Run:
+//      python Burnout/cryoc.py Cryo/examples/advanced/parallel_mapreduce.cryo --backend pyro --run
+//      python Burnout/cryoc.py Cryo/examples/advanced/parallel_mapreduce.cryo --backend go --run
+// ============================================================
+import "../../lib/threads.cryo"
+
+fn is_prime(int n) -> bool ={
+    if (n < 2) { return false; }
+    if (n == 2) { return true; }
+    if ((n & 1) == 0) { return false; }
+    int d = 3;
+    while (d * d <= n) {
+        if (n % d == 0) { return false; }
+        d = d + 2;
+    }
+    return true;
+}
+
+fn count_primes_in(int lo, int hi) -> int ={
+    int c = 0;
+    int x = lo;
+    while (x <= hi) {
+        if (is_prime(x)) { c = c + 1; }
+        x = x + 1;
+    }
+    return c;
+}
+
+int cores = cpu_count();
+print("cores_ok=" + to_string(cores >= 1));
+
+// 1. Parallel Map over 4 numeric ranges (1..2000 -> 303 primes total)
+any[] ranges = [[1, 500], [501, 1000], [1001, 1500], [1501, 2000]];
+any[] counts = parallel_map(ranges, 4, (any r) => {
+    int lo = to_int(r[0]);
+    int hi = to_int(r[1]);
+    return count_primes_in(lo, hi);
+});
+
+int total_primes = to_int(counts[0]) + to_int(counts[1]) + to_int(counts[2]) + to_int(counts[3]);
+print("primes_1_to_2000=" + to_string(total_primes));
+
+// 2. Parallel For + Lock-free Atomic Max
+int max_sq = atomic_new(0);
+int sum_sq = atomic_new(0);
+int ran = parallel_for(50, 4, (int i) => {
+    int sq = (i + 1) * (i + 1);
+    atomic_add(sum_sq, sq);
+    atomic_max(max_sq, sq);
+    return 0;
+});
+print("parallel_for=" + to_string(ran) + "|sum_sq=" + to_string(atomic_load(sum_sq)) + "|max_sq=" + to_string(atomic_load(max_sq)));
+
+// 3. CSP Producer/Consumer Pipeline with Mutex + defer
+int ch = chan_new(16);
+int lk = mutex_new();
+int reduced = atomic_new(0);
+
+int[] producers = [];
+int p = 0;
+while (p < 4) {
+    int start = p * 10 + 1;
+    producers.push(thread_spawn(() => {
+        int i = 0;
+        while (i < 10) {
+            chan_send(ch, start + i);
+            i = i + 1;
+        }
+        return 0;
+    }));
+    p = p + 1;
+}
+
+int consumer = thread_spawn(() => {
+    while (true) {
+        any v = chan_recv(ch);
+        if (v == null) { break; }
+        mutex_lock(lk);
+        defer mutex_unlock(lk);
+        atomic_add(reduced, to_int(v));
+    }
+    return 0;
+});
+
+thread_join_all(producers);
+chan_close(ch);
+thread_join(consumer);
+print("csp_sum_1_to_40=" + to_string(atomic_load(reduced)));

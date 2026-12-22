@@ -34,7 +34,7 @@ pub fn parallel_map(any[] items, int workers, fn(any) -> any work) -> any[] ={
             while (true) {
                 any job = chan_recv(job_ch);
                 if (job == null) { break; }
-                int idx = job[0];
+                int idx = to_int(job[0]);
                 any val = work(job[1]);
                 chan_send(res_ch, [idx, val]);
             }
@@ -44,7 +44,8 @@ pub fn parallel_map(any[] items, int workers, fn(any) -> any work) -> any[] ={
         w = w + 1;
     }
 
-    thread_join_all(tids);
+    int ji0 = 0;
+    while (ji0 < len(tids)) { thread_join(tids[ji0]); ji0 = ji0 + 1; }
     chan_close(res_ch);
 
     any[] out = [];
@@ -53,7 +54,7 @@ pub fn parallel_map(any[] items, int workers, fn(any) -> any work) -> any[] ={
     while (true) {
         any pair = chan_recv(res_ch);
         if (pair == null) { break; }
-        int idx = pair[0];
+        int idx = to_int(pair[0]);
         out[idx] = pair[1];
     }
     return out;
@@ -83,7 +84,8 @@ pub fn parallel_for(int n, int workers, fn(int) -> int work) -> int ={
         tids.push(tid);
         w = w + 1;
     }
-    thread_join_all(tids);
+    int ji1 = 0;
+    while (ji1 < len(tids)) { thread_join(tids[ji1]); ji1 = ji1 + 1; }
     return atomic_load(done_cnt);
 }
 
@@ -103,4 +105,107 @@ pub fn atomic_min(int a, int candidate) -> int ={
         if (candidate >= cur) { return cur; }
         if (atomic_cas(a, cur, candidate)) { return candidate; }
     }
+}
+
+/// Chunked dynamic work-stealing parallel loop for [0, n).
+/// Claims `chunk_size` iterations per atomic fetch-add, cutting cache-line
+/// contention by 64x-1024x in ECS, physics, and simulation loops.
+/// `work(start, end)` processes indices `start <= i < end` and returns items done.
+pub fn parallel_for_chunked(int n, int workers, int chunk_size, fn(int, int) -> int work) -> int ={
+    if (n <= 0) { return 0; }
+    int nw = workers > 0 ? workers : cpu_count();
+    if (nw > n) { nw = n; }
+    if (nw < 1) { nw = 1; }
+    int cs = chunk_size > 0 ? chunk_size : max(1, n / (nw * 4));
+    if (nw == 1) {
+        return work(0, n);
+    }
+
+    int cursor = atomic_new(0);
+    int total = atomic_new(0);
+    int[] tids = [];
+    int w = 0;
+    while (w < nw) {
+        int tid = thread_spawn(() => {
+            int local_sum = 0;
+            while (true) {
+                int end_i = atomic_add(cursor, cs);
+                int start_i = end_i - cs;
+                if (start_i >= n) { break; }
+                if (end_i > n) { end_i = n; }
+                local_sum = local_sum + work(start_i, end_i);
+            }
+            atomic_add(total, local_sum);
+            return local_sum;
+        });
+        tids.push(tid);
+        w = w + 1;
+    }
+    int ji2 = 0;
+    while (ji2 < len(tids)) { thread_join(tids[ji2]); ji2 = ji2 + 1; }
+    return atomic_load(total);
+}
+
+/// Partitions a framebuffer of `height` scanlines into disjoint horizontal bands
+/// `[y0, y1)` across `workers` OS threads. Disjoint rows allow lock-free,
+/// race-free parallel rendering directly onto a shared `surf_*` handle.
+pub fn parallel_tiles(int height, int workers, fn(int, int) -> int render_band) -> int ={
+    if (height <= 0) { return 0; }
+    int nw = workers > 0 ? workers : cpu_count();
+    if (nw > height) { nw = height; }
+    if (nw < 1) { nw = 1; }
+    if (nw == 1) {
+        return render_band(0, height);
+    }
+
+    int total = atomic_new(0);
+    int[] tids = [];
+    int w = 0;
+    while (w < nw) {
+        int y0 = (w * height) / nw;
+        int y1 = ((w + 1) * height) / nw;
+        if (y1 > y0) {
+            int tid = thread_spawn(() => {
+                int r = render_band(y0, y1);
+                atomic_add(total, r);
+                return r;
+            });
+            tids.push(tid);
+        }
+        w = w + 1;
+    }
+    int ji3 = 0;
+    while (ji3 < len(tids)) { thread_join(tids[ji3]); ji3 = ji3 + 1; }
+    return atomic_load(total);
+}
+
+/// Creates a reusable multi-phase synchronization barrier for `parties` threads.
+/// Handle layout: `[parties, arrived_atomic, generation_atomic]`.
+pub fn barrier_new(int parties) -> int[] ={
+    int p = parties < 1 ? 1 : parties;
+    return [p, atomic_new(0), atomic_new(0)];
+}
+
+/// Waits until all `parties` threads reach the barrier, then releases them
+/// together and advances the generation so the barrier can be reused next frame.
+pub fn barrier_wait(int[] b) -> int ={
+    int parties = b[0];
+    int arrived_a = b[1];
+    int gen_a = b[2];
+    int my_gen = atomic_load(gen_a);
+    int count = atomic_add(arrived_a, 1);
+    if (count == parties) {
+        atomic_store(arrived_a, 0);
+        atomic_add(gen_a, 1);
+        return my_gen + 1;
+    }
+    int spins = 0;
+    while (atomic_load(gen_a) == my_gen) {
+        spins = spins + 1;
+        if (spins > 256) {
+            sleep(0);
+            spins = 0;
+        }
+    }
+    return my_gen + 1;
 }

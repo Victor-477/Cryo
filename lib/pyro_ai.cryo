@@ -94,6 +94,15 @@ pub fn pyro_native_name(int nid) -> string ={
         73 => "typeof", 74 => "byte_len",
         75 => "read_bytes", 76 => "self_exe", 77 => "run_pyro",
         78 => "pyro_run_capture", 79 => "pyro_call", 80 => "polyglot_exec",
+        81 => "cpu_count", 82 => "thread_spawn", 83 => "thread_join",
+        84 => "chan_new", 85 => "chan_send", 86 => "chan_recv", 87 => "chan_try_recv", 88 => "chan_close",
+        89 => "mutex_new", 90 => "mutex_lock", 91 => "mutex_unlock",
+        92 => "atomic_new", 93 => "atomic_load", 94 => "atomic_store", 95 => "atomic_add", 96 => "atomic_cas",
+        97 => "sin", 98 => "cos", 99 => "tan", 100 => "atan2", 101 => "exp", 102 => "log",
+        103 => "monotonic_us",
+        104 => "fbuf_new", 105 => "fbuf_get", 106 => "fbuf_set", 107 => "fbuf_len", 108 => "fbuf_free",
+        109 => "surf_new", 110 => "surf_clear", 111 => "surf_set", 112 => "surf_get", 113 => "surf_rect",
+        114 => "surf_line", 115 => "surf_circle", 116 => "surf_tri", 117 => "surf_blit", 118 => "surf_save_bmp", 119 => "surf_free",
         _ => "native_" + to_string(nid)
     };
 }
@@ -102,7 +111,7 @@ pub fn pyro_native_name(int nid) -> string ={
 pub fn pyro_native_capability(int nid) -> string ={
     return match nid {
         28 | 75 => "fs.read",
-        27 | 58 | 59 | 61 | 64 | 72 => "fs.write",
+        27 | 58 | 59 | 61 | 64 | 72 | 118 => "fs.write",
         24 | 25 | 30 | 52 | 53 | 54 => "net",
         63 => "exec",
         62 => "env",
@@ -466,4 +475,117 @@ pub fn pyro_ai_safe_call(string path, string fn_name, any[] fn_args) -> map<stri
     res["audit_risk"] = audit["risk_level"];
     res["capabilities"] = audit["capabilities"];
     return res;
+}
+
+// ── Phase 24: PYROA v1 (.pyroa) AI-Native Instruction Reader ──
+
+fn _pa_hex_byte(int b) -> string ={
+    string h = "0123456789ABCDEF";
+    int v = b & 255;
+    return substr(h, (v >> 4) & 15, 1) + substr(h, v & 15, 1);
+}
+
+fn _pa_read_utf8(int[] b, int off, int n) -> string ={
+    string tbl = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    string[] parts = [];
+    int i = 0;
+    while (i < n) {
+        int c = b[off + i] & 255;
+        if (c >= 32 && c <= 126 && c != 37 && c != 43) {
+            parts.push(substr(tbl, c - 32, 1));
+        } else {
+            parts.push("%" + _pa_hex_byte(c));
+        }
+        i = i + 1;
+    }
+    return url_decode(join(parts, ""));
+}
+
+/// Parses and verifies a `.pyroa` AI-native instruction binary (PYROA v1).
+pub fn pyroa_inspect(string path) -> map<string, any> ={
+    if (!file_exists(path)) {
+        return { "valid": false, "sha256_valid": false, "path": path, "error": "file not found" };
+    }
+    int[] b = read_bytes(path);
+    int total = len(b);
+    if (total < 82 || b[0] != 80 || b[1] != 89 || b[2] != 82 || b[3] != 79 || b[4] != 65) {
+        return { "valid": false, "sha256_valid": false, "path": path, "error": "invalid PYROA header" };
+    }
+    int ver = b[5];
+    if (ver != 1) {
+        return { "valid": false, "sha256_valid": false, "path": path, "error": "unsupported PYROA version" };
+    }
+    int flags = b[6];
+    int raw_bytes = _pa_u32(b, 8);
+    int ir_len = _pa_u32(b, 12);
+    int ndict = _pa_u16(b, 16);
+
+    int off = 18;
+    string[] dict_terms = [];
+    int di = 0;
+    while (di < ndict) {
+        if (off + 2 > total) {
+            return { "valid": false, "sha256_valid": false, "path": path, "error": "truncated dictionary" };
+        }
+        int tlen = _pa_u16(b, off);
+        off = off + 2;
+        if (off + tlen > total) {
+            return { "valid": false, "sha256_valid": false, "path": path, "error": "truncated dictionary entry" };
+        }
+        dict_terms.push(_pa_read_utf8(b, off, tlen));
+        off = off + tlen;
+        di = di + 1;
+    }
+    if (off + ir_len + 64 > total) {
+        return { "valid": false, "sha256_valid": false, "path": path, "error": "truncated IR or SHA-256 footer" };
+    }
+    string ir_compact = _pa_read_utf8(b, off, ir_len);
+    off = off + ir_len;
+    string stored_sha = _pa_read_utf8(b, off, 64);
+
+    string canon = "PYROA1|" + to_string(flags) + "|" + join(dict_terms, "|") + "|" + ir_compact;
+    bool sha_ok = (stored_sha == sha256(canon));
+
+    string ir_expanded = ir_compact;
+    int ri = len(dict_terms) - 1;
+    while (ri >= 0) {
+        ir_expanded = replace(ir_expanded, "$" + to_string(ri), dict_terms[ri]);
+        ri = ri - 1;
+    }
+
+    int savings = raw_bytes > 0 ? (100 - (total * 100 / raw_bytes)) : 0;
+    return {
+        "valid": sha_ok,
+        "sha256_valid": sha_ok,
+        "path": path,
+        "version": ver,
+        "flags": flags,
+        "from_cryo": (flags & 2) != 0,
+        "has_tools": (flags & 4) != 0,
+        "has_schemas": (flags & 8) != 0,
+        "has_perms": (flags & 16) != 0,
+        "file_bytes": total,
+        "raw_bytes": raw_bytes,
+        "ir_bytes": ir_len,
+        "savings_pct": savings,
+        "dict_size": ndict,
+        "sha256": stored_sha,
+        "ir_compact": ir_compact,
+        "ir_expanded": ir_expanded
+    };
+}
+
+/// Returns true iff `path` is a valid, untampered PYROA v1 file.
+pub fn pyroa_verify(string path) -> bool ={
+    map<string, any> info = pyroa_inspect(path);
+    return info["valid"] == true && info["sha256_valid"] == true;
+}
+
+/// Verifies and returns the expanded AI-native instruction IR from a `.pyroa` file.
+pub fn pyroa_decode(string path) -> string ={
+    map<string, any> info = pyroa_inspect(path);
+    if (info["sha256_valid"] != true) {
+        throw("[pyro_ai] invalid or tampered .pyroa file: " + path);
+    }
+    return info["ir_expanded"];
 }

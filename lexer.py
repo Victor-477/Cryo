@@ -106,6 +106,7 @@ class TokenType(Enum):
     ARROW     = auto()
     FAT_ARROW = auto()   # => (lambda)
     NULL_COAL = auto()
+    NULL_COAL_ASSIGN = auto()
     QUESTION_DOT = auto()
     QUESTION  = auto()
     # Punctuation
@@ -510,7 +511,11 @@ class Lexer:
             elif ch == '?':
                 self._advance()
                 if self._peek() == '?':
-                    self._advance(); tokens.append(Token(TokenType.NULL_COAL, '??', sl, sc))
+                    self._advance()
+                    if self._peek() == '=':
+                        self._advance(); tokens.append(Token(TokenType.NULL_COAL_ASSIGN, '??=', sl, sc))
+                    else:
+                        tokens.append(Token(TokenType.NULL_COAL, '??', sl, sc))
                 elif self._peek() == '.':
                     self._advance(); tokens.append(Token(TokenType.QUESTION_DOT, '?.', sl, sc))
                 else:

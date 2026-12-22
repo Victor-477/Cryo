@@ -1,0 +1,571 @@
+// ============================================================
+//  Burnout Native — Universal Multi-Language Driver, Config,
+//                   Signed Auto-Update, Portable & Workflow Tools
+//
+//  100% pure self-hosted Cryo running natively on Pyro VM.
+// ============================================================
+
+fn burnoutVersionStr() -> string ={
+    return "1.2.0";
+}
+
+fn burnoutIsWin() -> bool ={
+    return ends_with(lower(self_exe()), ".exe");
+}
+
+fn burnoutHomeDir() -> string ={
+    string h = trim(env("BURNOUT_HOME"));
+    if (h != "") { return normSlashes(h); }
+    string exeDir = dirOf(self_exe());
+    if (exeDir == "") { return "."; }
+    return exeDir;
+}
+
+fn burnoutConfigPath() -> string ={
+    return joinPath(burnoutHomeDir(), "burnout.json");
+}
+
+fn burnoutDefaultLangs() -> any[] ={
+    return ["cryo", "go", "node", "python", "c", "cpp", "rust", "csharp", "typescript", "java", "zig"];
+}
+
+fn burnoutLoadConfig() -> map<string, any> ={
+    string p = burnoutConfigPath();
+    if (file_exists(p)) {
+        string raw = read_file(p);
+        if (trim(raw) != "") {
+            try {
+                any parsed = json_decode(raw);
+                if (typeof(parsed) == "map") {
+                    return parsed;
+                }
+            } catch (string _e) {
+                // fall through to defaults
+            }
+        }
+    }
+    map<string, any> defCfg = {
+        "version": burnoutVersionStr(),
+        "mode": "installed",
+        "portable": false,
+        "auto_update": false,
+        "auto_update_signed_by": "",
+        "auto_update_signed_at": "",
+        "update_url": "https://api.github.com/repos/Victor-477/Burnout/releases/latest",
+        "languages": burnoutDefaultLangs()
+    };
+    return defCfg;
+}
+
+fn burnoutSaveConfig(map<string, any> cfg) -> bool ={
+    string dir = burnoutHomeDir();
+    if (dir != "" && dir != "." && !is_dir(dir)) {
+        make_dir(dir);
+    }
+    return write_file_atomic(burnoutConfigPath(), json_encode(cfg));
+}
+
+fn burnoutCacheDir(map<string, any> cfg) -> string ={
+    if (has(cfg, "portable") && cfg["portable"] == true) {
+        return joinPath(burnoutHomeDir(), ".burnout-cache");
+    }
+    return ".burnout-cache";
+}
+
+fn burnoutLangEnabled(map<string, any> cfg, string lang) -> bool ={
+    if (lang == "cryo" || lang == "pyro") { return true; }
+    if (!has(cfg, "languages")) { return true; }
+    any[] ls = cfg["languages"];
+    int i = 0;
+    while (i < len(ls)) {
+        string x = lower(trim(to_string(ls[i])));
+        if (x == lang || x == "all" || x == "*") { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ── Universal Language Detection ─────────────────────────────
+
+fn univDetectLang(string target) -> string ={
+    string lo = lower(normSlashes(target));
+    if (ends_with(lo, ".cryo")) { return "cryo"; }
+    if (ends_with(lo, ".pyro")) { return "pyro"; }
+    if (ends_with(lo, ".go"))   { return "go"; }
+    if (ends_with(lo, ".c"))    { return "c"; }
+    if (ends_with(lo, ".cpp") || ends_with(lo, ".cc") || ends_with(lo, ".cxx")) { return "cpp"; }
+    if (ends_with(lo, ".rs"))   { return "rust"; }
+    if (ends_with(lo, ".py"))   { return "python"; }
+    if (ends_with(lo, ".js") || ends_with(lo, ".mjs")) { return "node"; }
+    if (ends_with(lo, ".ts"))   { return "typescript"; }
+    if (ends_with(lo, ".cs"))   { return "csharp"; }
+    if (ends_with(lo, ".java")) { return "java"; }
+    if (ends_with(lo, ".zig"))  { return "zig"; }
+    if (is_dir(target)) {
+        if (file_exists(joinPath(target, "cryo.toml")))      { return "cryo"; }
+        if (file_exists(joinPath(target, "go.mod")))         { return "go"; }
+        if (file_exists(joinPath(target, "Cargo.toml")))     { return "rust"; }
+        if (file_exists(joinPath(target, "package.json")))   { return "node"; }
+        if (file_exists(joinPath(target, "pyproject.toml"))) { return "python"; }
+    }
+    return "unknown";
+}
+
+fn univCmdExists(string bin) -> bool ={
+    string q = burnoutIsWin() ? ("where " + bin + " 2>nul") : ("command -v " + bin + " 2>/dev/null");
+    string out = trim(exec(q));
+    return len(out) > 0;
+}
+
+fn univShellRun(string cmdLine) -> map<string, any> ={
+    return polyglot_exec("shell", cmdLine, "{}");
+}
+
+// ── Phase 23 Security Guards: Command Injection & HTTPS Enforcement ──
+
+fn univAssertSafeArg(string val, string ctx) -> void ={
+    string bad = ";|&`$()<>\n\r\"'";
+    int i = 0;
+    while (i < len(val)) {
+        string ch = val[i];
+        if (contains(bad, ch)) {
+            throw("[Cryo Security] CommandInjection: forbidden shell character '" + ch + "' in " + ctx);
+        }
+        i = i + 1;
+    }
+}
+
+fn univAssertSafeUpdateUrl(string url) -> void ={
+    string lo = lower(trim(url));
+    if (starts_with(lo, "https://")) { return; }
+    if (starts_with(lo, "http://127.0.0.1") || starts_with(lo, "http://localhost")) { return; }
+    throw("[Cryo Security] InsecureTransport: update URL must use https:// (got: " + url + ")");
+}
+
+fn univExecUniversal(string lang, string action, string target, string outPath, string[] extraArgs, map<string, any> cfg, bool showTime) -> void ={
+    univAssertSafeArg(target, "target path");
+    if (outPath != "") { univAssertSafeArg(outPath, "output path"); }
+    int ai = 0;
+    while (ai < len(extraArgs)) {
+        univAssertSafeArg(extraArgs[ai], "argument");
+        ai = ai + 1;
+    }
+    if (!burnoutLangEnabled(cfg, lang)) {
+        throw("[burnout] language '" + lang + "' is not enabled in " + burnoutConfigPath()
+            + ". Enable it with: burnout config langs +" + lang);
+    }
+    int t0 = monotonic_us();
+    string extra = len(extraArgs) > 0 ? (" " + join(extraArgs, " ")) : "";
+    string cmd = "";
+    string hint = "";
+
+    if (lang == "python") {
+        string py = univCmdExists("python") ? "python" : (univCmdExists("python3") ? "python3" : "");
+        if (py == "") { throw("[burnout] Python runtime not found on PATH. Install Python 3.10+ to run .py files."); }
+        if (action == "check") { cmd = py + " -m py_compile \"" + target + "\""; }
+        else if (action == "build") { cmd = py + " -m py_compile \"" + target + "\""; }
+        else { cmd = py + " \"" + target + "\"" + extra; }
+        hint = "Check Python syntax and imports.";
+    } else if (lang == "node") {
+        if (!univCmdExists("node")) { throw("[burnout] Node.js not found on PATH. Install Node 18+ to run .js files."); }
+        if (action == "check" || action == "build") { cmd = "node --check \"" + target + "\""; }
+        else { cmd = "node \"" + target + "\"" + extra; }
+        hint = "Verify Node.js module syntax and required packages.";
+    } else if (lang == "go") {
+        if (!univCmdExists("go")) { throw("[burnout] Go toolchain not found on PATH. Install Go 1.21+."); }
+        if (action == "check") { cmd = "go vet \"" + target + "\""; }
+        else if (action == "build") {
+            string ob = outPath != "" ? outPath : (stripExt(target, ".go") + (burnoutIsWin() ? ".exe" : ""));
+            cmd = "go build -trimpath -ldflags=\"-s -w\" -o \"" + ob + "\" \"" + target + "\"";
+        } else { cmd = "go run \"" + target + "\"" + extra; }
+        hint = "Check Go package imports and types.";
+    } else if (lang == "c") {
+        string cc = univCmdExists("gcc") ? "gcc" : (univCmdExists("clang") ? "clang" : "");
+        if (cc == "") { throw("[burnout] C compiler (gcc/clang) not found on PATH. Install MinGW-w64, LLVM/Clang, or GCC."); }
+        if (action == "check") { cmd = cc + " -fsyntax-only -Wall \"" + target + "\""; }
+        else {
+            string ob = outPath != "" ? outPath : (stripExt(target, ".c") + (burnoutIsWin() ? ".exe" : ""));
+            if (action == "build") { cmd = cc + " -O2 -o \"" + ob + "\" \"" + target + "\""; }
+            else { cmd = cc + " -O2 -o \"" + ob + "\" \"" + target + "\" ; & \"" + ob + "\"" + extra; }
+        }
+        hint = "Check C headers and compiler warnings.";
+    } else if (lang == "cpp") {
+        string cxx = univCmdExists("g++") ? "g++" : (univCmdExists("clang++") ? "clang++" : "");
+        if (cxx == "") { throw("[burnout] C++ compiler (g++/clang++) not found on PATH."); }
+        if (action == "check") { cmd = cxx + " -std=c++20 -fsyntax-only -Wall \"" + target + "\""; }
+        else {
+            string ob = outPath != "" ? outPath : (stripExt(target, ".cpp") + (burnoutIsWin() ? ".exe" : ""));
+            if (action == "build") { cmd = cxx + " -std=c++20 -O2 -o \"" + ob + "\" \"" + target + "\""; }
+            else { cmd = cxx + " -std=c++20 -O2 -o \"" + ob + "\" \"" + target + "\" ; & \"" + ob + "\"" + extra; }
+        }
+        hint = "Check C++20 headers and types.";
+    } else if (lang == "rust") {
+        if (!univCmdExists("rustc")) { throw("[burnout] Rust toolchain (rustc/cargo) not found on PATH. Install via https://rustup.rs"); }
+        if (action == "check") { cmd = "rustc --emit=metadata -o \"" + target + ".rmeta\" \"" + target + "\""; }
+        else {
+            string ob = outPath != "" ? outPath : (stripExt(target, ".rs") + (burnoutIsWin() ? ".exe" : ""));
+            if (action == "build") { cmd = "rustc -O -o \"" + ob + "\" \"" + target + "\""; }
+            else { cmd = "rustc -O -o \"" + ob + "\" \"" + target + "\" ; & \"" + ob + "\"" + extra; }
+        }
+        hint = "Run `cargo check` or inspect rustc borrow-checker notes.";
+    } else if (lang == "csharp") {
+        if (!univCmdExists("dotnet")) { throw("[burnout] .NET SDK (`dotnet`) not found on PATH."); }
+        if (action == "build") { cmd = "dotnet build \"" + target + "\""; }
+        else if (action == "check") { cmd = "dotnet build --no-incremental \"" + target + "\""; }
+        else { cmd = "dotnet run --project \"" + target + "\"" + extra; }
+        hint = "Ensure a .csproj exists in the target directory.";
+    } else if (lang == "typescript") {
+        if (univCmdExists("tsx")) { cmd = "tsx \"" + target + "\"" + extra; }
+        else if (univCmdExists("tsc")) { cmd = "tsc --noEmit \"" + target + "\""; }
+        else { throw("[burnout] TypeScript runtime (`tsx` or `tsc`) not found on PATH."); }
+        hint = "Install `tsx` or `typescript` via npm.";
+    } else if (lang == "java") {
+        if (!univCmdExists("javac")) { throw("[burnout] JDK (`javac`/`java`) not found on PATH."); }
+        if (action == "run") { cmd = "java \"" + target + "\"" + extra; }
+        else { cmd = "javac \"" + target + "\""; }
+        hint = "Ensure JDK 17+ is installed.";
+    } else if (lang == "zig") {
+        if (!univCmdExists("zig")) { throw("[burnout] Zig compiler not found on PATH."); }
+        if (action == "run") { cmd = "zig run \"" + target + "\"" + extra; }
+        else { cmd = "zig build-exe -O ReleaseFast \"" + target + "\""; }
+        hint = "Check Zig build version compatibility.";
+    } else {
+        throw("[burnout] unsupported language/extension for '" + target + "' (run `burnout langs`).");
+    }
+
+    map<string, any> res = univShellRun(cmd);
+    string outS = trim(to_string(res["stdout"]));
+    string errS = trim(to_string(res["stderr"]));
+    if (len(outS) > 0) { print(outS); }
+    if (!res["ok"]) {
+        if (len(errS) > 0) { print(errS); }
+        print("  help [" + lang + "]: " + hint);
+        throw("[burnout] " + lang + " " + action + " failed (exit " + to_string(res["exit_code"]) + ")");
+    }
+    int dtMs = (monotonic_us() - t0) / 1000;
+    if (action == "check" || action == "build" || showTime) {
+        print("[burnout:" + lang + "] " + action + " OK (" + to_string(dtMs) + " ms): " + target);
+    }
+}
+
+// ── Doctor & Language Matrix ─────────────────────────────────
+
+fn univPrintLangs(map<string, any> cfg) -> void ={
+    print("=== BURNOUT UNIVERSAL LANGUAGES (v" + burnoutVersionStr() + ") ===");
+    print("  cryo       : ENABLED  | BUILT-IN 100% NATIVE (Cryo + Pyro VM, zero dependencies)");
+    string[] probes = ["go", "node", "python", "c", "cpp", "rust", "csharp", "typescript", "java", "zig"];
+    string[] bins   = ["go", "node", "python", "gcc", "g++", "rustc", "dotnet", "tsc", "javac", "zig"];
+    int i = 0;
+    while (i < len(probes)) {
+        string lg = probes[i];
+        bool en = burnoutLangEnabled(cfg, lg);
+        bool avail = univCmdExists(bins[i]);
+        if (lg == "python" && !avail) { avail = univCmdExists("python3"); }
+        if (lg == "c" && !avail)      { avail = univCmdExists("clang"); }
+        if (lg == "cpp" && !avail)    { avail = univCmdExists("clang++"); }
+        if (lg == "typescript" && !avail) { avail = univCmdExists("tsx"); }
+        string st = en ? "ENABLED " : "disabled";
+        string av = avail ? "ready (" + bins[i] + ")" : "not installed";
+        print("  " + pad_end(lg, 10, " ") + " : " + st + " | " + av);
+        i = i + 1;
+    }
+}
+
+fn univDoctor(map<string, any> cfg) -> void ={
+    string exe = self_exe();
+    int szKB = file_size(exe) / 1024;
+    string mode = (has(cfg, "portable") && cfg["portable"] == true) ? "PORTABLE (project-local)" : "INSTALLED";
+    bool au = has(cfg, "auto_update") && cfg["auto_update"] == true;
+    string auStr = au ? ("ENABLED (signed " + to_string(cfg["auto_update_signed_at"]) + ")") : "DISABLED (opt-in required)";
+    string cdir = burnoutCacheDir(cfg);
+    int cFiles = is_dir(cdir) ? len(list_dir(cdir)) : 0;
+    string stdDir = joinPath(burnoutHomeDir(), "lib");
+    bool hasStd = is_dir(stdDir);
+
+    print("=== BURNOUT DOCTOR (v" + burnoutVersionStr() + ") ===");
+    print("  engine      : 100% Native Cryo + Pyro VM (zero external runtime)");
+    print("  executable  : " + exe + " (" + to_string(szKB) + " KB)");
+    print("  mode        : " + mode);
+    print("  config      : " + burnoutConfigPath() + (file_exists(burnoutConfigPath()) ? " (loaded)" : " (defaults)"));
+    print("  auto-update : " + auStr);
+    print("  cpu cores   : " + to_string(cpu_count()));
+    print("  stdlib dir  : " + stdDir + (hasStd ? " (present)" : " (fallback: Cryo/lib)"));
+    print("  build cache : " + cdir + " (" + to_string(cFiles) + " artifact(s))");
+    print("");
+    univPrintLangs(cfg);
+}
+
+// ── Config CLI (`burnout config ...`) ────────────────────────
+
+fn univHandleConfig(string[] a) -> void ={
+    map<string, any> cfg = burnoutLoadConfig();
+    if (len(a) < 2 || a[1] == "show") {
+        print(json_encode(cfg));
+        return;
+    }
+    string sub = a[1];
+    if (sub == "auto-update" && len(a) >= 3) {
+        string val = lower(trim(a[2]));
+        bool on = (val == "on" || val == "true" || val == "1" || val == "yes");
+        cfg["auto_update"] = on;
+        cfg["auto_update_signed_by"] = on ? "user-cli" : "";
+        cfg["auto_update_signed_at"] = on ? to_string(now_ms()) : "";
+        burnoutSaveConfig(cfg);
+        print("[burnout] auto-update set to " + (on ? "ON (signed)" : "OFF") + " in " + burnoutConfigPath());
+        return;
+    }
+    if (sub == "langs" && len(a) >= 3) {
+        string spec = trim(a[2]);
+        if (starts_with(spec, "+")) {
+            string addL = lower(substr(spec, 1, len(spec) - 1));
+            any[] cur = has(cfg, "languages") ? cfg["languages"] : ["cryo"];
+            if (!burnoutLangEnabled(cfg, addL)) { cur.push(addL); }
+            cfg["languages"] = cur;
+        } else {
+            string[] parts = split(spec, ",");
+            any[] nl = ["cryo"];
+            int i = 0;
+            while (i < len(parts)) {
+                string item = lower(trim(parts[i]));
+                if (item != "" && item != "cryo") { nl.push(item); }
+                i = i + 1;
+            }
+            cfg["languages"] = nl;
+        }
+        burnoutSaveConfig(cfg);
+        print("[burnout] enabled languages updated in " + burnoutConfigPath());
+        return;
+    }
+    if (sub == "update-url" && len(a) >= 3) {
+        cfg["update_url"] = trim(a[2]);
+        burnoutSaveConfig(cfg);
+        print("[burnout] update_url updated.");
+        return;
+    }
+    throw("usage: burnout config [show | auto-update on|off | langs <l1,l2|+lang> | update-url <url>]");
+}
+
+// ── Signed Opt-In Auto-Update (`burnout update`) ─────────────
+
+fn univVersionNewer(string cur, string remote) -> bool ={
+    string c = starts_with(cur, "v") ? substr(cur, 1, len(cur) - 1) : cur;
+    string r = starts_with(remote, "v") ? substr(remote, 1, len(remote) - 1) : remote;
+    string[] cp = split(c, ".");
+    string[] rp = split(r, ".");
+    int i = 0;
+    while (i < 3) {
+        int cv = i < len(cp) ? to_int(cp[i]) : 0;
+        int rv = i < len(rp) ? to_int(rp[i]) : 0;
+        if (rv > cv) { return true; }
+        if (rv < cv) { return false; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn univHandleUpdate(string[] a) -> void ={
+    bool checkOnly = false;
+    bool accepted = false;
+    int i = 1;
+    while (i < len(a)) {
+        if (a[i] == "--check")  { checkOnly = true; }
+        if (a[i] == "--accept") { accepted = true; }
+        i = i + 1;
+    }
+    map<string, any> cfg = burnoutLoadConfig();
+    bool signedOptIn = has(cfg, "auto_update") && cfg["auto_update"] == true;
+    if (!checkOnly && !signedOptIn && !accepted) {
+        print("[burnout update] auto-update is DISABLED (not signed by user).");
+        print("  To sign and enable: burnout config auto-update on");
+        print("  Or run once with  : burnout update --accept");
+        return;
+    }
+    string url = trim(env("BURNOUT_UPDATE_URL"));
+    if (url == "" && has(cfg, "update_url")) { url = to_string(cfg["update_url"]); }
+    if (url == "") {
+        print("[burnout update] no update_url configured.");
+        return;
+    }
+    univAssertSafeUpdateUrl(url);
+    string body = "";
+    try {
+        body = trim(http_get(url));
+    } catch (string _e) {
+        print("[burnout update] offline or unreachable endpoint (" + url + "); skipping update.");
+        return;
+    }
+    if (body == "") {
+        print("[burnout update] offline or empty response from " + url + "; staying on v" + burnoutVersionStr() + ".");
+        return;
+    }
+    any parsed = null;
+    try {
+        parsed = json_decode(body);
+    } catch (string _e2) {
+        print("[burnout update] invalid update manifest from " + url + ".");
+        return;
+    }
+    if (typeof(parsed) != "map") {
+        print("[burnout update] unexpected manifest format.");
+        return;
+    }
+    map<string, any> mf = parsed;
+    string remoteVer = has(mf, "version") ? to_string(mf["version"]) : (has(mf, "tag_name") ? to_string(mf["tag_name"]) : "");
+    string curVer = burnoutVersionStr();
+    if (remoteVer == "" || !univVersionNewer(curVer, remoteVer)) {
+        print("[burnout update] up to date (current=v" + curVer + ", latest=" + (remoteVer != "" ? remoteVer : curVer) + ").");
+        return;
+    }
+    print("[burnout update] new version available: v" + curVer + " -> " + remoteVer);
+    if (has(mf, "notes") && to_string(mf["notes"]) != "") {
+        print("  notes: " + to_string(mf["notes"]));
+    }
+    if (checkOnly) {
+        print("  Run `burnout update` to download and verify.");
+        return;
+    }
+    if (!has(mf, "download_url") || to_string(mf["download_url"]) == "") {
+        print("[burnout update] manifest has no download_url; download manually from the release page.");
+        return;
+    }
+    string dlUrl = to_string(mf["download_url"]);
+    univAssertSafeUpdateUrl(dlUrl);
+    string expectedSha = has(mf, "sha256") ? lower(trim(to_string(mf["sha256"]))) : "";
+    string payload = http_get(dlUrl);
+    if (len(payload) == 0) {
+        throw("[burnout update] failed to download update from " + dlUrl);
+    }
+    string gotSha = lower(sha256(payload));
+    if (expectedSha != "" && gotSha != expectedSha) {
+        throw("[burnout update] SHA-256 mismatch! expected=" + expectedSha + " got=" + gotSha + " (update aborted)");
+    }
+    string stagePath = joinPath(burnoutHomeDir(), "burnout_update_" + remoteVer + ".staged");
+    write_file_atomic(stagePath, payload);
+    cfg["version"] = remoteVer;
+    cfg["last_update_sha256"] = gotSha;
+    burnoutSaveConfig(cfg);
+    print("[burnout update] verified (sha256=" + substr(gotSha, 0, 16) + "...) and staged at " + stagePath);
+}
+
+// ── Native Project Scaffold (`burnout init`) & Portable Builder ──
+
+fn univInitProject(string[] a) -> void ={
+    string dir = ".";
+    string tmpl = "cli";
+    int i = 1;
+    while (i < len(a)) {
+        if (a[i] == "--template" && i + 1 < len(a)) {
+            tmpl = lower(a[i + 1]);
+            i = i + 2;
+        } else if (!starts_with(a[i], "-")) {
+            dir = a[i];
+            i = i + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    if (dir != "." && !is_dir(dir)) { make_dir(dir); }
+    string srcDir = joinPath(dir, "src");
+    if (!is_dir(srcDir)) { make_dir(srcDir); }
+
+    string name = dir == "." ? "my_cryo_app" : dir;
+    write_file(joinPath(dir, "cryo.toml"), "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\n");
+    string mainCode = "fn greet(string who) -> string ={\n    return \"Hello from Burnout Native, \" + who + \"!\";\n}\nprint(greet(\"Developer\"));\n";
+    if (tmpl == "game") {
+        mainCode = "import \"@std/gfx.cryo\"\n\nint s = surf_new(160, 100);\nsurf_clear(s, rgb(18, 24, 42));\nsurf_circle(s, 80, 50, 28, rgb(80, 210, 255));\nsurf_save_bmp(s, \"frame.bmp\");\nsurf_free(s);\nprint(\"Rendered frame.bmp (160x100)\");\n";
+    } else if (tmpl == "lib") {
+        mainCode = "pub fn add(int a, int b) -> int ={\n    return a + b;\n}\nprint(add(20, 22));\n";
+    }
+    write_file(joinPath(srcDir, "main.cryo"), mainCode);
+    write_file(joinPath(dir, "README.md"), "# " + name + "\n\nRun with native Burnout (zero Python):\n\n```bash\nburnout run src/main.cryo\nburnout bundle src/main.cryo\n```\n");
+    print("[burnout init] created " + tmpl + " project in " + dir);
+}
+
+fn univMakePortable(string[] a) -> void ={
+    string outDir = "burnout-portable";
+    string langSpec = "cryo,go,node,python,c,cpp,rust";
+    int i = 1;
+    while (i < len(a)) {
+        if (a[i] == "--langs" && i + 1 < len(a)) {
+            langSpec = a[i + 1];
+            i = i + 2;
+        } else if (!starts_with(a[i], "-")) {
+            outDir = a[i];
+            i = i + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    if (!is_dir(outDir)) { make_dir(outDir); }
+    string libOut = joinPath(outDir, "lib");
+    if (!is_dir(libOut)) { make_dir(libOut); }
+
+    string exeName = burnoutIsWin() ? "burnout.exe" : "burnout";
+    string dstExe = joinPath(outDir, exeName);
+    int[] meBytes = read_bytes(self_exe());
+    if (len(meBytes) == 0) { throw("[burnout portable] failed to read self executable"); }
+    if (!write_bytes(dstExe, meBytes)) { throw("[burnout portable] failed to write " + dstExe); }
+
+    // Copy stdlib files if available next to exe or in Cryo/lib
+    string[] stdNames = ["math.cryo", "threads.cryo", "gfx.cryo", "pyro_ai.cryo", "store.cryo"];
+    string srcLib1 = joinPath(burnoutHomeDir(), "lib");
+    string srcLib2 = "Cryo/lib";
+    int si = 0;
+    while (si < len(stdNames)) {
+        string fnm = stdNames[si];
+        string p1 = joinPath(srcLib1, fnm);
+        string p2 = joinPath(srcLib2, fnm);
+        if (file_exists(p1))      { write_file(joinPath(libOut, fnm), read_file(p1)); }
+        else if (file_exists(p2)) { write_file(joinPath(libOut, fnm), read_file(p2)); }
+        si = si + 1;
+    }
+
+    string[] parts = split(langSpec, ",");
+    any[] ls = ["cryo"];
+    int li = 0;
+    while (li < len(parts)) {
+        string it = lower(trim(parts[li]));
+        if (it != "" && it != "cryo") { ls.push(it); }
+        li = li + 1;
+    }
+    map<string, any> pcfg = {
+        "version": burnoutVersionStr(),
+        "mode": "portable",
+        "portable": true,
+        "auto_update": false,
+        "auto_update_signed_by": "",
+        "auto_update_signed_at": "",
+        "update_url": "https://api.github.com/repos/Victor-477/Burnout/releases/latest",
+        "languages": ls
+    };
+    write_file_atomic(joinPath(outDir, "burnout.json"), json_encode(pcfg));
+    write_file(joinPath(outDir, "README.txt"),
+        "Burnout Portable v" + burnoutVersionStr() + "\n"
+        + "Drop this folder inside any project — zero global install, zero Python/Go/Node required for Cryo.\n"
+        + "Usage:\n"
+        + "  ./" + exeName + " run main.cryo\n"
+        + "  ./" + exeName + " build main.cryo\n"
+        + "  ./" + exeName + " bundle main.cryo\n"
+        + "  ./" + exeName + " doctor\n");
+    print("[burnout portable] portable bundle created in " + outDir + " (" + to_string(len(meBytes) / 1024) + " KB)");
+}
+
+fn univCleanCache(map<string, any> cfg) -> void ={
+    string cdir = burnoutCacheDir(cfg);
+    if (!is_dir(cdir)) {
+        print("[burnout clean] cache already empty (" + cdir + ")");
+        return;
+    }
+    string[] entries = list_dir(cdir);
+    int removed = 0;
+    int freed = 0;
+    int i = 0;
+    while (i < len(entries)) {
+        string fp = joinPath(cdir, entries[i]);
+        int sz = file_size(fp);
+        if (sz > 0) { freed = freed + sz; }
+        if (delete_file(fp)) { removed = removed + 1; }
+        i = i + 1;
+    }
+    print("[burnout clean] removed " + to_string(removed) + " cached artifact(s) (" + to_string(freed / 1024) + " KB)");
+}

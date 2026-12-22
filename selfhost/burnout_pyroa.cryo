@@ -1,0 +1,734 @@
+// ============================================================
+//  Burnout Native — PYROA v1 Compiler, Decoder & Verifier
+//  100% pure self-hosted Cryo (zero Python/external runtime)
+//
+//  Implements the exact binary format in Pyro/PYROA_FORMAT.md
+//  with byte-for-byte UTF-8 and SHA-256 compatibility with
+//  Burnout/pyroa.py and Cryo/lib/pyro_ai.cryo.
+// ============================================================
+
+fn pyroaHexVal(string ch) -> int ={
+    string h = "0123456789ABCDEF";
+    int idx = find(h, upper(ch));
+    if (idx < 0) { return 0; }
+    return idx;
+}
+
+fn pyroaHexByte(int b) -> string ={
+    string h = "0123456789ABCDEF";
+    int v = b & 255;
+    int hi = (v >> 4) & 15;
+    int lo = v & 15;
+    return substr(h, hi, 1) + substr(h, lo, 1);
+}
+
+fn pyroaPushUtf8(int[] out, string s) -> int ={
+    string enc = url_encode(s);
+    int n = len(enc);
+    int written = 0;
+    int i = 0;
+    while (i < n) {
+        string ch = enc[i];
+        if (ch == "%" && i + 2 < n) {
+            int b = (pyroaHexVal(enc[i + 1]) << 4) | pyroaHexVal(enc[i + 2]);
+            out.push(b);
+            written = written + 1;
+            i = i + 3;
+        } else {
+            out.push(charCode(ch));
+            written = written + 1;
+            i = i + 1;
+        }
+    }
+    return written;
+}
+
+fn pyroaReadUtf8(int[] b, int off, int n) -> string ={
+    string tbl = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    string[] parts = [];
+    int i = 0;
+    while (i < n) {
+        int c = b[off + i] & 255;
+        if (c >= 32 && c <= 126 && c != 37 && c != 43) {
+            parts.push(substr(tbl, c - 32, 1));
+        } else {
+            parts.push("%" + pyroaHexByte(c));
+        }
+        i = i + 1;
+    }
+    return url_decode(join(parts, ""));
+}
+
+fn pyroaBaseName(string p) -> string ={
+    string s = replace(p, "\\", "/");
+    int n = len(s);
+    int last = 0 - 1;
+    int i = 0;
+    while (i < n) {
+        if (s[i] == "/") { last = i; }
+        i = i + 1;
+    }
+    if (last < 0) { return s; }
+    return substr(s, last + 1, n - last - 1);
+}
+
+fn pyroaStripBackticksAndBold(string s) -> string ={
+    string r = replace(s, "**", "");
+    r = replace(r, "__", "");
+    r = replace(r, "`", "");
+    return r;
+}
+
+fn pyroaCollapseSpaces(string s) -> string ={
+    string r = replace(s, "\t", " ");
+    while (contains(r, "  ")) {
+        r = replace(r, "  ", " ");
+    }
+    return trim(r);
+}
+
+fn pyroaCleanText(string s) -> string ={
+    string r = pyroaStripBackticksAndBold(s);
+    string lo = lower(r);
+    // Strip common English/Portuguese conversational fillers
+    string[] fillers = [
+        "please make sure to ", "please make sure that ",
+        "please ensure that ", "please ensure ",
+        "it is very important to ", "it is very important that ",
+        "it is important to ", "it is important that ",
+        "you should always ", "note that ", "remember to ",
+        "por favor garanta que ", "certifique-se de que ",
+        "voce deve sempre ", "lembre-se de "
+    ];
+    int fi = 0;
+    while (fi < len(fillers)) {
+        string fl = fillers[fi];
+        int idx = find(lo, fl);
+        while (idx >= 0) {
+            string before = substr(r, 0, idx);
+            string after = substr(r, idx + len(fl), len(r) - idx - len(fl));
+            r = before + after;
+            lo = lower(r);
+            idx = find(lo, fl);
+        }
+        fi = fi + 1;
+    }
+    r = pyroaCollapseSpaces(r);
+    while (len(r) > 0 && (r[0] == "-" || r[0] == "*" || r[0] == ":")) {
+        r = trim(substr(r, 1, len(r) - 1));
+    }
+    return r;
+}
+
+fn pyroaIsDeny(string text, string sec) -> bool ={
+    string lo = lower(text);
+    if (contains(sec, "deny") || contains(sec, "proib") || contains(sec, "never") || contains(sec, "forbid")) {
+        return true;
+    }
+    if (contains(lo, "never ") || starts_with(lo, "never") || contains(lo, "do not ") || contains(lo, "don't ")) {
+        return true;
+    }
+    if (contains(lo, "must not ") || contains(lo, "forbid") || contains(lo, "prohibit")) {
+        return true;
+    }
+    if (contains(lo, "nunca ") || starts_with(lo, "nunca") || contains(lo, "jamais") || contains(lo, "proibido")) {
+        return true;
+    }
+    if (contains(lo, "nao deve") || contains(lo, "nao faca")) {
+        return true;
+    }
+    return false;
+}
+
+fn pyroaIsP0(string text) -> bool ={
+    string lo = lower(text);
+    return contains(lo, "must") || contains(lo, "always") || contains(lo, "critical")
+        || contains(lo, "mandatory") || contains(lo, "required") || contains(lo, "strictly")
+        || contains(lo, "invariant") || contains(lo, "sempre") || contains(lo, "obrigatorio")
+        || contains(lo, "critico") || contains(lo, "exigido");
+}
+
+fn pyroaIsNumberedItem(string tr) -> int ={
+    // Returns index after "N. " or "N) ", or -1
+    int n = len(tr);
+    int i = 0;
+    while (i < n && isDigit(tr[i])) { i = i + 1; }
+    if (i == 0 || i + 1 >= n) { return 0 - 1; }
+    if ((tr[i] == "." || tr[i] == ")") && tr[i + 1] == " ") {
+        return i + 2;
+    }
+    return 0 - 1;
+}
+
+fn pyroaIsWordChar(string c) -> bool ={
+    return isAlpha(c) || isDigit(c) || c == "_" || c == "." || c == "/" || c == "-";
+}
+
+fn pyroaStripModal(string text, string[] prefixes) -> string ={
+    string lo = lower(text);
+    int i = 0;
+    while (i < len(prefixes)) {
+        string p = prefixes[i];
+        if (starts_with(lo, p)) {
+            string rest = trim(substr(text, len(p), len(text) - len(p)));
+            if (rest != "") { return rest; }
+        }
+        i = i + 1;
+    }
+    return text;
+}
+
+fn pyroaExtractDict(string rawIr, string[] outDict) -> string ={
+    // Intern frequently repeated tokens (>= 5 chars, freq >= 2) into $0..$N
+    string[] words = [];
+    int[] counts = [];
+    int n = len(rawIr);
+    int i = 0;
+    while (i < n) {
+        if (isAlpha(rawIr[i]) || rawIr[i] == "_") {
+            int start = i;
+            while (i < n && pyroaIsWordChar(rawIr[i])) { i = i + 1; }
+            string tok = substr(rawIr, start, i - start);
+            if (len(tok) >= 5 && !starts_with(tok, "PYROA") && !starts_with(tok, "http")) {
+                int found = 0 - 1;
+                int wi = 0;
+                while (wi < len(words)) {
+                    if (words[wi] == tok) { found = wi; break; }
+                    wi = wi + 1;
+                }
+                if (found >= 0) {
+                    counts[found] = counts[found] + 1;
+                } else if (len(words) < 96) {
+                    words.push(tok);
+                    counts.push(1);
+                }
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+
+    // Greedily pick up to 32 highest-savings terms (gain > 2)
+    bool[] used = [];
+    int ui = 0;
+    while (ui < len(words)) { used.push(false); ui = ui + 1; }
+    while (len(outDict) < 32) {
+        int bestIdx = 0 - 1;
+        int bestGain = 2;
+        int wi = 0;
+        while (wi < len(words)) {
+            if (!used[wi] && counts[wi] >= 2) {
+                int wlen = len(words[wi]);
+                int gain = (wlen - 2) * counts[wi] - (wlen + 2);
+                if (gain > bestGain) {
+                    bestGain = gain;
+                    bestIdx = wi;
+                }
+            }
+            wi = wi + 1;
+        }
+        if (bestIdx < 0) { break; }
+        used[bestIdx] = true;
+        outDict.push(words[bestIdx]);
+    }
+
+    string res = rawIr;
+    int di = 0;
+    while (di < len(outDict)) {
+        res = replace(res, outDict[di], "$" + to_string(di));
+        di = di + 1;
+    }
+    return res;
+}
+
+fn pyroaEncodeBinary(string[] irLines, int rawBytes, int flags) -> int[] ={
+    string rawIr = join(irLines, "\n");
+    string[] dictTerms = [];
+    string irText = pyroaExtractDict(rawIr, dictTerms);
+    int f = flags | 32; // FLAG_HAS_SHA256
+    if (len(dictTerms) > 0) { f = f | 1; } // FLAG_HAS_DICT
+
+    string canon = "PYROA1|" + to_string(f) + "|" + join(dictTerms, "|") + "|" + irText;
+    string digestHex = sha256(canon);
+
+    int[] irBytes = [];
+    pyroaPushUtf8(irBytes, irText);
+
+    int[] out = [];
+    // Magic "PYROA" (80,89,82,79,65), version 1, flags, reserved 0
+    out.push(80); out.push(89); out.push(82); out.push(79); out.push(65);
+    out.push(1);
+    out.push(f & 255);
+    out.push(0);
+    emU32(out, rawBytes);
+    emU32(out, len(irBytes));
+    emU16(out, len(dictTerms));
+
+    int di = 0;
+    while (di < len(dictTerms)) {
+        int[] tb = [];
+        pyroaPushUtf8(tb, dictTerms[di]);
+        emU16(out, len(tb));
+        int bi = 0;
+        while (bi < len(tb)) { out.push(tb[bi]); bi = bi + 1; }
+        di = di + 1;
+    }
+
+    int ii = 0;
+    while (ii < len(irBytes)) { out.push(irBytes[ii]); ii = ii + 1; }
+
+    pyroaPushUtf8(out, digestHex);
+    return out;
+}
+
+// ── Route A: Markdown (.md) -> .pyroa ────────────────────────
+
+fn pyroaCompileMarkdown(string mdText, string srcName, string outPath) -> bool ={
+    int rawBytes = byte_len(mdText);
+    string clean = replace(mdText, "\r\n", "\n");
+    string[] lines = split(clean, "\n");
+    string[] ir = [];
+    ir.push("PYROA/1");
+    ir.push("@SRC:" + pyroaBaseName(srcName) + " @MODE:md");
+
+    string section = "";
+    string[] flowSteps = [];
+    bool inCode = false;
+    bool hasRole = false;
+    int flags = 0;
+
+    int i = 0;
+    while (i < len(lines)) {
+        string tr = trim(lines[i]);
+        if (starts_with(tr, "```")) {
+            inCode = !inCode;
+            i = i + 1;
+            continue;
+        }
+        if (inCode || tr == "" || tr == "---" || tr == "***" || tr == "___") {
+            i = i + 1;
+            continue;
+        }
+
+        if (starts_with(tr, "#")) {
+            if (len(flowSteps) > 0) {
+                ir.push("!FLOW:" + join(flowSteps, ">>>"));
+                flowSteps = [];
+            }
+            string hdr = tr;
+            bool isH1 = starts_with(tr, "# ");
+            while (len(hdr) > 0 && hdr[0] == "#") {
+                hdr = substr(hdr, 1, len(hdr) - 1);
+            }
+            hdr = pyroaCleanText(hdr);
+            if (isH1 && !hasRole && hdr != "") {
+                ir.push("@ROLE:" + hdr);
+                hasRole = true;
+            } else {
+                section = lower(hdr);
+            }
+            i = i + 1;
+            continue;
+        }
+
+        int numPos = pyroaIsNumberedItem(tr);
+        if (numPos >= 0) {
+            string step = pyroaCleanText(substr(tr, numPos, len(tr) - numPos));
+            if (step != "") { flowSteps.push(step); }
+            i = i + 1;
+            continue;
+        }
+
+        if (len(flowSteps) > 0) {
+            ir.push("!FLOW:" + join(flowSteps, ">>>"));
+            flowSteps = [];
+        }
+
+        string body = tr;
+        if (starts_with(tr, "- ") || starts_with(tr, "* ") || starts_with(tr, "+ ")) {
+            body = substr(tr, 2, len(tr) - 2);
+        }
+        string text = pyroaCleanText(body);
+        if (text == "") { i = i + 1; continue; }
+
+        int colon = find(text, ":");
+        if (colon > 0 && !starts_with(text, "http://") && !starts_with(text, "https://")) {
+            string ks = lower(trim(substr(text, 0, colon)));
+            string vs = trim(substr(text, colon + 1, len(text) - colon - 1));
+            if ((ks == "role" || ks == "papel" || ks == "persona") && vs != "") {
+                ir.push("@ROLE:" + vs);
+                hasRole = true;
+                i = i + 1;
+                continue;
+            }
+            if ((ks == "goal" || ks == "objetivo" || ks == "mission" || ks == "missao") && vs != "") {
+                ir.push("!GOAL:" + vs);
+                i = i + 1;
+                continue;
+            }
+            if ((ks == "tool" || ks == "ferramenta") && vs != "") {
+                ir.push("!TOOL:" + vs);
+                flags = flags | 4;
+                i = i + 1;
+                continue;
+            }
+            if ((ks == "schema" || ks == "esquema") && vs != "") {
+                ir.push("!SCHEMA:" + vs);
+                flags = flags | 8;
+                i = i + 1;
+                continue;
+            }
+        }
+
+        if (pyroaIsDeny(text, section)) {
+            string[] dp = ["never ", "do not ", "don't ", "must not ", "nunca ", "jamais ", "proibido "];
+            ir.push("!DENY:" + pyroaStripModal(text, dp));
+        } else if (contains(section, "goal") || contains(section, "objetivo") || contains(section, "mission")) {
+            ir.push("!GOAL:" + text);
+        } else if (pyroaIsP0(text) || contains(section, "rule") || contains(section, "regra") || contains(section, "invari")) {
+            string prio = pyroaIsP0(text) ? "P0" : "P1";
+            string[] rp = ["always ", "must ", "strictly ", "sempre "];
+            ir.push("!RULE[" + prio + "]:" + pyroaStripModal(text, rp));
+        } else {
+            ir.push("!CTX:" + text);
+        }
+        i = i + 1;
+    }
+    if (len(flowSteps) > 0) {
+        ir.push("!FLOW:" + join(flowSteps, ">>>"));
+    }
+
+    int[] blob = pyroaEncodeBinary(ir, rawBytes, flags);
+    bool ok = write_bytes(outPath, blob);
+    if (ok) {
+        int sav = rawBytes > 0 ? (100 - (len(blob) * 100 / rawBytes)) : 0;
+        print("[burnout pyroa] built " + srcName + " -> " + outPath + " (" + to_string(len(blob)) + "B vs " + to_string(rawBytes) + "B raw, ~" + to_string(sav) + "% smaller)");
+    }
+    return ok;
+}
+
+// ── Route B: Cryo (.cryo) AI directives/tools -> companion .pyroa ──
+
+fn pyroaMatchDirective(string tr) -> string ={
+    // Returns "kind|body" or ""
+    string s = tr;
+    if (starts_with(s, "///")) { s = trim(substr(s, 3, len(s) - 3)); }
+    else if (starts_with(s, "//")) { s = trim(substr(s, 2, len(s) - 2)); }
+    else { return ""; }
+    if (!starts_with(s, "@")) { return ""; }
+
+    string[] kinds = ["agent", "role", "goal", "rule", "deny", "flow", "ctx"];
+    int ki = 0;
+    string lo = lower(s);
+    while (ki < len(kinds)) {
+        string k = "@" + kinds[ki];
+        if (starts_with(lo, k)) {
+            int klen = len(k);
+            if (len(s) > klen) {
+                string sep = s[klen];
+                if (sep == " " || sep == ":" || sep == "\t") {
+                    string rest = trim(substr(s, klen + 1, len(s) - klen - 1));
+                    if (starts_with(rest, ":")) { rest = trim(substr(rest, 1, len(rest) - 1)); }
+                    return kinds[ki] + "|" + rest;
+                }
+            }
+        }
+        ki = ki + 1;
+    }
+    return "";
+}
+
+fn pyroaHasCryoAI(string src) -> bool ={
+    string clean = replace(src, "\r\n", "\n");
+    string[] lines = split(clean, "\n");
+    int i = 0;
+    while (i < len(lines)) {
+        string tr = trim(lines[i]);
+        if (pyroaMatchDirective(tr) != "") { return true; }
+        if (starts_with(tr, "tool fn ") || starts_with(tr, "pub tool fn ")) { return true; }
+        if (starts_with(tr, "schema ") || starts_with(tr, "pub schema ")) { return true; }
+        if (starts_with(tr, "skill ")) { return true; }
+        if (contains(tr, "llm(") || contains(tr, "llm_try(") || contains(tr, "agent_call(") || contains(tr, "agent(")) {
+            if (!starts_with(tr, "//")) { return true; }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pyroaParseFnSig(string tr) -> string ={
+    // Extracts `name(params)->ret` from `tool fn name(...) -> T ={` or `pub fn ...`
+    int fnPos = find(tr, "fn ");
+    if (fnPos < 0) { return ""; }
+    string rest = trim(substr(tr, fnPos + 3, len(tr) - fnPos - 3));
+    int eqPos = find(rest, "={");
+    if (eqPos >= 0) { rest = trim(substr(rest, 0, eqPos)); }
+    int bPos = find(rest, "{");
+    if (bPos >= 0) { rest = trim(substr(rest, 0, bPos)); }
+    rest = replace(rest, " -> ", "->");
+    return rest;
+}
+
+fn pyroaCompileCryo(string src, string srcName, string pyroPath, string outPath) -> bool ={
+    int rawBytes = byte_len(src);
+    string clean = replace(src, "\r\n", "\n");
+    string[] lines = split(clean, "\n");
+
+    string meta = "@SRC:" + pyroaBaseName(srcName) + " @MODE:cryo";
+    if (pyroPath != "") {
+        meta = meta + " @BIN:" + pyroaBaseName(pyroPath) + " @BSHA:" + substr(sha256(src), 0, 16);
+    }
+
+    string[] ir = [];
+    ir.push("PYROA/1");
+    ir.push(meta);
+
+    int flags = 2; // FLAG_FROM_CRYO
+    string[] flowSteps = [];
+
+    int i = 0;
+    while (i < len(lines)) {
+        string tr = trim(lines[i]);
+        string dm = pyroaMatchDirective(tr);
+        if (dm != "") {
+            int bar = find(dm, "|");
+            string kind = substr(dm, 0, bar);
+            string body = pyroaCleanText(substr(dm, bar + 1, len(dm) - bar - 1));
+            if (body != "") {
+                if (kind == "role" || kind == "agent") { ir.push("@ROLE:" + body); }
+                else if (kind == "goal") { ir.push("!GOAL:" + body); }
+                else if (kind == "deny") { ir.push("!DENY:" + body); }
+                else if (kind == "rule") {
+                    string pr = pyroaIsP0(body) ? "P0" : "P1";
+                    ir.push("!RULE[" + pr + "]:" + body);
+                }
+                else if (kind == "flow") { flowSteps.push(body); }
+                else if (kind == "ctx")  { ir.push("!CTX:" + body); }
+            }
+            i = i + 1;
+            continue;
+        }
+
+        if (starts_with(tr, "tool fn ") || starts_with(tr, "pub tool fn ")) {
+            string sig = pyroaParseFnSig(tr);
+            if (sig != "") {
+                ir.push("!TOOL:" + sig);
+                flags = flags | 4;
+            }
+        } else if (starts_with(tr, "pub fn ")) {
+            string sig = pyroaParseFnSig(tr);
+            if (sig != "" && !starts_with(sig, "__cryo_")) {
+                ir.push("!FN:" + sig);
+                flags = flags | 4;
+            }
+        } else if (starts_with(tr, "schema ") || starts_with(tr, "pub schema ") || starts_with(tr, "struct ") || starts_with(tr, "pub struct ")) {
+            string sLine = tr;
+            // Collect fields until closing '}'
+            string hdr = replace(replace(replace(replace(sLine, "pub schema ", ""), "schema ", ""), "pub struct ", ""), "struct ", "");
+            int ob = find(hdr, "{");
+            string sname = ob >= 0 ? trim(substr(hdr, 0, ob)) : trim(hdr);
+            string bodyAll = ob >= 0 ? substr(hdr, ob + 1, len(hdr) - ob - 1) : "";
+            while (!contains(bodyAll, "}") && i + 1 < len(lines)) {
+                i = i + 1;
+                bodyAll = bodyAll + " " + trim(lines[i]);
+            }
+            int cb = find(bodyAll, "}");
+            if (cb >= 0) { bodyAll = substr(bodyAll, 0, cb); }
+            string[] rawFields = split(bodyAll, ";");
+            string[] fOut = [];
+            int fi = 0;
+            while (fi < len(rawFields)) {
+                string fp = pyroaCollapseSpaces(rawFields[fi]);
+                if (fp != "") {
+                    string[] toks = split(fp, " ");
+                    if (len(toks) >= 2) {
+                        fOut.push(toks[len(toks) - 1] + ":" + toks[0]);
+                    }
+                }
+                fi = fi + 1;
+            }
+            if (sname != "") {
+                ir.push("!SCHEMA:" + sname + "{" + join(fOut, ",") + "}");
+                flags = flags | 8;
+            }
+        } else if (starts_with(tr, "permissions")) {
+            string pAll = tr;
+            while (!contains(pAll, "}") && i + 1 < len(lines)) {
+                i = i + 1;
+                pAll = pAll + " " + trim(lines[i]);
+            }
+            int pob = find(pAll, "{");
+            int pcb = find(pAll, "}");
+            if (pob >= 0 && pcb > pob) {
+                string pBody = pyroaCollapseSpaces(substr(pAll, pob + 1, pcb - pob - 1));
+                if (pBody != "") {
+                    ir.push("!PERM:" + pBody);
+                    flags = flags | 16;
+                }
+            }
+        }
+        i = i + 1;
+    }
+
+    if (len(flowSteps) > 0) {
+        ir.push("!FLOW:" + join(flowSteps, ">>>"));
+    }
+
+    int[] blob = pyroaEncodeBinary(ir, rawBytes, flags);
+    bool ok = write_bytes(outPath, blob);
+    if (ok) {
+        print("[burnout pyroa] companion generated -> " + outPath + " (" + to_string(len(blob)) + " bytes)");
+    }
+    return ok;
+}
+
+// ── Decoder / Inspector / SHA-256 Verifier ───────────────────
+
+fn pyroaInspectOrDecode(string path, string mode, bool asJson, bool compact) -> void ={
+    if (!file_exists(path)) {
+        throw("[burnout pyroa] file not found: " + path);
+    }
+    int[] b = read_bytes(path);
+    int total = len(b);
+    if (total < 82 || b[0] != 80 || b[1] != 89 || b[2] != 82 || b[3] != 79 || b[4] != 65) {
+        throw("[burnout pyroa] invalid .pyroa magic or truncated file: " + path);
+    }
+    int ver = b[5];
+    if (ver != 1) {
+        throw("[burnout pyroa] unsupported .pyroa version: " + to_string(ver));
+    }
+    int flags = b[6];
+    int rawBytes = rdU32Le(b, 8);
+    int irLen = rdU32Le(b, 12);
+    int ndict = rdU16Le(b, 16);
+
+    int off = 18;
+    string[] dictTerms = [];
+    int di = 0;
+    while (di < ndict) {
+        if (off + 2 > total) { throw("[burnout pyroa] truncated dictionary in " + path); }
+        int tlen = rdU16Le(b, off);
+        off = off + 2;
+        if (off + tlen > total) { throw("[burnout pyroa] truncated dictionary term in " + path); }
+        dictTerms.push(pyroaReadUtf8(b, off, tlen));
+        off = off + tlen;
+        di = di + 1;
+    }
+
+    if (off + irLen + 64 > total) {
+        throw("[burnout pyroa] truncated IR or integrity footer in " + path);
+    }
+    string irCompact = pyroaReadUtf8(b, off, irLen);
+    off = off + irLen;
+    string storedSha = pyroaReadUtf8(b, off, 64);
+
+    string canon = "PYROA1|" + to_string(flags) + "|" + join(dictTerms, "|") + "|" + irCompact;
+    string expectedSha = sha256(canon);
+    bool shaOk = (storedSha == expectedSha);
+
+    // Expand $N references in reverse index order ($15 before $1)
+    string irExpanded = irCompact;
+    int ri = len(dictTerms) - 1;
+    while (ri >= 0) {
+        irExpanded = replace(irExpanded, "$" + to_string(ri), dictTerms[ri]);
+        ri = ri - 1;
+    }
+
+    if (mode == "verify") {
+        if (!shaOk) {
+            throw("[burnout pyroa] INTEGRITY FAILURE: tampered SHA-256 in " + path);
+        }
+        print("[burnout pyroa] OK valid sha256=" + storedSha + " (" + path + ")");
+        return;
+    }
+
+    if (mode == "decode") {
+        if (!shaOk) {
+            throw("[burnout pyroa] refusing to decode tampered .pyroa: " + path);
+        }
+        print(compact ? irCompact : irExpanded);
+        return;
+    }
+
+    int sav = rawBytes > 0 ? (100 - (total * 100 / rawBytes)) : 0;
+    if (asJson) {
+        map<string, any> out = {
+            "path": path,
+            "version": ver,
+            "flags": flags,
+            "from_cryo": (flags & 2) != 0,
+            "has_tools": (flags & 4) != 0,
+            "has_schemas": (flags & 8) != 0,
+            "has_perms": (flags & 16) != 0,
+            "file_bytes": total,
+            "raw_bytes": rawBytes,
+            "ir_bytes": irLen,
+            "savings_pct": sav,
+            "dict_size": ndict,
+            "sha256": storedSha,
+            "sha256_valid": shaOk
+        };
+        print(json_encode(out));
+        return;
+    }
+
+    print("=== BURNOUT PYROA INSPECT (" + path + ") ===");
+    print("  version      : " + to_string(ver) + (((flags & 2) != 0) ? " (cryo companion)" : " (markdown compiled)"));
+    print("  integrity    : " + (shaOk ? "VALID" : "TAMPERED") + " (sha256=" + substr(storedSha, 0, 16) + "...)");
+    print("  size         : file=" + to_string(total) + "B  ai_ir=" + to_string(irLen) + "B  raw=" + to_string(rawBytes) + "B  savings=~" + to_string(sav) + "%");
+    print("  dictionary   : " + to_string(ndict) + " interned term(s)");
+    print("  capabilities : tools=" + to_string((flags & 4) != 0) + " schemas=" + to_string((flags & 8) != 0) + " perms=" + to_string((flags & 16) != 0));
+}
+
+fn pyroaHandleCli(string[] a) -> void ={
+    if (len(a) < 3) {
+        print("Usage:");
+        print("  burnout pyroa build <file.md|.cryo> [-o out.pyroa]");
+        print("  burnout pyroa inspect <file.pyroa> [--json]");
+        print("  burnout pyroa decode <file.pyroa> [--compact]");
+        print("  burnout pyroa verify <file.pyroa>");
+        return;
+    }
+    string sub = a[1];
+    string target = a[2];
+    if (sub == "build") {
+        string outPath = "";
+        int i = 3;
+        while (i < len(a)) {
+            if (a[i] == "-o" && i + 1 < len(a)) {
+                outPath = a[i + 1];
+                i = i + 2;
+            } else {
+                i = i + 1;
+            }
+        }
+        if (!file_exists(target)) { throw("[burnout pyroa] file not found: " + target); }
+        if (ends_with(lower(target), ".md")) {
+            if (outPath == "") { outPath = stripExt(stripExt(target, ".md"), ".MD") + ".pyroa"; }
+            string md = read_file(target);
+            if (!pyroaCompileMarkdown(md, target, outPath)) {
+                throw("[burnout pyroa] failed to write " + outPath);
+            }
+            return;
+        }
+        if (outPath == "") { outPath = stripExt(target, ".cryo") + ".pyroa"; }
+        string src = loadResolvedSource(target);
+        if (!pyroaCompileCryo(src, target, "", outPath)) {
+            throw("[burnout pyroa] failed to write " + outPath);
+        }
+        return;
+    }
+    if (sub == "inspect" || sub == "decode" || sub == "verify") {
+        bool asJson = false;
+        bool compact = false;
+        int i = 3;
+        while (i < len(a)) {
+            if (a[i] == "--json") { asJson = true; }
+            if (a[i] == "--compact") { compact = true; }
+            i = i + 1;
+        }
+        pyroaInspectOrDecode(target, sub, asJson, compact);
+        return;
+    }
+    throw("[burnout pyroa] unknown subcommand: " + sub);
+}

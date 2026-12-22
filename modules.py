@@ -271,7 +271,7 @@ def resolve_modules(program: Program, base_dir: str) -> Program:
         if alias:
             for n in mod.statements:
                 nm = _decl_name(n) if isinstance(n, _DECLS) else None
-                if nm:
+                if nm and not (isinstance(n, FunctionDecl) and nm.startswith('__cryo_')):
                     local_rename[nm] = f"{alias}__{nm}"
                     if isinstance(n, (StructDecl, EnumDecl)):
                         local_types[nm] = local_rename[nm]
@@ -282,6 +282,11 @@ def resolve_modules(program: Program, base_dir: str) -> Program:
             elif isinstance(n, _DECLS):
                 name = _decl_name(n)
                 if name:
+                    if isinstance(n, FunctionDecl) and name.startswith('__cryo_'):
+                        if name not in origem:
+                            origem[name] = full
+                            decls.append(n)
+                        continue
                     if alias:
                         mangled = f"{alias}__{name}"
                         is_pub = getattr(n, 'is_pub', False)
@@ -327,6 +332,8 @@ def resolve_modules(program: Program, base_dir: str) -> Program:
         else:
             name = _decl_name(n)
             if name and name in origem:
+                if isinstance(n, FunctionDecl) and name.startswith('__cryo_'):
+                    continue
                 raise ModuleError(
                     f"[Module Error] duplicate declaration '{name}': defined in "
                     f"{origem[name]} and in the main program")

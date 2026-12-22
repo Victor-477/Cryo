@@ -22,6 +22,10 @@
 //    pyroc <input.cryo> <output.pyro>
 // ============================================================
 import "codegen.cryo"
+import "burnout_diag.cryo"
+import "burnout_univ.cryo"
+import "burnout_pyroa.cryo"
+import "burnout_plan.cryo"
 
 // ── Path helpers (pure Cryo, '/' normalised) ─────────────────
 
@@ -117,7 +121,16 @@ fn resolveModuleRec(string path, string[] visited) -> string ={
         string tr = trim(ln);
         string imp = extractImportTarget(tr);
         if (imp != "") {
-            string subPath = joinPath(baseDir, imp);
+            string subPath = "";
+            if (starts_with(imp, "@std/")) {
+                string stdRel = substr(imp, 5, len(imp) - 5);
+                string pExe = joinPath(joinPath(burnoutHomeDir(), "lib"), stdRel);
+                string pRepo = joinPath("Cryo/lib", stdRel);
+                if (file_exists(pExe)) { subPath = pExe; }
+                else { subPath = pRepo; }
+            } else {
+                subPath = joinPath(baseDir, imp);
+            }
             string subSrc = resolveModuleRec(subPath, visited);
             if (subSrc != "") { out.push(subSrc); }
         } else {
@@ -695,25 +708,96 @@ fn parseCliArgVal(string raw) -> any ={
 // ── CLI Help & Dispatch ──────────────────────────────────────
 
 fn printUsage() -> void ={
-    print("cryoc_native v1.1.0 — 100% Native Standalone Cryo Toolchain (Pyro VM)");
+    print("Burnout v" + burnoutVersionStr() + " (cryoc_native) — 100% Native Standalone Universal Compiler (Pyro VM)");
     print("");
-    print("Usage:");
-    print("  cryoc_native run <file.cryo> [args...]        Compile and run in-process");
-    print("  cryoc_native build <file.cryo> [-o out.pyro]  Compile to .pyro bytecode");
-    print("  cryoc_native bundle <file.cryo|.pyro> [-o out.exe]");
-    print("                                                Build standalone native executable");
-    print("  cryoc_native check <file.cryo>                Run lexer + semantic analysis");
-    print("  cryoc_native dis <file.cryo|.pyro>            Disassemble .pyro bytecode");
-    print("  cryoc_native inspect <file.pyro> [--json]     AI-ready inspection of .pyro binary");
-    print("  cryoc_native audit <file.pyro>                Security capability audit of .pyro");
-    print("  cryoc_native call <file.pyro> <fn> [args...]  Call an exported function in .pyro");
-    print("  cryoc_native tokens <file.cryo>               Print lexer tokens");
-    print("  cryoc_native test <file.cryo>                 Run `test fn` declarations");
-    print("  cryoc_native version                          Show toolchain version");
-    print("  cryoc_native help                             Show this message");
+    print("Core Commands (Cryo native + universal multi-language):");
+    print("  burnout run <file> [--sandbox] [args...]      Compile & run (use --sandbox for untrusted code)");
+    print("  burnout build <file> [-o out] [--no-cache] [--time] [--emit-pyroa] [--plan] [--profile P]");
+    print("                                                Build (.cryo->.pyro[+.pyroa], .md->.pyroa, or universal)");
+    print("  burnout plan <file> [--profile P] [--json]    Deterministic compilation planner & workload analysis");
+    print("  burnout bundle <file.cryo|.pyro> [-o out.exe] Emit standalone native executable");
+    print("  burnout check <file> [--json]                 Smart diagnostics with caret + suggestions");
+    print("  burnout analyze <file.cryo> [--json]          Performance, quality & security advisor");
+    print("  burnout security <file.cryo|.pyro> [--strict] Full static security / exploit gate");
+    print("  burnout explain <CODE>                        Offline explanation & fix examples");
+    print("  burnout test <file.cryo>                      Discover & run `test fn` declarations");
+    print("");
+    print("Inspection, Security & AI:");
+    print("  burnout pyroa <build|inspect|decode|verify> <file>");
+    print("                                                AI-native .pyroa instructions (.md/.cryo -> .pyroa)");
+    print("  burnout dis <file.cryo|.pyro>                 Disassemble .pyro bytecode");
+    print("  burnout inspect <file.pyro|.pyroa> [--json]   AI-ready inspection of .pyro/.pyroa binary");
+    print("  burnout audit <file.pyro> [--json]            Security capability audit of .pyro");
+    print("  burnout call <file.pyro> <fn> [args...]       Call an exported function in .pyro");
+    print("  burnout tokens <file.cryo>                    Print lexer tokens");
+    print("");
+    print("Universal Toolchain, Distribution & Workflow:");
+    print("  burnout init [dir] [--template cli|lib|game]  Scaffold a Cryo project natively");
+    print("  burnout portable [dir] [--langs l1,l2,...]    Create a project-local portable bundle");
+    print("  burnout doctor                                Environment, cache, CPU & language check");
+    print("  burnout langs                                 List enabled & detected languages");
+    print("  burnout config [show|auto-update on|off|langs ...]  Manage burnout.json");
+    print("  burnout update [--check] [--accept]           Signed opt-in auto-updater");
+    print("  burnout watch <file.cryo> [--once]            Low-CPU incremental watch & re-run");
+    print("  burnout clean                                 Clear incremental build cache");
+    print("  burnout version                               Show version");
     print("");
     print("Legacy 2-arg form:");
     print("  cryoc_native <input.cryo> <output.pyro>");
+}
+
+// SHA-256 incremental Cryo build helper: returns true on cache HIT
+fn compileCryoCached(string inPath, string outPath, bool useCache, bool showTime, map<string, any> cfg) -> bool ={
+    int t0 = monotonic_us();
+    string src = loadResolvedSource(inPath);
+    int tRes = monotonic_us();
+    string cdir = "";
+    string cachedPyro = "";
+
+    // Phase 25: skip SHA-256 hashing & cache lookup completely when --no-cache
+    if (useCache) {
+        cdir = burnoutCacheDir(cfg);
+        string key = sha256("burnout-" + burnoutVersionStr() + "|" + src);
+        cachedPyro = joinPath(cdir, key + ".pyro");
+        if (file_exists(cachedPyro)) {
+            int[] cb = read_bytes(cachedPyro);
+            if (len(cb) > 0 && write_bytes(outPath, cb)) {
+                if (showTime) {
+                    int tot = monotonic_us() - t0;
+                    print("[burnout timing] cache=HIT resolve=" + to_string(tRes - t0) + "us total=" + to_string(tot) + "us");
+                }
+                return true;
+            }
+        }
+    }
+
+    string[] tt = [];
+    string[] tv = [];
+    lex(src, tt, tv);
+    int tLex = monotonic_us();
+    string[] errs = [];
+    if (!analyze(tt, tv, errs)) {
+        diagEmitSmartErrors(inPath, src, errs, tt, tv, false);
+        throw("[burnout] build failed with " + to_string(len(errs)) + " error(s) in " + inPath);
+    }
+    int tSem = monotonic_us();
+    bool ok = compile(src, outPath);
+    int tEnd = monotonic_us();
+    if (!ok) { throw("[burnout] codegen failed for " + inPath); }
+
+    if (useCache) {
+        if (!is_dir(cdir)) { make_dir(cdir); }
+        int[] outBytes = read_bytes(outPath);
+        if (len(outBytes) > 0) { write_bytes(cachedPyro, outBytes); }
+    }
+    if (showTime) {
+        print("[burnout timing] cache=MISS resolve=" + to_string(tRes - t0)
+            + "us lex=" + to_string(tLex - tRes)
+            + "us check=" + to_string(tSem - tLex)
+            + "us codegen=" + to_string(tEnd - tSem)
+            + "us total=" + to_string(tEnd - t0) + "us");
+    }
+    return false;
 }
 
 fn mainCli() -> void ={
@@ -729,7 +813,80 @@ fn mainCli() -> void ={
         return;
     }
     if (cmd == "version" || cmd == "--version" || cmd == "-v") {
-        print("cryoc_native v1.1.0 (self-hosted Cryo + Pyro VM; zero external runtime)");
+        print("Burnout v" + burnoutVersionStr() + " (cryoc_native — self-hosted Cryo + Pyro VM; zero external runtime)");
+        return;
+    }
+
+    map<string, any> cfg = burnoutLoadConfig();
+
+    if (cmd == "doctor")   { univDoctor(cfg); return; }
+    if (cmd == "langs")    { univPrintLangs(cfg); return; }
+    if (cmd == "config")   { univHandleConfig(a); return; }
+    if (cmd == "update")   { univHandleUpdate(a); return; }
+    if (cmd == "init")     { univInitProject(a); return; }
+    if (cmd == "portable") { univMakePortable(a); return; }
+    if (cmd == "clean")    { univCleanCache(cfg); return; }
+    if (cmd == "pyroa")    { pyroaHandleCli(a); return; }
+    if (cmd == "plan")     { planHandleCli(a); return; }
+    if (cmd == "explain")  {
+        if (len(a) < 2) { throw("usage: burnout explain <CODE>"); }
+        diagExplainCode(a[1]);
+        return;
+    }
+    if (cmd == "analyze")  {
+        if (len(a) < 2) { throw("usage: burnout analyze <file.cryo> [--json]"); }
+        bool asJson = len(a) >= 3 && a[2] == "--json";
+        string src = loadResolvedSource(a[1]);
+        diagAnalyzeFile(a[1], src, asJson);
+        return;
+    }
+    if (cmd == "security") {
+        if (len(a) < 2) { throw("usage: burnout security <file.cryo|.pyro> [--strict] [--json]"); }
+        string target = a[1];
+        bool strict = false;
+        bool asJson = false;
+        int si = 2;
+        while (si < len(a)) {
+            if (a[si] == "--strict") { strict = true; }
+            if (a[si] == "--json")   { asJson = true; }
+            si = si + 1;
+        }
+        if (ends_with(lower(target), ".pyro")) {
+            inspectOrAuditPyro(target, true, asJson);
+            return;
+        }
+        string src = loadResolvedSource(target);
+        int cnt = diagAnalyzeFile(target, src, asJson);
+        if (strict && cnt > 0) {
+            throw("[Cryo Security] strict security gate failed: " + to_string(cnt) + " advisory(ies) in " + target);
+        }
+        return;
+    }
+    if (cmd == "watch")    {
+        if (len(a) < 2) { throw("usage: burnout watch <file.cryo> [--once]"); }
+        string inPath = a[1];
+        bool once = len(a) >= 3 && a[2] == "--once";
+        string lastHash = "";
+        while (true) {
+            if (file_exists(inPath)) {
+                string raw = read_file(inPath);
+                string h = sha256(raw);
+                if (h != lastHash) {
+                    lastHash = h;
+                    print("[burnout watch] change detected -> running " + inPath);
+                    string tmpP = inPath + ".__watch.pyro";
+                    try {
+                        compileCryoCached(inPath, tmpP, true, true, cfg);
+                        run_pyro(tmpP, []);
+                    } catch (string e) {
+                        print(e);
+                    }
+                    if (file_exists(tmpP)) { delete_file(tmpP); }
+                }
+            }
+            if (once) { break; }
+            sleep(350);
+        }
         return;
     }
 
@@ -748,63 +905,160 @@ fn mainCli() -> void ={
     }
 
     if (cmd == "check") {
-        if (len(a) < 2) { throw("usage: cryoc_native check <file.cryo>"); }
-        string src = loadResolvedSource(a[1]);
+        if (len(a) < 2) { throw("usage: burnout check <file> [--json]"); }
+        string inPath = a[1];
+        bool asJson = len(a) >= 3 && a[2] == "--json";
+        string lg = univDetectLang(inPath);
+        if (lg != "cryo") {
+            univExecUniversal(lg, "check", inPath, "", [], cfg, false);
+            return;
+        }
+        string src = loadResolvedSource(inPath);
         string[] tt = [];
         string[] tv = [];
         lex(src, tt, tv);
         string[] errs = [];
         bool ok = analyze(tt, tv, errs);
         if (!ok) {
-            int ei = 0;
-            while (ei < len(errs)) {
-                print("[Semantic Error] " + errs[ei]);
-                ei = ei + 1;
-            }
-            throw("[cryoc_native] semantic check failed (" + to_string(len(errs)) + " error(s))");
+            diagEmitSmartErrors(inPath, src, errs, tt, tv, asJson);
+            throw("[burnout] semantic check failed (" + to_string(len(errs)) + " error(s))");
         }
-        print("[cryoc_native] check OK: " + a[1]);
+        if (asJson) {
+            map<string, any> okj = { "ok": true, "file": inPath, "error_count": 0, "diagnostics": [] };
+            print(json_encode(okj));
+        } else {
+            print("[cryoc_native] check OK: " + inPath);
+        }
         return;
     }
 
     if (cmd == "build") {
-        if (len(a) < 2) { throw("usage: cryoc_native build <file.cryo> [-o out.pyro]"); }
+        if (len(a) < 2) { throw("usage: burnout build <file> [-o out] [--no-cache] [--time] [--emit-pyroa] [--plan] [--profile P]"); }
         string inPath = a[1];
-        string outPath = stripExt(inPath, ".cryo") + ".pyro";
+        string outPath = "";
+        bool useCache = true;
+        bool showTime = false;
+        bool emitPyroa = false;
+        bool showPlan = false;
+        string prof = "balanced";
         int i = 2;
         while (i < len(a)) {
             if (a[i] == "-o" && i + 1 < len(a)) {
                 outPath = a[i + 1];
                 i = i + 2;
+            } else if (a[i] == "--no-cache") {
+                useCache = false;
+                i = i + 1;
+            } else if (a[i] == "--time") {
+                showTime = true;
+                i = i + 1;
+            } else if (a[i] == "--emit-pyroa") {
+                emitPyroa = true;
+                i = i + 1;
+            } else if (a[i] == "--plan") {
+                showPlan = true;
+                i = i + 1;
+            } else if (a[i] == "--profile" && i + 1 < len(a)) {
+                prof = a[i + 1];
+                i = i + 2;
+            } else if (starts_with(a[i], "--profile=")) {
+                prof = substr(a[i], 10, len(a[i]) - 10);
+                i = i + 1;
             } else {
                 i = i + 1;
             }
         }
-        string src = loadResolvedSource(inPath);
-        bool ok = compile(src, outPath);
-        if (!ok) { throw("[cryoc_native] build failed for " + inPath); }
-        print("[cryoc_native] built -> " + outPath);
+        // Route A: Markdown (.md) -> .pyroa directly
+        if (ends_with(lower(inPath), ".md")) {
+            if (!file_exists(inPath)) { throw("[burnout] file not found: " + inPath); }
+            string mdRaw = read_file(inPath);
+            if (showPlan) { planPrint(planBuildDecision(inPath, mdRaw, prof, false), false); }
+            if (outPath == "") { outPath = stripExt(stripExt(inPath, ".md"), ".MD") + ".pyroa"; }
+            if (!pyroaCompileMarkdown(mdRaw, inPath, outPath)) {
+                throw("[burnout] failed to emit " + outPath);
+            }
+            return;
+        }
+        string lg = univDetectLang(inPath);
+        if (lg != "cryo") {
+            if (showPlan && file_exists(inPath)) { planPrint(planBuildDecision(inPath, "", prof, false), false); }
+            univExecUniversal(lg, "build", inPath, outPath, [], cfg, showTime);
+            return;
+        }
+        string rawSrc = file_exists(inPath) ? read_file(inPath) : "";
+        if (showPlan && rawSrc != "") {
+            planPrint(planBuildDecision(inPath, rawSrc, prof, false), false);
+        }
+        if (outPath == "") { outPath = stripExt(inPath, ".cryo") + ".pyro"; }
+        bool hit = compileCryoCached(inPath, outPath, useCache, showTime, cfg);
+        print("[cryoc_native] built -> " + outPath + (hit ? " (cached)" : ""));
+        // Route B: Dual output (.pyro + companion .pyroa) when AI instructions/tools are present
+        if (emitPyroa || pyroaHasCryoAI(rawSrc)) {
+            string pyroaPath = stripExt(outPath, ".pyro") + ".pyroa";
+            pyroaCompileCryo(rawSrc, inPath, outPath, pyroaPath);
+        }
         return;
     }
 
     if (cmd == "run") {
-        if (len(a) < 2) { throw("usage: cryoc_native run <file.cryo|.pyro> [args...]"); }
+        if (len(a) < 2) { throw("usage: burnout run <file> [--sandbox] [args...]"); }
         string inPath = a[1];
         string[] passArgs = [];
+        bool useCache = true;
+        bool showTime = false;
+        bool forceSandbox = false;
         int i = 2;
         while (i < len(a)) {
-            passArgs.push(a[i]);
+            if (a[i] == "--no-cache") { useCache = false; }
+            else if (a[i] == "--time") { showTime = true; }
+            else if (a[i] == "--sandbox") { forceSandbox = true; }
+            else { passArgs.push(a[i]); }
             i = i + 1;
         }
-        if (ends_with(inPath, ".pyro")) {
+        string lg = univDetectLang(inPath);
+        if (lg == "pyro") {
+            if (forceSandbox) {
+                map<string, any> cap = pyro_run_capture(inPath, passArgs, true);
+                if (len(to_string(cap["stdout"])) > 0) { print(trim(to_string(cap["stdout"]))); }
+                if (!cap["ok"]) { throw(to_string(cap["error"])); }
+                return;
+            }
             int rc = run_pyro(inPath, passArgs);
             if (rc != 0) { throw("[cryoc_native] program exited with code " + to_string(rc)); }
             return;
         }
+        if (lg != "cryo") {
+            if (forceSandbox) {
+                throw("[Cryo Security] --sandbox is enforced natively on .cryo/.pyro targets; refusing unsandboxed external language '" + lg + "'");
+            }
+            univExecUniversal(lg, "run", inPath, "", passArgs, cfg, showTime);
+            return;
+        }
+        string cdir = burnoutCacheDir(cfg);
         string src = loadResolvedSource(inPath);
+        string key = sha256("burnout-" + burnoutVersionStr() + "|" + src);
+        string cachedPyro = joinPath(cdir, key + ".pyro");
+        if (useCache && file_exists(cachedPyro)) {
+            if (showTime) { print("[burnout timing] cache=HIT (direct run)"); }
+            if (forceSandbox) {
+                map<string, any> cap0 = pyro_run_capture(cachedPyro, passArgs, true);
+                if (len(to_string(cap0["stdout"])) > 0) { print(trim(to_string(cap0["stdout"]))); }
+                if (!cap0["ok"]) { throw(to_string(cap0["error"])); }
+                return;
+            }
+            int rc0 = run_pyro(cachedPyro, passArgs);
+            if (rc0 != 0) { throw("[cryoc_native] program exited with code " + to_string(rc0)); }
+            return;
+        }
         string tmpPyro = inPath + ".__native_run.pyro";
-        bool ok = compile(src, tmpPyro);
-        if (!ok) { throw("[cryoc_native] compile failed for " + inPath); }
+        compileCryoCached(inPath, tmpPyro, useCache, showTime, cfg);
+        if (forceSandbox) {
+            map<string, any> cap1 = pyro_run_capture(tmpPyro, passArgs, true);
+            delete_file(tmpPyro);
+            if (len(to_string(cap1["stdout"])) > 0) { print(trim(to_string(cap1["stdout"]))); }
+            if (!cap1["ok"]) { throw(to_string(cap1["error"])); }
+            return;
+        }
         int rc = run_pyro(tmpPyro, passArgs);
         delete_file(tmpPyro);
         if (rc != 0) { throw("[cryoc_native] program exited with code " + to_string(rc)); }
@@ -862,8 +1116,12 @@ fn mainCli() -> void ={
     }
 
     if (cmd == "inspect") {
-        if (len(a) < 2) { throw("usage: cryoc_native inspect <file.pyro> [--json]"); }
+        if (len(a) < 2) { throw("usage: cryoc_native inspect <file.pyro|.pyroa> [--json]"); }
         bool asJson = len(a) >= 3 && a[2] == "--json";
+        if (ends_with(lower(a[1]), ".pyroa")) {
+            pyroaInspectOrDecode(a[1], "inspect", asJson, false);
+            return;
+        }
         inspectOrAuditPyro(a[1], false, asJson);
         return;
     }

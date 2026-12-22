@@ -1,0 +1,178 @@
+// ============================================================
+//  Cryo Standard Library — Game Engine Graphics, 3D Math & ECS (Phase 21)
+//
+//  Built over Cryo's native accelerated surfaces (`surf_*`), zero-copy
+//  shared typed buffers (`fbuf_*`), hardware trig (`sin`/`cos`/`atan2`),
+//  sub-ms clock (`monotonic_us`), and chunked multi-threading (`threads.cryo`).
+// ============================================================
+import "threads.cryo"
+
+pub struct Vec2 {
+    number x;
+    number y;
+}
+
+pub struct Vec3 {
+    number x;
+    number y;
+    number z;
+}
+
+pub struct FixedClock {
+    int step_us;
+    int accum_us;
+    int last_us;
+}
+
+// ── Vector 2D / 3D Math ─────────────────────────────────────
+
+pub fn v2(number x, number y) -> Vec2 ={ return Vec2 { x: x, y: y }; }
+pub fn v3(number x, number y, number z) -> Vec3 ={ return Vec3 { x: x, y: y, z: z }; }
+
+pub fn v2_add(Vec2 a, Vec2 b) -> Vec2 ={ return Vec2 { x: a.x + b.x, y: a.y + b.y }; }
+pub fn v2_sub(Vec2 a, Vec2 b) -> Vec2 ={ return Vec2 { x: a.x - b.x, y: a.y - b.y }; }
+pub fn v2_scale(Vec2 a, number s) -> Vec2 ={ return Vec2 { x: a.x * s, y: a.y * s }; }
+pub fn v2_dot(Vec2 a, Vec2 b) -> number ={ return a.x * b.x + a.y * b.y; }
+pub fn v2_len(Vec2 a) -> number ={ return sqrt(a.x * a.x + a.y * a.y); }
+pub fn v2_norm(Vec2 a) -> Vec2 ={
+    number l = v2_len(a);
+    if (l <= 0.000001) { return Vec2 { x: 0.0, y: 0.0 }; }
+    return Vec2 { x: a.x / l, y: a.y / l };
+}
+
+pub fn v3_add(Vec3 a, Vec3 b) -> Vec3 ={ return Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }; }
+pub fn v3_sub(Vec3 a, Vec3 b) -> Vec3 ={ return Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }; }
+pub fn v3_scale(Vec3 a, number s) -> Vec3 ={ return Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }; }
+pub fn v3_dot(Vec3 a, Vec3 b) -> number ={ return a.x * b.x + a.y * b.y + a.z * b.z; }
+pub fn v3_cross(Vec3 a, Vec3 b) -> Vec3 ={
+    return Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x
+    };
+}
+pub fn v3_len(Vec3 a) -> number ={ return sqrt(a.x * a.x + a.y * a.y + a.z * a.z); }
+pub fn v3_norm(Vec3 a) -> Vec3 ={
+    number l = v3_len(a);
+    if (l <= 0.000001) { return Vec3 { x: 0.0, y: 0.0, z: 0.0 }; }
+    return Vec3 { x: a.x / l, y: a.y / l, z: a.z / l };
+}
+
+pub fn v3_rot_x(Vec3 p, number rad) -> Vec3 ={
+    number c = cos(rad);
+    number s = sin(rad);
+    return Vec3 { x: p.x, y: p.y * c - p.z * s, z: p.y * s + p.z * c };
+}
+
+pub fn v3_rot_y(Vec3 p, number rad) -> Vec3 ={
+    number c = cos(rad);
+    number s = sin(rad);
+    return Vec3 { x: p.x * c + p.z * s, y: p.y, z: -p.x * s + p.z * c };
+}
+
+pub fn v3_rot_z(Vec3 p, number rad) -> Vec3 ={
+    number c = cos(rad);
+    number s = sin(rad);
+    return Vec3 { x: p.x * c - p.y * s, y: p.x * s + p.y * c, z: p.z };
+}
+
+// ── Color Utilities (Packed ARGB 0xAARRGGBB) ────────────────
+
+pub fn color_lerp(int c1, int c2, number t) -> int ={
+    number u = clamp01(t);
+    int a = to_int(round(lerp(to_number(color_a(c1)), to_number(color_a(c2)), u)));
+    int r = to_int(round(lerp(to_number(color_r(c1)), to_number(color_r(c2)), u)));
+    int g = to_int(round(lerp(to_number(color_g(c1)), to_number(color_g(c2)), u)));
+    int b = to_int(round(lerp(to_number(color_b(c1)), to_number(color_b(c2)), u)));
+    return rgba(r, g, b, a);
+}
+
+pub fn color_shade(int c, number intensity) -> int ={
+    number k = clamp01(intensity);
+    int r = to_int(round(to_number(color_r(c)) * k));
+    int g = to_int(round(to_number(color_g(c)) * k));
+    int b = to_int(round(to_number(color_b(c)) * k));
+    return rgba(r, g, b, color_a(c));
+}
+
+// ── 3D Perspective Projection & Z-Buffered Lit Triangle ─────
+
+/// Projects a 3D point in camera space into `[screen_x, screen_y, depth]`.
+pub fn project_3d(Vec3 p, int w, int h, number fov, number cam_z) -> number[] ={
+    number depth = p.z + cam_z;
+    if (depth < 0.05) { depth = 0.05; }
+    number sx = to_number(w) * 0.5 + (p.x * fov) / depth;
+    number sy = to_number(h) * 0.5 - (p.y * fov) / depth;
+    return [sx, sy, depth];
+}
+
+/// Rasterizes a 3D triangle with backface culling, Lambert diffuse + ambient
+/// shading, and hardware-speed per-pixel Z-buffering (`surf_tri`).
+pub fn draw_mesh_tri_lit(int surf, Vec3 a, Vec3 b, Vec3 c, int w, int h, number fov, number cam_z, Vec3 light_dir, int base_color) -> bool ={
+    Vec3 ab = v3_sub(b, a);
+    Vec3 ac = v3_sub(c, a);
+    Vec3 norm = v3_norm(v3_cross(ab, ac));
+    Vec3 view = v3_norm(Vec3 { x: -a.x, y: -a.y, z: -(a.z + cam_z) });
+    if (v3_dot(norm, view) <= 0.0) { return false; }
+
+    number ndotl = v3_dot(norm, v3_norm(light_dir));
+    if (ndotl < 0.0) { ndotl = 0.0; }
+    int lit = color_shade(base_color, 0.22 + 0.78 * ndotl);
+
+    number[] pa = project_3d(a, w, h, fov, cam_z);
+    number[] pb = project_3d(b, w, h, fov, cam_z);
+    number[] pc = project_3d(c, w, h, fov, cam_z);
+    surf_tri(surf, [pa[0], pa[1], pa[2], pb[0], pb[1], pb[2], pc[0], pc[1], pc[2]], lit);
+    return true;
+}
+
+// ── Fixed-Timestep Game Loop Clock ──────────────────────────
+
+pub fn fixed_clock_new(int target_fps) -> FixedClock ={
+    int fps = target_fps < 1 ? 60 : target_fps;
+    return FixedClock {
+        step_us: 1000000 / fps,
+        accum_us: 0,
+        last_us: monotonic_us()
+    };
+}
+
+/// Advances the accumulator using `monotonic_us()` and returns how many
+/// fixed physics steps (capped at `max_steps`) should run this frame.
+pub fn fixed_clock_steps(FixedClock clk, int max_steps) -> int ={
+    int now = monotonic_us();
+    int dt = now - clk.last_us;
+    if (dt < 0) { dt = 0; }
+    if (dt > 250000) { dt = 250000; }
+    clk.last_us = now;
+    clk.accum_us = clk.accum_us + dt;
+    int steps = 0;
+    while (clk.accum_us >= clk.step_us && steps < max_steps) {
+        clk.accum_us = clk.accum_us - clk.step_us;
+        steps = steps + 1;
+    }
+    return steps;
+}
+
+// ── Zero-Copy Multi-Threaded SoA ECS 2D Physics Integrator ──
+
+/// Integrates `count` entities stored in Structure-of-Arrays (`fbuf_*`) handles
+/// across `workers` OS threads using chunked work-stealing, with wall bounce.
+pub fn ecs_integrate_2d(int px, int py, int vx, int vy, int count, number dt, number max_x, number max_y, int workers) -> int ={
+    int chunk = max(64, count / (max(1, workers) * 4));
+    return parallel_for_chunked(count, workers, chunk, (int s, int e) => {
+        int i = s;
+        while (i < e) {
+            number x = fbuf_get(px, i) + fbuf_get(vx, i) * dt;
+            number y = fbuf_get(py, i) + fbuf_get(vy, i) * dt;
+            if (x < 0.0) { x = 0.0; fbuf_set(vx, i, -fbuf_get(vx, i)); }
+            if (x > max_x) { x = max_x; fbuf_set(vx, i, -fbuf_get(vx, i)); }
+            if (y < 0.0) { y = 0.0; fbuf_set(vy, i, -fbuf_get(vy, i)); }
+            if (y > max_y) { y = max_y; fbuf_set(vy, i, -fbuf_get(vy, i)); }
+            fbuf_set(px, i, x);
+            fbuf_set(py, i, y);
+            i = i + 1;
+        }
+        return e - s;
+    });
+}

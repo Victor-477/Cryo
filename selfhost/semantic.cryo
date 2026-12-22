@@ -84,6 +84,10 @@ fn isBuiltin(string n) -> bool ={
     if (n == "chan_new" || n == "chan_send" || n == "chan_recv" || n == "chan_try_recv" || n == "chan_close") { return true; }
     if (n == "mutex_new" || n == "mutex_lock" || n == "mutex_unlock") { return true; }
     if (n == "atomic_new" || n == "atomic_load" || n == "atomic_store" || n == "atomic_add" || n == "atomic_cas") { return true; }
+    if (n == "sin" || n == "cos" || n == "tan" || n == "atan2" || n == "exp" || n == "log" || n == "monotonic_us") { return true; }
+    if (n == "fbuf_new" || n == "fbuf_get" || n == "fbuf_set" || n == "fbuf_len" || n == "fbuf_free") { return true; }
+    if (n == "surf_new" || n == "surf_clear" || n == "surf_set" || n == "surf_get" || n == "surf_rect") { return true; }
+    if (n == "surf_line" || n == "surf_circle" || n == "surf_tri" || n == "surf_blit" || n == "surf_save_bmp" || n == "surf_free") { return true; }
     if (n == "json_encode" || n == "json_decode") { return true; }
     if (n == "http_get" || n == "http_post" || n == "sleep") { return true; }
     if (n == "write_bytes" || n == "read_file" || n == "args" || n == "http_serve") { return true; }

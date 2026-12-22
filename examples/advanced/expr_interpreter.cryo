@@ -1,0 +1,75 @@
+// ============================================================
+//  Advanced Example 1 — Recursive AST Interpreter + TCO + Pipes
+//
+//  Showcases:
+//    - Recursive tagged enums (ADTs) for an expression language
+//    - `match` as expression (in return & variable declarations)
+//    - Automatic Self-Tail-Call Optimization (TCO) on deep recursion
+//    - Pipe operator `|>`, default params, struct destructuring & `defer`
+//
+//  Run:
+//      python Burnout/cryoc.py Cryo/examples/advanced/expr_interpreter.cryo --backend pyro --run
+// ============================================================
+
+enum Expr {
+    Lit(int),
+    Var(string),
+    Add(Expr, Expr),
+    Mul(Expr, Expr),
+    Let(string, Expr, Expr)
+}
+
+struct EvalStats {
+    int nodes;
+    int result;
+}
+
+fn eval_expr(Expr e, map<string, int> env, int[] counter) -> int ={
+    counter[0] = counter[0] + 1;
+    return match e {
+        Lit(n) => n,
+        Var(name) => has(env, name) ? env[name] : 0,
+        Add(l, r) => eval_expr(l, env, counter) + eval_expr(r, env, counter),
+        Mul(l, r) => eval_expr(l, env, counter) * eval_expr(r, env, counter),
+        Let(name, val_expr, body) => {
+            int bound = eval_expr(val_expr, env, counter);
+            map<string, int> next_env = {...env, name: bound};
+            eval_expr(body, next_env, counter)
+        }
+    };
+}
+
+// Tail-recursive accumulator: compiled to O(1) stack by Cryo's TCO pass!
+fn sum_range_tail(int n, int acc = 0) -> int ={
+    if (n <= 0) { return acc; }
+    return sum_range_tail(n - 1, acc + n);
+}
+
+fn scale(int x, int factor = 2) -> int ={ return x * factor; }
+fn offset(int x, int delta = 10) -> int ={ return x + delta; }
+
+fn run_demo() -> EvalStats ={
+    defer print("[interpreter] session closed cleanly");
+
+    // Program: let x = (3 + 4) in let y = (x * 6) in (y + x) => 42 + 7 = 49
+    Expr ast = Let("x", Add(Lit(3), Lit(4)),
+               Let("y", Mul(Var("x"), Lit(6)),
+                   Add(Var("y"), Var("x"))));
+
+    map<string, int> env = {};
+    int[] counter = [0];
+    int value = eval_expr(ast, env, counter);
+    return EvalStats { nodes: counter[0], result: value };
+}
+
+EvalStats st = run_demo();
+{int result: val, int nodes} = st;
+
+// Pipeline chaining with default parameters and TCO
+int piped = val |> scale(3) |> offset(5);
+int deep_tco = sum_range_tail(50000);
+
+print("ast_result=" + to_string(val));
+print("ast_nodes=" + to_string(nodes));
+print("piped=" + to_string(piped));
+print("tco_50k=" + to_string(deep_tco));
