@@ -1,0 +1,149 @@
+// ============================================================
+//  Cryo Medium App 2 — Hospital ER Clinical Triage & Bed Dispatch
+//
+//  Healthcare domain medium-scale application:
+//    - Manchester-protocol clinical acuity scoring (RED / ORANGE / YELLOW / GREEN)
+//    - Vital-sign early warning score (MEWS: SpO2, HR, systolic BP, temp)
+//    - Deterministic priority dispatch across ICU, Trauma & General wards
+//    - Patient-bound AES-256-GCM encrypted clinical notes (HIPAA-style AAD)
+//    - SHA-512 shift handoff report seal for clinical auditability
+//
+//  Run:
+//    python Burnout/cryoc.py Cryo/examples/apps/hospital_triage_er.cryo --backend pyro --run
+// ============================================================
+
+struct Patient {
+    string id;
+    string name;
+    int age;
+    int spo2;
+    int heart_rate;
+    int sys_bp;
+    number temp_c;
+    bool chest_pain;
+    bool trauma;
+    string clinical_note;
+}
+
+fn calc_mews_score(Patient p) -> int ={
+    int score = 0;
+    if (p.spo2 < 90) { score = score + 4; }
+    else if (p.spo2 < 94) { score = score + 2; }
+    if (p.heart_rate >= 130 || p.heart_rate <= 40) { score = score + 3; }
+    else if (p.heart_rate >= 111 || p.heart_rate <= 50) { score = score + 1; }
+    if (p.sys_bp <= 80 || p.sys_bp >= 200) { score = score + 3; }
+    else if (p.sys_bp <= 100) { score = score + 2; }
+    if (p.temp_c >= 39.5 || p.temp_c <= 35.0) { score = score + 2; }
+    else if (p.temp_c >= 38.2) { score = score + 1; }
+    if (p.chest_pain) { score = score + 3; }
+    if (p.trauma) { score = score + 3; }
+    if (p.age >= 75) { score = score + 1; }
+    return score;
+}
+
+fn acuity_tier(int mews) -> string ={
+    if (mews >= 8) { return "RED"; }
+    if (mews >= 5) { return "ORANGE"; }
+    if (mews >= 3) { return "YELLOW"; }
+    return "GREEN";
+}
+
+fn recommended_ward(Patient p, string tier) -> string ={
+    if (p.trauma && (tier == "RED" || tier == "ORANGE")) { return "TRAUMA"; }
+    if (tier == "RED") { return "ICU"; }
+    if (tier == "ORANGE") { return "CARDIO_OBS"; }
+    return "GENERAL";
+}
+
+fn dispatch_bed(map<string, int> beds, string preferred) -> string ={
+    if (has(beds, preferred) && beds[preferred] > 0) {
+        beds[preferred] = beds[preferred] - 1;
+        return preferred;
+    }
+    // Overflow escalation hierarchy
+    string[] fallback = ["ICU", "TRAUMA", "CARDIO_OBS", "GENERAL"];
+    int i = 0;
+    while (i < len(fallback)) {
+        string w = fallback[i];
+        if (beds[w] > 0) {
+            beds[w] = beds[w] - 1;
+            return w + "(overflow)";
+        }
+        i = i + 1;
+    }
+    return "WAITLIST_TRANSFER";
+}
+
+print("=== St. Helena ER — Manchester Clinical Triage & Dispatch ===");
+
+string ehr_key = sha256("st-helena-ehr-shift-key-2026");
+map<string, int> ward_beds = {
+    "ICU": 1,
+    "TRAUMA": 1,
+    "CARDIO_OBS": 2,
+    "GENERAL": 3
+};
+
+Patient[] arrivals = [
+    Patient { id: "P-101", name: "Carlos M.", age: 42, spo2: 98, heart_rate: 78, sys_bp: 122, temp_c: 36.8, chest_pain: false, trauma: false, clinical_note: "Minor ankle sprain" },
+    Patient { id: "P-102", name: "Helena R.", age: 79, spo2: 88, heart_rate: 134, sys_bp: 84, temp_c: 37.9, chest_pain: true, trauma: false, clinical_note: "Acute dyspnea and substernal chest pain" },
+    Patient { id: "P-103", name: "Lucas T.", age: 29, spo2: 92, heart_rate: 120, sys_bp: 92, temp_c: 36.4, chest_pain: false, trauma: true, clinical_note: "Motorcycle collision, femur fracture suspected" },
+    Patient { id: "P-104", name: "Marina S.", age: 61, spo2: 95, heart_rate: 112, sys_bp: 145, temp_c: 38.9, chest_pain: false, trauma: false, clinical_note: "High fever for 48h, productive cough" },
+    Patient { id: "P-105", name: "Joao V.", age: 68, spo2: 89, heart_rate: 132, sys_bp: 78, temp_c: 39.8, chest_pain: false, trauma: false, clinical_note: "Septic shock signs, urgent vasopressors" }
+];
+
+// Score and sort indices descending by MEWS priority (selection sort for determinism)
+int n = len(arrivals);
+int[] scores = [];
+int[] order = [];
+int i = 0;
+while (i < n) {
+    scores.push(calc_mews_score(arrivals[i]));
+    order.push(i);
+    i = i + 1;
+}
+
+int a = 0;
+while (a < n) {
+    int best = a;
+    int b = a + 1;
+    while (b < n) {
+        if (scores[order[b]] > scores[order[best]]) { best = b; }
+        b = b + 1;
+    }
+    int tmp = order[a];
+    order[a] = order[best];
+    order[best] = tmp;
+    a = a + 1;
+}
+
+string[] handoff_lines = [];
+int encrypted_ok = 0;
+int k = 0;
+while (k < n) {
+    int idx = order[k];
+    Patient p = arrivals[idx];
+    int sc = scores[idx];
+    string tier = acuity_tier(sc);
+    string pref = recommended_ward(p, tier);
+    string assigned = dispatch_bed(ward_beds, pref);
+
+    // Encrypt clinical note bound to patient ID (HIPAA AAD isolation)
+    string aad = "ehr|" + p.id;
+    string enc_note = aes_gcm_encrypt(ehr_key, p.clinical_note, aad);
+    string dec_note = aes_gcm_decrypt(ehr_key, enc_note, aad);
+    if (dec_note == p.clinical_note) { encrypted_ok = encrypted_ok + 1; }
+
+    string line = p.id + " " + p.name + " | MEWS=" + to_string(sc) + " [" + tier + "] -> " + assigned;
+    print("  " + line);
+    handoff_lines.push(line);
+    k = k + 1;
+}
+
+string handoff_seal = sha512(join(handoff_lines, "\n"));
+print("[beds_remaining] ICU=" + to_string(ward_beds["ICU"])
+    + " TRAUMA=" + to_string(ward_beds["TRAUMA"])
+    + " CARDIO_OBS=" + to_string(ward_beds["CARDIO_OBS"])
+    + " GENERAL=" + to_string(ward_beds["GENERAL"]));
+print("[ehr_security] encrypted_notes_verified=" + to_string(encrypted_ok) + "/" + to_string(n)
+    + " shift_sha512_len=" + to_string(len(handoff_seal)));

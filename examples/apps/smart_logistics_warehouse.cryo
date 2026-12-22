@@ -1,0 +1,158 @@
+// ============================================================
+//  Cryo Medium App 3 — Smart Logistics Warehouse, Cold-Chain & 2-Opt Router
+//
+//  Supply-chain / logistics medium-scale application:
+//    - Multi-SKU warehouse inventory with reorder triggers & FIFO expiry audit
+//    - Cold-chain temperature excursion detection (pharma/fresh food compliance)
+//    - Delivery route distance optimization (nearest-neighbor + 2-opt swaps)
+//    - Exact cent-based freight & cold-chain surcharge manifest calculation
+//    - HMAC-SHA256 signed dispatch manifest for driver verification
+//
+//  Run:
+//    python Burnout/cryoc.py Cryo/examples/apps/smart_logistics_warehouse.cryo --backend pyro --run
+// ============================================================
+import "../../lib/ledger.cryo"
+
+struct SkuItem {
+    string sku;
+    string name;
+    int qty;
+    int reorder_point;
+    int unit_cents;
+    int days_to_expiry;
+    bool cold_chain;
+}
+
+struct Stop {
+    string code;
+    int x;
+    int y;
+    int weight_kg;
+}
+
+fn manhattan(Stop a, Stop b) -> int ={
+    int dx = a.x - b.x;
+    if (dx < 0) { dx = 0 - dx; }
+    int dy = a.y - b.y;
+    if (dy < 0) { dy = 0 - dy; }
+    return dx + dy;
+}
+
+fn route_distance(Stop[] stops, int[] route) -> int ={
+    int dist = 0;
+    int i = 0;
+    while (i + 1 < len(route)) {
+        dist = dist + manhattan(stops[route[i]], stops[route[i + 1]]);
+        i = i + 1;
+    }
+    return dist;
+}
+
+fn reverse_segment(int[] arr, int l, int r) -> void ={
+    int i = l;
+    int j = r;
+    while (i < j) {
+        int tmp = arr[i];
+        arr[i] = arr[j];
+        arr[j] = tmp;
+        i = i + 1;
+        j = j - 1;
+    }
+}
+
+print("=== PolarGrid Smart Logistics & Cold-Chain Optimizer ===");
+
+// ── 1. Warehouse Inventory, Reorder & Expiry Audit ──
+SkuItem[] stock = [
+    SkuItem { sku: "VAC-01", name: "Thermal Vaccine Pack", qty: 18, reorder_point: 25, unit_cents: 4500, days_to_expiry: 14, cold_chain: true },
+    SkuItem { sku: "INS-09", name: "Insulin Pen Box", qty: 64, reorder_point: 30, unit_cents: 8250, days_to_expiry: 4, cold_chain: true },
+    SkuItem { sku: "KIT-22", name: "Diagnostic Swab Kit", qty: 140, reorder_point: 50, unit_cents: 1290, days_to_expiry: 180, cold_chain: false },
+    SkuItem { sku: "SER-04", name: "Cold-Chain Gel Brick", qty: 9, reorder_point: 20, unit_cents: 650, days_to_expiry: 365, cold_chain: false }
+];
+
+int total_inv_cents = 0;
+string[] reorder_skus = [];
+string[] urgent_expiry = [];
+int i = 0;
+while (i < len(stock)) {
+    SkuItem it = stock[i];
+    total_inv_cents = total_inv_cents + it.qty * it.unit_cents;
+    if (it.qty < it.reorder_point) { reorder_skus.push(it.sku); }
+    if (it.days_to_expiry <= 7) { urgent_expiry.push(it.sku + "(" + to_string(it.days_to_expiry) + "d)"); }
+    i = i + 1;
+}
+print("[inventory] value=" + money_format(total_inv_cents, "BRL")
+    + " reorder=[" + join(reorder_skus, ",") + "]"
+    + " urgent_fifo=[" + join(urgent_expiry, ",") + "]");
+
+// ── 2. Cold-Chain Sensor Telemetry Audit (must stay in [2.0C, 8.0C]) ──
+number[] temps = [3.4, 4.1, 5.8, 8.7, 9.2, 6.1, 4.5, 3.9];
+int excursions = 0;
+number peak_temp = temps[0];
+i = 0;
+while (i < len(temps)) {
+    if (temps[i] < 2.0 || temps[i] > 8.0) { excursions = excursions + 1; }
+    if (temps[i] > peak_temp) { peak_temp = temps[i]; }
+    i = i + 1;
+}
+print("[cold_chain] readings=" + to_string(len(temps)) + " excursions=" + to_string(excursions)
+    + " peak_c=" + to_string(peak_temp) + " status=" + (excursions > 0 ? "ALERT_QA_HOLD" : "COMPLIANT"));
+
+// ── 3. Delivery Route Optimization (Initial crossed route -> 2-opt improved) ──
+Stop[] stops = [
+    Stop { code: "DEPOT", x: 0, y: 0, weight_kg: 0 },
+    Stop { code: "CLN-A", x: 10, y: 0, weight_kg: 12 },
+    Stop { code: "CLN-B", x: 0, y: 10, weight_kg: 18 },
+    Stop { code: "CLN-C", x: 10, y: 10, weight_kg: 9 },
+    Stop { code: "CLN-D", x: 20, y: 10, weight_kg: 15 },
+    Stop { code: "CLN-E", x: 20, y: 0, weight_kg: 11 }
+];
+
+// Suboptimal crossed initial order: DEPOT -> CLN-A -> CLN-B -> CLN-C -> CLN-E -> CLN-D -> DEPOT
+int[] route = [0, 1, 2, 3, 5, 4, 0];
+int before_km = route_distance(stops, route);
+
+// Deterministic 2-opt local search (keeps depot fixed at index 0 and end)
+bool improved = true;
+int swaps = 0;
+while (improved) {
+    improved = false;
+    int a = 1;
+    while (a < len(route) - 2) {
+        int b = a + 1;
+        while (b < len(route) - 1) {
+            int cur_d = route_distance(stops, route);
+            reverse_segment(route, a, b);
+            int new_d = route_distance(stops, route);
+            if (new_d < cur_d) {
+                improved = true;
+                swaps = swaps + 1;
+            } else {
+                reverse_segment(route, a, b);
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+}
+int after_km = route_distance(stops, route);
+
+string[] r_names = [];
+int total_kg = 0;
+i = 0;
+while (i < len(route)) {
+    r_names.push(stops[route[i]].code);
+    total_kg = total_kg + stops[route[i]].weight_kg;
+    i = i + 1;
+}
+
+// Freight cost: R$ 4.50/km + R$ 1.20/kg + R$ 35.00 cold-chain fee
+int freight_cents = after_km * 450 + total_kg * 120 + 3500;
+string manifest = "route=" + join(r_names, "->") + "|km=" + to_string(after_km) + "|freight=" + to_string(freight_cents);
+string dispatch_sig = hmac_sha256("polargrid-dispatch-secret-v1", manifest);
+
+print("[route] before_km=" + to_string(before_km) + " after_km=" + to_string(after_km)
+    + " saved_km=" + to_string(before_km - after_km) + " swaps=" + to_string(swaps));
+print("[route_order] " + join(r_names, " -> "));
+print("[freight] total_kg=" + to_string(total_kg) + " cost=" + money_format(freight_cents, "BRL")
+    + " manifest_sig_ok=" + to_string(len(dispatch_sig) == 64));

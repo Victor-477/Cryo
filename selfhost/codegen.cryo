@@ -316,6 +316,12 @@ fn nativeId(string name) -> int ={
     if (name == "surf_blit")   { return 117; }
     if (name == "surf_save_bmp"){ return 118; }
     if (name == "surf_free")   { return 119; }
+    if (name == "sha512")      { return 120; }
+    if (name == "pbkdf2_sha256"){ return 121; }
+    if (name == "aes_gcm_encrypt"){ return 122; }
+    if (name == "aes_gcm_decrypt"){ return 123; }
+    if (name == "base64url_encode"){ return 124; }
+    if (name == "base64url_decode"){ return 125; }
     return -1;
 }
 // consumes a type annotation at the cursor: primitive/custom IDENT, map<...> /
@@ -759,6 +765,25 @@ fn cgPrimary(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, strin
     }
     if (t == "IDENT") {
         string name = cpv(tv, pos); cadv(pos);
+        // Modern struct literal without `new`: StructName { field: val, ... }
+        // Guarded by `{}` or `{ ident :` so `match subj { ... }` is never hijacked.
+        if (cpt(tt, pos) == "LBRACE"
+                && (cpt2(tt, pos) == "RBRACE"
+                    || (pos[0] + 2 < len(tt) && tt[pos[0] + 2] == "COLON"))) {
+            cadv(pos);
+            int scnt = 0;
+            while (cpt(tt, pos) != "RBRACE" && cpt(tt, pos) != "EOF") {
+                string fld = cpv(tv, pos); cadv(pos);
+                if (cpt(tt, pos) == "COLON") { cadv(pos); }
+                emConst(code, addStr(cp, fld));
+                cgExpr(tt, tv, pos, code, cp, sl, fns);
+                scnt = scnt + 1;
+                if (cpt(tt, pos) == "COMMA") { cadv(pos); }
+            }
+            if (cpt(tt, pos) == "RBRACE") { cadv(pos); }
+            code.push(97); emU16(code, scnt);       // OP_NEWMAP count
+            return;
+        }
         if (cpt(tt, pos) == "LPAREN") {
             // call: evaluate args, then dispatch by name
             cadv(pos);
@@ -1298,7 +1323,9 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
     // function declaration, handled by the caller (10.6 function values).
     if (t == "TYPE_INT" || t == "TYPE_STRING" || t == "TYPE_BOOL" || t == "TYPE_NUMBER"
         || t == "MAP" || t == "FUTURE" || (t == "FN" && cpt2(tt, pos) == "LPAREN")
-        || (t == "IDENT" && cpt2(tt, pos) == "IDENT")) {
+        || (t == "IDENT" && cpt2(tt, pos) == "IDENT")
+        || (t == "IDENT" && cpt2(tt, pos) == "LBRACKET" && pos[0] + 2 < len(tt) && tt[pos[0] + 2] == "RBRACKET")
+        || (t == "IDENT" && cpt2(tt, pos) == "QUESTION")) {
         skipType(tt, pos);                      // consume the type annotation
         string name = cpv(tv, pos); cadv(pos);  // variable name
         if (cpt(tt, pos) == "ASSIGN") {

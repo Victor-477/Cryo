@@ -47,8 +47,11 @@ _CALL_TAG = {
     'pyro_exec': 'machine', 'pyro_env': 'machine', 'pyro_args': 'machine',
     'pyro_time': 'machine', 'pyro_read': 'machine', 'pyro_write': 'machine',
     'pyro_write_file': 'machine', 'pyro_open': 'machine', 'pyro_exit': 'machine',
-    # Phase 16 — crypto & fs
+    # Phase 16 & 26 — crypto & fs
     'sha256': 'crypto', 'hmac_sha256': 'crypto', 'random_token': 'crypto',
+    'sha512': 'crypto', 'pbkdf2_sha256': 'crypto',
+    'aes_gcm_encrypt': 'crypto', 'aes_gcm_decrypt': 'crypto',
+    'base64url_encode': 'crypto', 'base64url_decode': 'crypto',
     'append_file': 'fs', 'read_file': 'fs', 'write_file': 'fs',
     'write_file_atomic': 'fs', 'read_bytes': 'fs', 'write_bytes': 'fs',
     'file_exists': 'fs', 'is_dir': 'fs', 'list_dir': 'fs', 'make_dir': 'fs',

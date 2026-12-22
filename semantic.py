@@ -69,6 +69,8 @@ BUILTINS: Set[str] = {
     'fbuf_new', 'fbuf_get', 'fbuf_set', 'fbuf_len', 'fbuf_free',
     'surf_new', 'surf_clear', 'surf_set', 'surf_get', 'surf_rect',
     'surf_line', 'surf_circle', 'surf_tri', 'surf_blit', 'surf_save_bmp', 'surf_free',
+    'sha512', 'pbkdf2_sha256', 'aes_gcm_encrypt', 'aes_gcm_decrypt',
+    'base64url_encode', 'base64url_decode',
     'json_encode', 'json_decode',
     'http_get', 'http_post', 'sleep', 'write_bytes', 'read_file', 'args', 'http_serve',
     'schema_of', 'llm', 'tools', 'tools_json', 'tool_get', 'agent',

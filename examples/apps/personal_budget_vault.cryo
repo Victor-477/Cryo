@@ -1,0 +1,121 @@
+// ============================================================
+//  Cryo Medium App 4 — Personal Budget Vault & Financial Goal Forecaster
+//
+//  Everyday personal finance utility application:
+//    - Zero-float cent-exact monthly income/expense budget engine
+//    - Category breakdown, savings rate & spending anomaly alerts
+//    - Penny-accurate shared-house bill splitter (`money_allocate`)
+//    - Deterministic compound-interest emergency-fund goal simulator
+//    - AES-256-GCM encrypted backup snapshot & verified restore
+//
+//  Run:
+//    python Burnout/cryoc.py Cryo/examples/apps/personal_budget_vault.cryo --backend pyro --run
+// ============================================================
+import "../../lib/ledger.cryo"
+
+struct Tx {
+    string desc;
+    string category;
+    int cents;
+    bool is_income;
+}
+
+fn months_to_goal(int start_cents, int monthly_deposit_cents, int annual_bps, int target_cents) -> int ={
+    int bal = start_cents;
+    int m = 0;
+    while (bal < target_cents && m < 600) {
+        // Monthly interest = bal * (annual_bps / 12) / 10000 -> integer exact
+        int interest = (bal * annual_bps) / 120000;
+        bal = bal + interest + monthly_deposit_cents;
+        m = m + 1;
+    }
+    return m;
+}
+
+print("=== CryoVault Personal Finance & Goal Forecaster ===");
+
+Tx[] month_txs = [
+    Tx { desc: "Salary", category: "income", cents: 850000, is_income: true },
+    Tx { desc: "Freelance consulting", category: "income", cents: 120000, is_income: true },
+    Tx { desc: "Apartment rent", category: "housing", cents: 240000, is_income: false },
+    Tx { desc: "Supermarket groceries", category: "food", cents: 118500, is_income: false },
+    Tx { desc: "Restaurants & coffee", category: "food", cents: 46500, is_income: false },
+    Tx { desc: "Electricity + Fiber", category: "utilities", cents: 39200, is_income: false },
+    Tx { desc: "Health & Gym", category: "health", cents: 42000, is_income: false },
+    Tx { desc: "Unexpected car repair", category: "transport", cents: 145000, is_income: false }
+];
+
+map<string, int> cat_limits = {
+    "housing": 250000,
+    "food": 150000,
+    "utilities": 45000,
+    "health": 50000,
+    "transport": 80000
+};
+
+map<string, int> cat_spent = {};
+int total_in = 0;
+int total_out = 0;
+
+int i = 0;
+while (i < len(month_txs)) {
+    Tx t = month_txs[i];
+    if (t.is_income) {
+        total_in = total_in + t.cents;
+    } else {
+        total_out = total_out + t.cents;
+        int prev = has(cat_spent, t.category) ? cat_spent[t.category] : 0;
+        cat_spent[t.category] = prev + t.cents;
+    }
+    i = i + 1;
+}
+
+int net_saved = total_in - total_out;
+int savings_rate_pct = (net_saved * 100) / total_in;
+
+string[] over_budget = [];
+string[] cats = keys(cat_spent);
+i = 0;
+while (i < len(cats)) {
+    string c = cats[i];
+    if (has(cat_limits, c) && cat_spent[c] > cat_limits[c]) {
+        int excess = cat_spent[c] - cat_limits[c];
+        over_budget.push(c + "(+" + money_format(excess, "BRL") + ")");
+    }
+    i = i + 1;
+}
+
+print("[summary] income=" + money_format(total_in, "BRL")
+    + " expenses=" + money_format(total_out, "BRL")
+    + " net_saved=" + money_format(net_saved, "BRL")
+    + " rate=" + to_string(savings_rate_pct) + "%");
+print("[alerts] over_budget=[" + join(over_budget, ", ") + "]");
+
+// Shared dinner / house utilities split among 3 roommates (exact to the cent!)
+int shared_bill = 39200 + 1000; // R$ 402.00 split 3 ways (weights 50%, 30%, 20% -> or equal 1:1:1 on R$ 100.00)
+int[] equal3 = money_allocate(10000, [1, 1, 1]);
+print("[split_100] roommate_shares=[" + money_format(equal3[0], "BRL") + ", "
+    + money_format(equal3[1], "BRL") + ", " + money_format(equal3[2], "BRL") + "]"
+    + " exact_sum=" + to_string(equal3[0] + equal3[1] + equal3[2] == 10000));
+
+// Compound-interest emergency-fund goal: R$ 50,000.00 target at 10.50% APY (1050 bps)
+int start_fund = 1200000;
+int target_fund = 5000000;
+int months_needed = months_to_goal(start_fund, net_saved, 1050, target_fund);
+print("[forecast] target=" + money_format(target_fund, "BRL")
+    + " monthly=" + money_format(net_saved, "BRL")
+    + " months_to_goal=" + to_string(months_needed));
+
+// Encrypted backup export & restore via PBKDF2-derived AES-256-GCM key
+string backup_key = pbkdf2_sha256("MyPersonalVaultPass!2026", "cryovault-salt-01", 2000, 32);
+string snapshot = json_encode({
+    "month": "2026-12",
+    "income_cents": total_in,
+    "expenses_cents": total_out,
+    "net_saved_cents": net_saved,
+    "months_to_goal": months_needed
+});
+string encrypted_backup = aes_gcm_encrypt(backup_key, snapshot, "cryovault-backup-v1");
+string restored = aes_gcm_decrypt(backup_key, encrypted_backup, "cryovault-backup-v1");
+print("[backup] encrypted_len=" + to_string(len(encrypted_backup))
+    + " restored_exact=" + to_string(restored == snapshot));
