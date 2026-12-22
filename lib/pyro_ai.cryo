@@ -94,6 +94,15 @@ pub fn pyro_native_name(int nid) -> string ={
         73 => "typeof", 74 => "byte_len",
         75 => "read_bytes", 76 => "self_exe", 77 => "run_pyro",
         78 => "pyro_run_capture", 79 => "pyro_call", 80 => "polyglot_exec",
+        81 => "cpu_count", 82 => "thread_spawn", 83 => "thread_join",
+        84 => "chan_new", 85 => "chan_send", 86 => "chan_recv", 87 => "chan_try_recv", 88 => "chan_close",
+        89 => "mutex_new", 90 => "mutex_lock", 91 => "mutex_unlock",
+        92 => "atomic_new", 93 => "atomic_load", 94 => "atomic_store", 95 => "atomic_add", 96 => "atomic_cas",
+        97 => "sin", 98 => "cos", 99 => "tan", 100 => "atan2", 101 => "exp", 102 => "log",
+        103 => "monotonic_us",
+        104 => "fbuf_new", 105 => "fbuf_get", 106 => "fbuf_set", 107 => "fbuf_len", 108 => "fbuf_free",
+        109 => "surf_new", 110 => "surf_clear", 111 => "surf_set", 112 => "surf_get", 113 => "surf_rect",
+        114 => "surf_line", 115 => "surf_circle", 116 => "surf_tri", 117 => "surf_blit", 118 => "surf_save_bmp", 119 => "surf_free",
         _ => "native_" + to_string(nid)
     };
 }
@@ -102,7 +111,7 @@ pub fn pyro_native_name(int nid) -> string ={
 pub fn pyro_native_capability(int nid) -> string ={
     return match nid {
         28 | 75 => "fs.read",
-        27 | 58 | 59 | 61 | 64 | 72 => "fs.write",
+        27 | 58 | 59 | 61 | 64 | 72 | 118 => "fs.write",
         24 | 25 | 30 | 52 | 53 | 54 => "net",
         63 => "exec",
         62 => "env",

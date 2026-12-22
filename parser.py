@@ -49,6 +49,10 @@ _BUILTIN_NAMES = {
     'write_bytes', 'read_bytes', 'self_exe', 'run_pyro', 'pyro_run_capture', 'pyro_call', 'polyglot_exec',
     'cpu_count', 'thread_spawn', 'thread_join', 'chan_new', 'chan_send', 'chan_recv', 'chan_try_recv', 'chan_close',
     'mutex_new', 'mutex_lock', 'mutex_unlock', 'atomic_new', 'atomic_load', 'atomic_store', 'atomic_add', 'atomic_cas',
+    'sin', 'cos', 'tan', 'atan2', 'exp', 'log', 'monotonic_us',
+    'fbuf_new', 'fbuf_get', 'fbuf_set', 'fbuf_len', 'fbuf_free',
+    'surf_new', 'surf_clear', 'surf_set', 'surf_get', 'surf_rect',
+    'surf_line', 'surf_circle', 'surf_tri', 'surf_blit', 'surf_save_bmp', 'surf_free',
     'read_file', 'args', 'http_serve', 'to_string', 'to_int', 'to_number',
     'true', 'false', 'null'
 }

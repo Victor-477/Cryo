@@ -1,0 +1,137 @@
+// ============================================================
+//  Advanced Example 5 — Multi-Threaded 3D/2D Game Engine Demo (Phase 21)
+//
+//  Showcases Cryo's game-engine stack running natively on the Pyro VM
+//  or Go backend:
+//    - Zero-copy shared SoA ECS float buffers (`fbuf_*`) updated in
+//      parallel across OS threads (`parallel_for_chunked` / `ecs_integrate_2d`)
+//    - Multi-core tile-parallel background shading directly onto a shared
+//      native RGBA surface (`parallel_tiles` + `surf_set`)
+//    - Hardware-speed 3D Z-buffered lit cube rasterization (`draw_mesh_tri_lit`
+//      + `surf_tri` with backface culling & Lambert shading)
+//    - Alpha-blended HUD overlay & sprite blitting (`surf_blit`, `surf_rect`,
+//      `surf_circle`)
+//    - Sub-millisecond frame timing (`monotonic_us`) + fast binary BMP export
+//      (`surf_save_bmp`)
+//
+//  Run:
+//      python Burnout/cryoc.py Cryo/examples/advanced/game_engine_demo.cryo --backend pyro --run
+//      python Burnout/cryoc.py Cryo/examples/advanced/game_engine_demo.cryo --backend go --run
+// ============================================================
+import "../../lib/gfx.cryo"
+
+int W = 320;
+int H = 200;
+int N_ENTITIES = 1000;
+int WORKERS = min(4, max(1, cpu_count()));
+
+// 1. Allocate zero-copy SoA ECS particle buffers + native RGBA surface + sprite
+int px = fbuf_new(N_ENTITIES);
+int py = fbuf_new(N_ENTITIES);
+int vx = fbuf_new(N_ENTITIES);
+int vy = fbuf_new(N_ENTITIES);
+int surf = surf_new(W, H);
+int star = surf_new(7, 7);
+
+defer {
+    fbuf_free(px);
+    fbuf_free(py);
+    fbuf_free(vx);
+    fbuf_free(vy);
+    surf_free(surf);
+    surf_free(star);
+}
+
+// Prepare reusable 7x7 glowing star sprite with transparent background
+surf_clear(star, rgba(0, 0, 0, 0));
+surf_circle(star, 3, 3, 3, rgba(255, 220, 90, 140));
+surf_circle(star, 3, 3, 1, rgba(255, 255, 255, 255));
+
+// Seed deterministic ECS particle field
+int i = 0;
+while (i < N_ENTITIES) {
+    number ang = to_number(i) * 0.6180339;
+    fbuf_set(px, i, to_number((i * 37) % W));
+    fbuf_set(py, i, to_number((i * 53) % H));
+    fbuf_set(vx, i, cos(ang) * 40.0);
+    fbuf_set(vy, i, sin(ang) * 30.0);
+    i = i + 1;
+}
+
+int t0 = monotonic_us();
+
+// 2. Step 1000 ECS entities across CPU cores (zero-copy fbuf_* + chunked work stealing)
+int updated = ecs_integrate_2d(px, py, vx, vy, N_ENTITIES, 0.016, to_number(W - 1), to_number(H - 1), WORKERS);
+
+// 3. Multi-core tile-parallel sky/horizon background shader directly into shared `surf`
+surf_clear(surf, rgb(12, 16, 28));
+int sky_top = rgb(14, 22, 46);
+int sky_bot = rgb(44, 28, 72);
+int rows_shaded = parallel_tiles(H, WORKERS, (int y0, int y1) => {
+    int y = y0;
+    while (y < y1) {
+        int col = color_lerp(sky_top, sky_bot, to_number(y) / to_number(H));
+        surf_rect(surf, 0, y, W, 1, col);
+        y = y + 1;
+    }
+    return y1 - y0;
+});
+
+// 4. Render 3D Z-buffered rotating lit cube (8 vertices, 12 triangles)
+Vec3[] verts = [
+    v3(-1.0, -1.0, -1.0), v3( 1.0, -1.0, -1.0),
+    v3( 1.0,  1.0, -1.0), v3(-1.0,  1.0, -1.0),
+    v3(-1.0, -1.0,  1.0), v3( 1.0, -1.0,  1.0),
+    v3( 1.0,  1.0,  1.0), v3(-1.0,  1.0,  1.0)
+];
+Vec3[] rv = [];
+int vi = 0;
+while (vi < 8) {
+    Vec3 p = v3_rot_y(verts[vi], 0.65);
+    p = v3_rot_x(p, 0.42);
+    rv.push(p);
+    vi = vi + 1;
+}
+
+Vec3 light = v3(0.55, 0.75, -0.6);
+number fov = 175.0;
+number cam_z = 3.8;
+int drawn_tris = 0;
+int[][] faces = [
+    [0, 1, 2, rgb(70, 180, 255)],  [0, 2, 3, rgb(70, 180, 255)],   // front
+    [5, 4, 7, rgb(255, 110, 90)],  [5, 7, 6, rgb(255, 110, 90)],   // back
+    [4, 0, 3, rgb(95, 220, 145)],  [4, 3, 7, rgb(95, 220, 145)],   // left
+    [1, 5, 6, rgb(255, 195, 70)],  [1, 6, 2, rgb(255, 195, 70)],   // right
+    [3, 2, 6, rgb(185, 130, 255)], [3, 6, 7, rgb(185, 130, 255)],  // top
+    [4, 5, 1, rgb(120, 210, 220)], [4, 1, 0, rgb(120, 210, 220)]   // bottom
+];
+int fi = 0;
+while (fi < len(faces)) {
+    int[] f = faces[fi];
+    if (draw_mesh_tri_lit(surf, rv[f[0]], rv[f[1]], rv[f[2]], W, H, fov, cam_z, light, f[3])) {
+        drawn_tris = drawn_tris + 1;
+    }
+    fi = fi + 1;
+}
+
+// 5. Blit alpha-blended star sprites from ECS positions + translucent HUD bar
+int si = 0;
+while (si < 40) {
+    surf_blit(surf, star, to_int(fbuf_get(px, si)) - 3, to_int(fbuf_get(py, si)) - 3);
+    si = si + 1;
+}
+surf_rect(surf, 8, 8, 120, 18, rgba(0, 0, 0, 140));
+surf_line(surf, 8, 26, 128, 26, rgb(80, 230, 255));
+
+int frame_us = monotonic_us() - t0;
+string[] cli = args();
+string out_bmp = len(cli) > 0 ? cli[0] : "build/game_engine_frame.bmp";
+bool saved = surf_save_bmp(surf, out_bmp);
+int center_px = surf_get(surf, W / 2, H / 2);
+
+print("ecs_updated=" + to_string(updated));
+print("rows_shaded=" + to_string(rows_shaded));
+print("cube_tris_drawn=" + to_string(drawn_tris));
+print("center_px_nonzero=" + to_string(center_px != 0 && center_px != sky_top));
+print("bmp_saved=" + to_string(saved));
+print("frame_us_ok=" + to_string(frame_us >= 0));
