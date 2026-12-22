@@ -24,6 +24,7 @@
 import "codegen.cryo"
 import "burnout_diag.cryo"
 import "burnout_univ.cryo"
+import "burnout_pyroa.cryo"
 
 // ── Path helpers (pure Cryo, '/' normalised) ─────────────────
 
@@ -710,8 +711,8 @@ fn printUsage() -> void ={
     print("");
     print("Core Commands (Cryo native + universal multi-language):");
     print("  burnout run <file> [--sandbox] [args...]      Compile & run (use --sandbox for untrusted code)");
-    print("  burnout build <file> [-o out] [--no-cache] [--time]");
-    print("                                                Build with SHA-256 incremental cache");
+    print("  burnout build <file> [-o out] [--no-cache] [--time] [--emit-pyroa]");
+    print("                                                Build (.cryo->.pyro[+.pyroa], .md->.pyroa, or universal)");
     print("  burnout bundle <file.cryo|.pyro> [-o out.exe] Emit standalone native executable");
     print("  burnout check <file> [--json]                 Smart diagnostics with caret + suggestions");
     print("  burnout analyze <file.cryo> [--json]          Performance, quality & security advisor");
@@ -720,8 +721,10 @@ fn printUsage() -> void ={
     print("  burnout test <file.cryo>                      Discover & run `test fn` declarations");
     print("");
     print("Inspection, Security & AI:");
+    print("  burnout pyroa <build|inspect|decode|verify> <file>");
+    print("                                                AI-native .pyroa instructions (.md/.cryo -> .pyroa)");
     print("  burnout dis <file.cryo|.pyro>                 Disassemble .pyro bytecode");
-    print("  burnout inspect <file.pyro> [--json]          AI-ready inspection of .pyro binary");
+    print("  burnout inspect <file.pyro|.pyroa> [--json]   AI-ready inspection of .pyro/.pyroa binary");
     print("  burnout audit <file.pyro> [--json]            Security capability audit of .pyro");
     print("  burnout call <file.pyro> <fn> [args...]       Call an exported function in .pyro");
     print("  burnout tokens <file.cryo>                    Print lexer tokens");
@@ -816,6 +819,7 @@ fn mainCli() -> void ={
     if (cmd == "init")     { univInitProject(a); return; }
     if (cmd == "portable") { univMakePortable(a); return; }
     if (cmd == "clean")    { univCleanCache(cfg); return; }
+    if (cmd == "pyroa")    { pyroaHandleCli(a); return; }
     if (cmd == "explain")  {
         if (len(a) < 2) { throw("usage: burnout explain <CODE>"); }
         diagExplainCode(a[1]);
@@ -921,11 +925,12 @@ fn mainCli() -> void ={
     }
 
     if (cmd == "build") {
-        if (len(a) < 2) { throw("usage: burnout build <file> [-o out] [--no-cache] [--time]"); }
+        if (len(a) < 2) { throw("usage: burnout build <file> [-o out] [--no-cache] [--time] [--emit-pyroa]"); }
         string inPath = a[1];
         string outPath = "";
         bool useCache = true;
         bool showTime = false;
+        bool emitPyroa = false;
         int i = 2;
         while (i < len(a)) {
             if (a[i] == "-o" && i + 1 < len(a)) {
@@ -937,9 +942,21 @@ fn mainCli() -> void ={
             } else if (a[i] == "--time") {
                 showTime = true;
                 i = i + 1;
+            } else if (a[i] == "--emit-pyroa") {
+                emitPyroa = true;
+                i = i + 1;
             } else {
                 i = i + 1;
             }
+        }
+        // Route A: Markdown (.md) -> .pyroa directly
+        if (ends_with(lower(inPath), ".md")) {
+            if (!file_exists(inPath)) { throw("[burnout] file not found: " + inPath); }
+            if (outPath == "") { outPath = stripExt(stripExt(inPath, ".md"), ".MD") + ".pyroa"; }
+            if (!pyroaCompileMarkdown(read_file(inPath), inPath, outPath)) {
+                throw("[burnout] failed to emit " + outPath);
+            }
+            return;
         }
         string lg = univDetectLang(inPath);
         if (lg != "cryo") {
@@ -949,6 +966,12 @@ fn mainCli() -> void ={
         if (outPath == "") { outPath = stripExt(inPath, ".cryo") + ".pyro"; }
         bool hit = compileCryoCached(inPath, outPath, useCache, showTime, cfg);
         print("[cryoc_native] built -> " + outPath + (hit ? " (cached)" : ""));
+        // Route B: Dual output (.pyro + companion .pyroa) when AI instructions/tools are present
+        string rawSrc = read_file(inPath);
+        if (emitPyroa || pyroaHasCryoAI(rawSrc)) {
+            string pyroaPath = stripExt(outPath, ".pyro") + ".pyroa";
+            pyroaCompileCryo(rawSrc, inPath, outPath, pyroaPath);
+        }
         return;
     }
 
@@ -1068,8 +1091,12 @@ fn mainCli() -> void ={
     }
 
     if (cmd == "inspect") {
-        if (len(a) < 2) { throw("usage: cryoc_native inspect <file.pyro> [--json]"); }
+        if (len(a) < 2) { throw("usage: cryoc_native inspect <file.pyro|.pyroa> [--json]"); }
         bool asJson = len(a) >= 3 && a[2] == "--json";
+        if (ends_with(lower(a[1]), ".pyroa")) {
+            pyroaInspectOrDecode(a[1], "inspect", asJson, false);
+            return;
+        }
         inspectOrAuditPyro(a[1], false, asJson);
         return;
     }
