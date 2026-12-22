@@ -26,6 +26,7 @@ class Finding:
     level:   str    # 'HIGH' | 'MEDIUM' | 'LOW'
     rule:    str
     message: str
+    line:    int = 0
 
 
 # ── sensitive operations (callee -> level, rule, message) ──
@@ -86,6 +87,10 @@ _TAINT_SINKS = {
                         "or use an allowlist of permitted commands)."),
     'pyro_write_file': (0, 'HIGH', 'tainted-path',
                         "file path coming from untrusted input — "
+                        "path traversal / arbitrary write risk (validate and "
+                        "normalize the path; reject '..')."),
+    'append_file':     (0, 'HIGH', 'tainted-path',
+                        "file path coming from untrusted input in append_file() — "
                         "path traversal / arbitrary write risk (validate and "
                         "normalize the path; reject '..')."),
     'pyro_open':       (0, 'HIGH', 'tainted-open',
@@ -278,13 +283,13 @@ def audit_ast(program) -> List[Finding]:
         # Sensitive operations (machine / network / LLM) — risk surface.
         if isinstance(node, CallExpr) and node.callee in _SENSITIVE:
             level, rule, msg = _SENSITIVE[node.callee]
-            findings.append(Finding(level, rule, msg))
+            findings.append(Finding(level, rule, msg, line=getattr(node, 'line', 0)))
 
         # Taint flow: untrusted data reaching a dangerous sink.
         if isinstance(node, CallExpr) and node.callee in _TAINT_SINKS:
             argi, level, rule, msg = _TAINT_SINKS[node.callee]
             if argi < len(node.args) and _expr_is_tainted(node.args[argi], tainted):
-                findings.append(Finding(level, rule, msg))
+                findings.append(Finding(level, rule, msg, line=getattr(node, 'line', 0)))
 
         # 11.15 — unvalidated deserialization. json_decode of untrusted data
         # produces a value shaped however the ATTACKER chose; `as T` does not
@@ -351,12 +356,14 @@ def audit_ast(program) -> List[Finding]:
                     findings.append(Finding(
                         'HIGH', 'hardcoded-secret',
                         "Hardcoded secret in the source code (recognized key format) "
-                        "— move to environment variable/secret."))
+                        "— move to environment variable/secret.",
+                        line=getattr(node, 'line', 0)))
                 elif sval and _SECRET_NAME.search(node.name):
                     findings.append(Finding(
                         'MEDIUM', 'hardcoded-secret',
                         f"Possible hardcoded secret in '{node.name}' — avoid "
-                        f"credentials in code; use environment variables."))
+                        f"credentials in code; use environment variables.",
+                        line=getattr(node, 'line', 0)))
 
     if used_input:
         findings.append(Finding(

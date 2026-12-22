@@ -42,9 +42,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ast_nodes import (
     Program, Node, FunctionDecl, VarDecl, ConstDecl, Assignment,
-    CompoundAssignment, IndexAssignment, Increment, Return, If, While, For,
+    CompoundAssignment, IndexAssignment, FieldAssignment, Increment, Return, If, While, For,
     DoWhile, ForEach, Block, TryCatch, Switch, SwitchCase, MatchStatement,
-    MatchCase, BinaryExpr, TernaryExpr, UnaryExpr, CallExpr, MethodCallExpr,
+    MatchCase, Continue, BinaryExpr, TernaryExpr, UnaryExpr, CallExpr, MethodCallExpr,
     CallValueExpr, FieldAccess, IndexAccess, ArrayLiteral, MapLiteral,
     StructInit, Lambda, Identifier, Literal, CastExpr, UnwrapExpr, TryExpr,
     SpawnExpr, AwaitExpr, Assert, SafetyBlock, ForeignBlock, carry_meta,
@@ -196,8 +196,12 @@ def fold_expr(node):
 
     fx, fy = float(x), float(y)
     try:
-        r = {'+': fx + fy, '-': fx - fy, '*': fx * fy,
-             '/': fx / fy, '%': fx % fy}[op]
+        if op == '+': r = fx + fy
+        elif op == '-': r = fx - fy
+        elif op == '*': r = fx * fy
+        elif op == '/': r = fx / fy
+        else: r = fx % fy
+
     except (ZeroDivisionError, ValueError, OverflowError):
         return node
     return _lit('float', r)
@@ -213,9 +217,15 @@ def _compare(op, x, y):
 class _Rewriter:
     """Rebuilds a tree, substituting names and folding as it goes."""
 
-    def __init__(self, subs: Dict[str, Node]):
+    def __init__(self, subs: Dict[str, Node], report: Optional[List[Dict[str, Any]]] = None):
         self.subs = subs
         self.hits = 0
+        self.report = report
+        self._cur_line = 0
+
+    def _log(self, kind: str, detail: str, line: int = 0):
+        if self.report is not None:
+            self.report.append({"pass": kind, "line": line or self._cur_line, "detail": detail})
 
     def expr(self, node):
         if node is None:
@@ -224,21 +234,45 @@ class _Rewriter:
             rep = self.subs.get(node.name)
             if rep is not None:
                 self.hits += 1
+                kind = "copy-prop" if isinstance(rep, Identifier) else "const-prop"
+                tgt = rep.name if isinstance(rep, Identifier) else repr(rep.value)
+                self._log(kind, f"{node.name} -> {tgt}")
                 return _clone(rep)
             return node
         if isinstance(node, Literal):
             return node
         if isinstance(node, BinaryExpr):
-            return fold_expr(BinaryExpr(node.op, self.expr(node.left),
-                                        self.expr(node.right)))
+            rebuilt = BinaryExpr(node.op, self.expr(node.left),
+                                 self.expr(node.right))
+            folded = fold_expr(rebuilt)
+            if folded is not rebuilt and isinstance(folded, Literal):
+                self._log("const-fold", f"folded binary '{node.op}' -> {folded.value!r}")
+            return folded
         if isinstance(node, UnaryExpr):
-            return fold_expr(UnaryExpr(node.op, self.expr(node.operand)))
+            rebuilt = UnaryExpr(node.op, self.expr(node.operand))
+            folded = fold_expr(rebuilt)
+            if folded is not rebuilt and isinstance(folded, Literal):
+                self._log("const-fold", f"folded unary '{node.op}' -> {folded.value!r}")
+            return folded
         if isinstance(node, TernaryExpr):
             return TernaryExpr(self.expr(node.condition),
                                self.expr(node.then_value),
                                self.expr(node.else_value))
         if isinstance(node, CallExpr):
-            return CallExpr(node.callee, [self.expr(a) for a in node.args],
+            new_args = [self.expr(a) for a in node.args]
+            # Constant-fold pure string length queries on string literals (#30).
+            if len(new_args) == 1 and isinstance(new_args[0], Literal) and new_args[0].kind == 'string':
+                if node.callee == 'len':
+                    n = len(new_args[0].value)
+                    self.hits += 1
+                    self._log("const-fold", f"len({new_args[0].value!r}) -> {n}", node.line)
+                    return _lit('int', n)
+                if node.callee == 'byte_len':
+                    n = len(new_args[0].value.encode('utf-8'))
+                    self.hits += 1
+                    self._log("const-fold", f"byte_len({new_args[0].value!r}) -> {n}", node.line)
+                    return _lit('int', n)
+            return CallExpr(node.callee, new_args,
                             line=node.line, type_args=node.type_args)
         if isinstance(node, MethodCallExpr):
             return MethodCallExpr(self.expr(node.obj), node.method,
@@ -274,7 +308,8 @@ class _Rewriter:
             # safe for names it does not rebind.
             inner = {k: v for k, v in self.subs.items()
                      if k not in {pn for _pt, pn in node.params}}
-            sub = _Rewriter(inner)
+            sub = _Rewriter(inner, report=self.report)
+            sub._cur_line = getattr(node, 'line', self._cur_line)
             body = [sub.stmt(s) for s in node.body]
             self.hits += sub.hits
             return Lambda(node.params, node.return_type, body, line=node.line)
@@ -289,7 +324,12 @@ class _Rewriter:
         and produced a .pyro whose debug section — the one stack traces and
         line breakpoints read — was nearly empty.
         """
+        prev_line = self._cur_line
+        ln = getattr(node, 'line', 0) if isinstance(node, Node) else 0
+        if ln:
+            self._cur_line = ln
         out = self._stmt_raw(node)
+        self._cur_line = prev_line
         if out is not node and isinstance(node, Node) and isinstance(out, Node):
             carry_meta(node, out)
         return out
@@ -309,6 +349,9 @@ class _Rewriter:
         if isinstance(node, IndexAssignment):
             return IndexAssignment(self.expr(node.obj), self.expr(node.index),
                                    self.expr(node.value))
+        if isinstance(node, FieldAssignment):
+            return FieldAssignment(self.expr(node.obj), node.field,
+                                   self.expr(node.value), line=node.line)
         if isinstance(node, Return):
             return Return(self.expr(node.value))
         if isinstance(node, If):
@@ -447,8 +490,237 @@ def _movable(var_type: Optional[str]) -> bool:
     return (var_type or '') in _SCALARS
 
 
-def _optimize_body(body: List[Node], module_names: Set[str]) -> List[Node]:
-    """Propagate, fold and prune inside one function body."""
+def _expr_key(node):
+    """Canonical structural key for a pure arithmetic/logic/string subexpression.
+
+    Excludes `/` and `%` so division-by-zero traps are never moved or altered.
+    """
+    if isinstance(node, Literal):
+        return ('L', node.kind, repr(node.value))
+    if isinstance(node, Identifier):
+        return ('I', node.name)
+    if isinstance(node, UnaryExpr) and node.op in ('-', '!', '~'):
+        sub = _expr_key(node.operand)
+        return ('U', node.op, sub) if sub is not None else None
+    if isinstance(node, BinaryExpr) and node.op in ('+', '-', '*', '&', '|', '^', '<<', '>>',
+                                                    '==', '!=', '<', '>', '<=', '>='):
+        lk = _expr_key(node.left)
+        rk = _expr_key(node.right)
+        if lk is not None and rk is not None:
+            return ('B', node.op, lk, rk)
+    return None
+
+
+def _expr_vars(node) -> Set[str]:
+    return {n.name for n in _walk(node) if isinstance(n, Identifier)}
+
+
+def _cse_replace(node, avail: Dict[Any, Tuple[str, Set[str]]],
+                 report: Optional[List[Dict[str, Any]]], line: int):
+    """Replace matching pure subexpressions with an already-computed local."""
+    if isinstance(node, (BinaryExpr, UnaryExpr)):
+        key = _expr_key(node)
+        if key is not None and key in avail:
+            name, _deps = avail[key]
+            if report is not None:
+                report.append({"pass": "cse", "line": line,
+                               "detail": f"reused subexpression via `{name}`"})
+            return Identifier(name)
+        if isinstance(node, BinaryExpr):
+            return BinaryExpr(node.op,
+                              _cse_replace(node.left, avail, report, line),
+                              _cse_replace(node.right, avail, report, line))
+        return UnaryExpr(node.op, _cse_replace(node.operand, avail, report, line))
+    if isinstance(node, CallExpr):
+        return CallExpr(node.callee, [_cse_replace(a, avail, report, line) for a in node.args],
+                        line=node.line, type_args=node.type_args)
+    if isinstance(node, TernaryExpr):
+        return TernaryExpr(_cse_replace(node.condition, avail, report, line),
+                           _cse_replace(node.then_value, avail, report, line),
+                           _cse_replace(node.else_value, avail, report, line))
+    return node
+
+
+def _cse_block(body: List[Node], assigned: Set[str], module_names: Set[str],
+               report: Optional[List[Dict[str, Any]]] = None) -> List[Node]:
+    """Local Common Subexpression Elimination within straight-line blocks."""
+    avail: Dict[Any, Tuple[str, Set[str]]] = {}
+    out: List[Node] = []
+    for s in body:
+        ln = getattr(s, 'line', 0)
+        if isinstance(s, VarDecl) and s.value is not None:
+            new_val = _cse_replace(s.value, avail, report, ln)
+            ns = VarDecl(s.var_type, s.name, new_val)
+            carry_meta(s, ns)
+            out.append(ns)
+            # Invalidate anything depending on s.name
+            avail = {k: v for k, v in avail.items() if s.name not in v[1] and v[0] != s.name}
+            # Record pure non-trivial scalar VarDecl whose name and operands are immutable
+            if (_movable(s.var_type) and s.name not in assigned and s.name not in module_names
+                    and isinstance(new_val, (BinaryExpr, UnaryExpr)) and _is_pure(new_val)):
+                key = _expr_key(new_val)
+                deps = _expr_vars(new_val)
+                if key is not None and deps and not (deps & assigned) and not (deps & module_names):
+                    avail[key] = (s.name, deps)
+            continue
+        if isinstance(s, Return) and s.value is not None:
+            ns = Return(_cse_replace(s.value, avail, report, ln))
+            carry_meta(s, ns)
+            out.append(ns)
+            continue
+        if isinstance(s, Assignment):
+            ns = Assignment(s.name, _cse_replace(s.value, avail, report, ln))
+            carry_meta(s, ns)
+            out.append(ns)
+            avail = {k: v for k, v in avail.items() if s.name not in v[1] and v[0] != s.name}
+            continue
+        if isinstance(s, CallExpr):
+            ns = _cse_replace(s, avail, report, ln)
+            out.append(ns)
+            continue
+        if isinstance(s, If):
+            ns = If(_cse_replace(s.condition, avail, report, ln),
+                    _cse_block(s.then_body, assigned, module_names, report),
+                    _cse_block(s.else_body, assigned, module_names, report) if s.else_body else None)
+            carry_meta(s, ns)
+            out.append(ns)
+            avail.clear()
+            continue
+        if isinstance(s, While):
+            ns = While(s.condition, _cse_block(s.body, assigned, module_names, report))
+            carry_meta(s, ns)
+            out.append(ns)
+            avail.clear()
+            continue
+        if isinstance(s, For):
+            ns = For(s.init, s.condition, s.update,
+                     _cse_block(s.body, assigned, module_names, report))
+            carry_meta(s, ns)
+            out.append(ns)
+            avail.clear()
+            continue
+        if isinstance(s, Block):
+            ns = Block(_cse_block(s.body, assigned, module_names, report))
+            carry_meta(s, ns)
+            out.append(ns)
+            avail.clear()
+            continue
+        out.append(s)
+        avail.clear()
+    return out
+
+
+def _licm_block(body: List[Node], module_names: Set[str],
+                report: Optional[List[Dict[str, Any]]] = None) -> List[Node]:
+    """Loop-Invariant Code Motion with guarded preheaders.
+
+    Hoists pure non-trivial scalar VarDecls out of While/For loops when none of
+    their operands are declared or modified inside the loop. Guarded by `if (cond)`
+    so a 0-iteration loop never executes a hoisted expression (preserving safe-mode
+    overflow semantics).
+    """
+    out: List[Node] = []
+    for s in body:
+        if isinstance(s, While) and _is_pure(s.condition):
+            loop_body = _licm_block(s.body, module_names, report)
+            loop_written = _assigned_names(loop_body) | set(_declared_counts(loop_body)) | module_names
+            hoisted = []
+            kept = []
+            hoisted_names: Set[str] = set()
+            for st in loop_body:
+                if (isinstance(st, VarDecl) and _movable(st.var_type)
+                        and st.value is not None
+                        and isinstance(st.value, (BinaryExpr, UnaryExpr))
+                        and _is_pure(st.value)
+                        and st.name not in _assigned_names(loop_body)
+                        and st.name not in module_names):
+                    deps = _expr_vars(st.value)
+                    key = _expr_key(st.value)
+                    # Operands must be defined outside loop (or already hoisted) and unmodified
+                    bad_deps = (deps - hoisted_names) & loop_written
+                    if key is not None and deps and not bad_deps:
+                        hoisted.append(st)
+                        hoisted_names.add(st.name)
+                        if report is not None:
+                            report.append({"pass": "licm", "line": getattr(st, 'line', 0),
+                                           "detail": f"hoisted invariant `{st.name}` out of while loop"})
+                        continue
+                kept.append(st)
+            if hoisted:
+                inner_while = While(s.condition, kept)
+                carry_meta(s, inner_while)
+                guarded = If(s.condition, hoisted + [inner_while], None)
+                carry_meta(s, guarded)
+                out.append(guarded)
+            else:
+                nw = While(s.condition, loop_body)
+                carry_meta(s, nw)
+                out.append(nw)
+            continue
+        if isinstance(s, For) and s.condition is not None and _is_pure(s.condition):
+            loop_body = _licm_block(s.body, module_names, report)
+            loop_decls = set(_declared_counts(loop_body))
+            init_names = {s.init.name} if isinstance(s.init, VarDecl) else set()
+            upd_written = _assigned_names([s.update]) if s.update is not None else set()
+            loop_written = _assigned_names(loop_body) | loop_decls | init_names | upd_written | module_names
+            hoisted = []
+            kept = []
+            hoisted_names = set()
+            for st in loop_body:
+                if (isinstance(st, VarDecl) and _movable(st.var_type)
+                        and st.value is not None
+                        and isinstance(st.value, (BinaryExpr, UnaryExpr))
+                        and _is_pure(st.value)
+                        and st.name not in _assigned_names(loop_body)
+                        and st.name not in module_names):
+                    deps = _expr_vars(st.value)
+                    key = _expr_key(st.value)
+                    bad_deps = (deps - hoisted_names) & loop_written
+                    if key is not None and deps and not bad_deps:
+                        hoisted.append(st)
+                        hoisted_names.add(st.name)
+                        if report is not None:
+                            report.append({"pass": "licm", "line": getattr(st, 'line', 0),
+                                           "detail": f"hoisted invariant `{st.name}` out of for loop"})
+                        continue
+                kept.append(st)
+            if hoisted:
+                inner_for = For(None, s.condition, s.update, kept)
+                carry_meta(s, inner_for)
+                guarded = If(s.condition, hoisted + [inner_for], None)
+                carry_meta(s, guarded)
+                blk = Block(([s.init] if s.init is not None else []) + [guarded])
+                carry_meta(s, blk)
+                out.append(blk)
+            else:
+                nf = For(s.init, s.condition, s.update, loop_body)
+                carry_meta(s, nf)
+                out.append(nf)
+            continue
+        if isinstance(s, If):
+            ni = If(s.condition,
+                    _licm_block(s.then_body, module_names, report),
+                    _licm_block(s.else_body, module_names, report) if s.else_body else None)
+            carry_meta(s, ni)
+            out.append(ni)
+            continue
+        if isinstance(s, Block):
+            nb = Block(_licm_block(s.body, module_names, report))
+            carry_meta(s, nb)
+            out.append(nb)
+            continue
+        out.append(s)
+    return out
+
+
+def _optimize_body(body: List[Node], module_names: Set[str],
+                   param_names: Optional[Set[str]] = None,
+                   report: Optional[List[Dict[str, Any]]] = None,
+                   enable_copy_prop: bool = True,
+                   enable_cse: bool = False,
+                   enable_licm: bool = False) -> List[Node]:
+    """Propagate, fold, CSE, LICM and prune inside one function body."""
+    params = param_names or set()
     for _ in range(4):                      # each pass can expose the next
         assigned = _assigned_names(body)
         decls = _declared_counts(body)
@@ -468,67 +740,84 @@ def _optimize_body(body: List[Node], module_names: Set[str]) -> List[Node]:
             v = n.value
             if isinstance(v, Literal):
                 subs[name] = v                                  # constant
-            elif (isinstance(v, Identifier) and v.name not in assigned
+            elif (enable_copy_prop and isinstance(v, Identifier)
+                  and v.name not in assigned
                   and v.name not in module_names
-                  and decls.get(v.name, 0) == 1):
-                subs[name] = v                                  # copy
+                  and (decls.get(v.name, 0) == 1 or v.name in params)):
+                subs[name] = v                                  # copy (local or param)
 
-        rw = _Rewriter(subs)
+        rw = _Rewriter(subs, report=report)
         new_body = [rw.stmt(s) for s in body]
+
+        changed = rw.hits > 0
+        if enable_cse:
+            cse_body = _cse_block(new_body, assigned, module_names, report=report)
+            if repr(cse_body) != repr(new_body):
+                changed = True
+                new_body = cse_body
+
+        if enable_licm:
+            licm_body = _licm_block(new_body, module_names, report=report)
+            if repr(licm_body) != repr(new_body):
+                changed = True
+                new_body = licm_body
 
         # A declaration that nobody reads and cannot be observed is gone. The
         # read count is taken AFTER substitution, so a variable that existed
         # only to be copied disappears with its copy.
         reads = _read_counts(new_body)
-        pruned = _prune_dead(new_body, reads, module_names)
+        pruned = _prune_dead(new_body, reads, module_names, report=report)
 
-        if rw.hits == 0 and pruned == new_body:
+        if not changed and pruned == new_body:
             body = pruned
             break
         body = pruned
     return body
 
 
-def _prune_dead(body, reads, module_names):
+def _prune_dead(body, reads, module_names, report: Optional[List[Dict[str, Any]]] = None):
     out = []
     for s in body:
         if (isinstance(s, VarDecl) and s.name not in module_names
                 and reads.get(s.name, 0) == 0
                 and (s.value is None or _is_pure(s.value))):
+            if report is not None:
+                report.append({"pass": "dead-local", "line": getattr(s, 'line', 0),
+                               "detail": f"removed dead local `{s.name}`"})
             continue                                   # dead local
-        out.append(_prune_inside(s, reads, module_names))
+        out.append(_prune_inside(s, reads, module_names, report=report))
     return out
 
 
-def _prune_inside(s, reads, module_names):
+def _prune_inside(s, reads, module_names, report: Optional[List[Dict[str, Any]]] = None):
     """_prune_inside_raw, with the source position carried across.
 
     See ast_nodes.carry_meta — pruning a dead local out of a loop body must not
     also drop the loop's own line number.
     """
-    out = _prune_inside_raw(s, reads, module_names)
+    out = _prune_inside_raw(s, reads, module_names, report=report)
     if out is not s and isinstance(s, Node) and isinstance(out, Node):
         carry_meta(s, out)
     return out
 
 
-def _prune_inside_raw(s, reads, module_names):
+def _prune_inside_raw(s, reads, module_names, report: Optional[List[Dict[str, Any]]] = None):
     if isinstance(s, If):
-        return If(s.condition, _prune_dead(s.then_body, reads, module_names),
-                  _prune_dead(s.else_body, reads, module_names)
+        return If(s.condition, _prune_dead(s.then_body, reads, module_names, report=report),
+                  _prune_dead(s.else_body, reads, module_names, report=report)
                   if s.else_body else None)
     if isinstance(s, While):
-        return While(s.condition, _prune_dead(s.body, reads, module_names))
+        return While(s.condition, _prune_dead(s.body, reads, module_names, report=report))
     if isinstance(s, For):
         return For(s.init, s.condition, s.update,
-                   _prune_dead(s.body, reads, module_names))
+                   _prune_dead(s.body, reads, module_names, report=report))
     if isinstance(s, DoWhile):
-        return DoWhile(_prune_dead(s.body, reads, module_names), s.condition)
+        return DoWhile(_prune_dead(s.body, reads, module_names, report=report), s.condition)
     if isinstance(s, ForEach):
         return ForEach(s.var_type, s.var_name, s.iterable,
-                       _prune_dead(s.body, reads, module_names))
+                       _prune_dead(s.body, reads, module_names, report=report))
     if isinstance(s, Block):
-        return Block(_prune_dead(s.body, reads, module_names))
+        return Block(_prune_dead(s.body, reads, module_names, report=report))
     return s
 
 
@@ -576,8 +865,9 @@ def _inlinable(fn: FunctionDecl) -> Optional[Node]:
 
 
 class _Inliner(_Rewriter):
-    def __init__(self, table: Dict[str, Tuple[List[str], Node]]):
-        super().__init__({})
+    def __init__(self, table: Dict[str, Tuple[List[str], Node]],
+                 report: Optional[List[Dict[str, Any]]] = None):
+        super().__init__({}, report=report)
         self.table = table
 
     def expr(self, node):
@@ -592,6 +882,8 @@ class _Inliner(_Rewriter):
                 return node
             sub = _Rewriter(dict(zip(params, node.args)))
             self.hits += 1
+            self._log("inline", f"inlined `{node.callee}()`",
+                      line=getattr(node, 'line', 0) or self._cur_line)
             return fold_expr(sub.expr(_deep_clone(body)))
         return node
 
@@ -617,9 +909,170 @@ def _deep_clone(node):
     return node
 
 
+# ── 6. automatic self-tail-call optimization (TCO) ──────────
+
+def _is_self_tail_expr(expr, fn_name: str, arity: int) -> bool:
+    """True if `expr` is a direct self-call or a ternary with one in tail position."""
+    if isinstance(expr, CallExpr) and expr.callee == fn_name and len(expr.args) == arity:
+        return True
+    if isinstance(expr, TernaryExpr):
+        return (_is_self_tail_expr(expr.then_value, fn_name, arity)
+                or _is_self_tail_expr(expr.else_value, fn_name, arity))
+    return False
+
+
+def _eliminate_tail_calls(fn: FunctionDecl,
+                          report: Optional[List[Dict[str, Any]]] = None) -> List[Node]:
+    """Rewrite direct self-tail-recursive calls into a `while (true)` loop.
+
+    Runs on the AST before codegen so every backend (Pyro VM, Go, Node, Python,
+    C, C++, C#, WASM) executes tail recursion in O(1) stack space.
+
+    Safety guards:
+    - Skips functions with `TryCatch`, `Lambda`, `SpawnExpr`, or `ForeignBlock`
+      (tail position is not preserved across catch/finally or closure capture).
+    - Never rewrites tail calls nested inside an inner loop or `switch`, where
+      `continue` would target the inner construct rather than the TCO loop.
+    - Simultaneous parameter updates use fresh temps whenever 2+ params change.
+    """
+    if getattr(fn, 'is_tool', False) or fn.name == 'main' or getattr(fn, 'type_params', None):
+        return fn.body
+    param_names = {pn for _pt, pn in fn.params}
+    if fn.name in param_names or fn.name in _bound_names(fn.body):
+        return fn.body
+    for n in _walk(fn.body):
+        if isinstance(n, (TryCatch, Lambda, SpawnExpr, ForeignBlock)):
+            return fn.body
+
+    arity = len(fn.params)
+    is_void = fn.return_type is None
+    site_counter = [0]
+
+    def _emit_tail_jump(args: List[Node], line: int) -> List[Node]:
+        site = site_counter[0]
+        site_counter[0] += 1
+        changes = []
+        for idx, ((pt, pn), arg) in enumerate(zip(fn.params, args)):
+            if isinstance(arg, Identifier) and arg.name == pn:
+                continue
+            changes.append((idx, pt, pn, arg))
+        stmts: List[Node] = []
+        if len(changes) == 1:
+            _idx, _pt, pn, arg = changes[0]
+            a = Assignment(pn, arg)
+            a.line = line
+            stmts.append(a)
+        elif len(changes) > 1:
+            temps = []
+            for idx, pt, pn, arg in changes:
+                tname = f"__tco_{site}_{idx}"
+                vd = VarDecl(pt, tname, arg)
+                vd.line = line
+                stmts.append(vd)
+                temps.append((pn, tname))
+            for pn, tname in temps:
+                a = Assignment(pn, Identifier(tname))
+                a.line = line
+                stmts.append(a)
+        c = Continue()
+        c.line = line
+        stmts.append(c)
+        return stmts
+
+    def _rewrite_return_expr(expr: Node, line: int) -> List[Node]:
+        if isinstance(expr, CallExpr) and expr.callee == fn.name and len(expr.args) == arity:
+            return _emit_tail_jump(expr.args, line)
+        if isinstance(expr, TernaryExpr) and _is_self_tail_expr(expr, fn.name, arity):
+            node = If(expr.condition,
+                      _rewrite_return_expr(expr.then_value, line),
+                      _rewrite_return_expr(expr.else_value, line))
+            node.line = line
+            return [node]
+        r = Return(expr)
+        r.line = line
+        return [r]
+
+    def _rewrite_stmts(stmts: List[Node], at_tail_end: bool) -> List[Node]:
+        out: List[Node] = []
+        last_idx = len(stmts) - 1
+        for i, s in enumerate(stmts):
+            is_last = at_tail_end and (i == last_idx)
+            ln = getattr(s, 'line', 0)
+            if isinstance(s, Return) and s.value is not None and _is_self_tail_expr(s.value, fn.name, arity):
+                out.extend(_rewrite_return_expr(s.value, ln))
+            elif (is_void and is_last and isinstance(s, CallExpr)
+                  and s.callee == fn.name and len(s.args) == arity):
+                out.extend(_emit_tail_jump(s.args, ln))
+            elif isinstance(s, If):
+                ni = If(s.condition,
+                        _rewrite_stmts(s.then_body, is_last),
+                        _rewrite_stmts(s.else_body, is_last) if s.else_body else None)
+                carry_meta(s, ni)
+                out.append(ni)
+            elif isinstance(s, Block):
+                nb = Block(_rewrite_stmts(s.body, is_last))
+                carry_meta(s, nb)
+                out.append(nb)
+            elif isinstance(s, MatchStatement):
+                nm = MatchStatement(
+                    s.subject,
+                    [MatchCase(c.pattern_name, c.pattern_vars,
+                               _rewrite_stmts(c.body, is_last), c.line, c.guard)
+                     for c in s.cases],
+                    s.line,
+                )
+                carry_meta(s, nm)
+                out.append(nm)
+            elif isinstance(s, SafetyBlock):
+                ns = SafetyBlock(s.safe, _rewrite_stmts(s.body, is_last))
+                carry_meta(s, ns)
+                out.append(ns)
+            else:
+                out.append(s)
+        return out
+
+    new_body = _rewrite_stmts(fn.body, at_tail_end=True)
+    if site_counter[0] == 0:
+        return fn.body
+    if is_void and (not new_body or not isinstance(new_body[-1], (Return, Continue))):
+        ret_end = Return(None)
+        ret_end.line = fn.line
+        new_body.append(ret_end)
+    loop = While(Literal('bool', True), new_body)
+    loop.line = fn.line
+    if report is not None:
+        report.append({
+            "pass": "tail-call",
+            "line": fn.line,
+            "detail": f"eliminated {site_counter[0]} self-tail-call(s) in `{fn.name}`",
+        })
+    return [loop]
+
+
 # ── entry point ──────────────────────────────────────────────
 
-def optimize(program: Program) -> Program:
+def format_report(events: List[Dict[str, Any]]) -> str:
+    """Format optimizer events into a human-readable --opt-report table."""
+    if not events:
+        return "[opt-report] 0 optimizations applied."
+    counts: Dict[str, int] = {}
+    lines = [f"[opt-report] {len(events)} optimization(s):"]
+    for ev in events:
+        p = ev["pass"]
+        counts[p] = counts.get(p, 0) + 1
+        ln = ev.get("line") or 0
+        loc = f"line {ln}" if ln else "line ?"
+        lines.append(f"  {loc:<10} [{p:<11}] {ev['detail']}")
+    summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+    lines.append(f"[opt-report] summary: {summary}")
+    return "\n".join(lines)
+
+
+def optimize(program: Program,
+             report: Optional[List[Dict[str, Any]]] = None,
+             enable_copy_prop: bool = True,
+             enable_cse: bool = True,
+             enable_licm: bool = True) -> Program:
     """Fold, propagate, prune and inline, to a fixed point.
 
     One pass is not enough, and that is the whole point of working across
@@ -629,14 +1082,21 @@ def optimize(program: Program) -> Program:
     soon as a round changes nothing.
     """
     for _ in range(4):
-        new = _optimize_once(program)
+        new = _optimize_once(program, report=report,
+                             enable_copy_prop=enable_copy_prop,
+                             enable_cse=enable_cse,
+                             enable_licm=enable_licm)
         if repr(new.statements) == repr(program.statements):
             return new
         program = new
     return program
 
 
-def _optimize_once(program: Program) -> Program:
+def _optimize_once(program: Program,
+                   report: Optional[List[Dict[str, Any]]] = None,
+                   enable_copy_prop: bool = True,
+                   enable_cse: bool = True,
+                   enable_licm: bool = True) -> Program:
     module_names = {n.name for n in program.statements
                     if isinstance(n, (VarDecl, ConstDecl))}
 
@@ -671,20 +1131,24 @@ def _optimize_once(program: Program) -> Program:
     out: List[Node] = []
     for n in program.statements:
         if isinstance(n, FunctionDecl):
-            body = n.body
+            body = _eliminate_tail_calls(n, report=report)
+            param_names = {pn for _pt, pn in n.params}
             if table:
                 # Never into itself, and never over a name the function binds
                 # itself: `fn(int)->int dbl = tri; dbl(x)` calls the local.
-                bound = _bound_names(body) | {pn for _pt, pn in n.params}
+                bound = _bound_names(body) | param_names
                 inl = _Inliner({k: v for k, v in table.items()
-                                if k != n.name and k not in bound})
+                                if k != n.name and k not in bound},
+                               report=report)
                 body = [inl.stmt(s) for s in body]
             if global_subs:
                 # A parameter or local of the same name shadows the module one.
-                local = _declared_counts(body) | {pn: 1 for _pt, pn in n.params}
+                local = _declared_counts(body) | {pn: 1 for pn in param_names}
                 gs = {k: v for k, v in global_subs.items() if k not in local}
-                body = [_Rewriter(gs).stmt(s) for s in body]
-            body = _optimize_body(body, module_names)
+                body = [_Rewriter(gs, report=report).stmt(s) for s in body]
+            body = _optimize_body(body, module_names, param_names=param_names,
+                                  report=report, enable_copy_prop=enable_copy_prop,
+                                  enable_cse=enable_cse, enable_licm=enable_licm)
             out.append(FunctionDecl(n.name, n.params, n.return_type, body,
                                     is_tool=n.is_tool, line=n.line,
                                     type_params=n.type_params,
@@ -701,21 +1165,31 @@ def _optimize_once(program: Program) -> Program:
         stmts = [out[i] for i in idx]
         if table:
             bound = _bound_names(stmts)
-            inl = _Inliner({k: v for k, v in table.items() if k not in bound})
+            inl = _Inliner({k: v for k, v in table.items() if k not in bound},
+                           report=report)
             stmts = [inl.stmt(s) for s in stmts]
         if global_subs:
-            stmts = [_Rewriter(global_subs).stmt(s) for s in stmts]
-        stmts = _optimize_body(stmts, module_names)
+            stmts = [_Rewriter(global_subs, report=report).stmt(s) for s in stmts]
+        stmts = _optimize_body(stmts, module_names, report=report,
+                               enable_copy_prop=enable_copy_prop,
+                               enable_cse=enable_cse, enable_licm=enable_licm)
         # A module constant nobody reads any more is gone with its readers.
         live = _read_counts(stmts) if not has_foreign else {'': 1}
         for fn in out:
             if isinstance(fn, FunctionDecl):
                 for k, c in _read_counts(fn.body).items():
                     live[k] = live.get(k, 0) + c
-        stmts = [s for s in stmts
-                 if not (isinstance(s, (VarDecl, ConstDecl))
-                         and s.name in global_subs
-                         and live.get(s.name, 0) == 0)]
+        kept_stmts = []
+        for s in stmts:
+            if (isinstance(s, (VarDecl, ConstDecl))
+                    and s.name in global_subs
+                    and live.get(s.name, 0) == 0):
+                if report is not None:
+                    report.append({"pass": "dead-global", "line": getattr(s, 'line', 0),
+                                   "detail": f"removed dead global `{s.name}`"})
+                continue
+            kept_stmts.append(s)
+        stmts = kept_stmts
         # Pruning may drop statements, so the surviving ones refill the
         # original slots in order and any leftover slots are removed.
         rebuilt: List[Node] = []

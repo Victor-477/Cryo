@@ -1,21 +1,909 @@
 // ============================================================
-//  pyroc — the self-hosted Cryo->Pyro compiler entry point (Phase 9.6)
+//  cryoc_native (pyroc) — 100% Native Standalone Cryo Toolchain
+//  Written entirely in Cryo; compiled to .pyro and bundled onto
+//  the Pyro VM binary so users run Cryo with ZERO Python, Go,
+//  Node.js, or C dependencies installed.
 //
-//  This is the Cryo-written compiler as a runnable program: it reads a
-//  source file and an output path from argv (via the args() native), reads
-//  the source (read_file), compiles it with the Cryo-written codegen, and
-//  writes the .pyro (write_bytes, inside compile()).
+//  Subcommands:
+//    run <file.cryo> [args...]        Compile & run in-process on Pyro VM
+//    build <file.cryo> [-o out.pyro]  Compile .cryo (with imports) -> .pyro
+//    bundle <file.cryo|.pyro> [-o out.exe]  Emit standalone native executable
+//    check <file.cryo>                Lex & semantic check without emitting
+//    dis <file.cryo|.pyro>            Disassemble .pyro bytecode
+//    inspect <file.pyro> [--json]     AI-ready inspection of .pyro binary
+//    audit <file.pyro>                Security capability audit of .pyro binary
+//    call <file.pyro> <fn> [args...]  Call an exported function in a .pyro
+//    tokens <file.cryo>               Dump lexer token stream
+//    test <file.cryo>                 Discover & run `test fn` declarations
+//    version                          Print native toolchain version
+//    help                             Show usage
 //
-//  Bootstrapped ONCE by burnout (Python) into pyroc.pyro; thereafter it
-//  compiles .cryo -> .pyro on the Pyro VM with NO Python involved:
-//      pyrovm pyroc.pyro <input.cryo> <output.pyro>
+//  Legacy 2-arg form (preserved for bootstrap & scripts):
+//    pyroc <input.cryo> <output.pyro>
 // ============================================================
 import "codegen.cryo"
 
-string[] a = args();
-if (len(a) < 2) {
-    print("usage: pyrovm pyroc.pyro <input.cryo> <output.pyro>");
-} else {
-    bool ok = compile(read_file(a[0]), a[1]);
-    if (!ok) { print("[pyroc] compile failed for " + a[0]); }
+// ── Path helpers (pure Cryo, '/' normalised) ─────────────────
+
+fn normSlashes(string p) -> string ={
+    return replace(p, "\\", "/");
 }
+
+fn dirOf(string p) -> string ={
+    string s = normSlashes(p);
+    int n = len(s);
+    int last = 0 - 1;
+    int i = 0;
+    while (i < n) {
+        if (s[i] == "/") { last = i; }
+        i = i + 1;
+    }
+    if (last < 0) { return ""; }
+    return substr(s, 0, last);
+}
+
+fn joinPath(string dir, string rel) -> string ={
+    string r = normSlashes(rel);
+    if (dir == "") { return r; }
+    if (starts_with(r, "/") || (len(r) >= 2 && r[1] == ":")) { return r; }
+    return dir + "/" + r;
+}
+
+fn normPath(string raw) -> string ={
+    string s = normSlashes(raw);
+    string[] parts = split(s, "/");
+    string[] stack = [];
+    int i = 0;
+    while (i < len(parts)) {
+        string seg = parts[i];
+        if (seg == "" && i == 0) {
+            stack.push("");
+        } else if (seg == "" || seg == ".") {
+            // skip
+        } else if (seg == ".." && len(stack) > 0 && stack[len(stack) - 1] != ".." && stack[len(stack) - 1] != "") {
+            stack = slice(stack, 0, len(stack) - 1);
+        } else {
+            stack.push(seg);
+        }
+        i = i + 1;
+    }
+    if (len(stack) == 0) { return "."; }
+    return join(stack, "/");
+}
+
+fn stripExt(string p, string ext) -> string ={
+    if (ends_with(p, ext)) {
+        return substr(p, 0, len(p) - len(ext));
+    }
+    return p;
+}
+
+// ── Recursive Cryo module resolver (`import "file.cryo"`) ────
+
+fn strInList(string[] xs, string target) -> bool ={
+    int i = 0;
+    while (i < len(xs)) {
+        if (xs[i] == target) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn extractImportTarget(string trimmed) -> string ={
+    if (!starts_with(trimmed, "import ")) { return ""; }
+    int q1 = find(trimmed, "\"");
+    if (q1 < 0) { return ""; }
+    string rest = substr(trimmed, q1 + 1, len(trimmed) - q1 - 1);
+    int q2 = find(rest, "\"");
+    if (q2 < 0) { return ""; }
+    return substr(rest, 0, q2);
+}
+
+fn resolveModuleRec(string path, string[] visited) -> string ={
+    string np = normPath(path);
+    if (strInList(visited, np)) { return ""; }
+    visited.push(np);
+    if (!file_exists(np)) {
+        throw("[cryoc_native] file not found: " + np);
+    }
+    string src = read_file(np);
+    string clean = replace(src, "\r\n", "\n");
+    string[] lines = split(clean, "\n");
+    string baseDir = dirOf(np);
+    string[] out = [];
+    int i = 0;
+    while (i < len(lines)) {
+        string ln = lines[i];
+        string tr = trim(ln);
+        string imp = extractImportTarget(tr);
+        if (imp != "") {
+            string subPath = joinPath(baseDir, imp);
+            string subSrc = resolveModuleRec(subPath, visited);
+            if (subSrc != "") { out.push(subSrc); }
+        } else {
+            out.push(ln);
+        }
+        i = i + 1;
+    }
+    return join(out, "\n");
+}
+
+fn loadResolvedSource(string path) -> string ={
+    string[] visited = [];
+    return resolveModuleRec(path, visited);
+}
+
+// ── Native standalone executable bundler (`PYROBND1`) ────────
+
+fn hasBundleTrailer(int[] vmBytes) -> bool ={
+    int n = len(vmBytes);
+    if (n < 16) { return false; }
+    // "PYROBND1" = 80,89,82,79,66,78,68,49
+    return vmBytes[n - 8] == 80 && vmBytes[n - 7] == 89
+        && vmBytes[n - 6] == 82 && vmBytes[n - 5] == 79
+        && vmBytes[n - 4] == 66 && vmBytes[n - 3] == 78
+        && vmBytes[n - 2] == 68 && vmBytes[n - 1] == 49;
+}
+
+fn readBeU64(int[] b, int off) -> int ={
+    int v = 0;
+    int i = 0;
+    while (i < 8) {
+        v = (v << 8) | (b[off + i] & 255);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn bundleExecutable(string pyroPath, string outExe) -> bool ={
+    string me = self_exe();
+    if (me == "") {
+        print("[cryoc_native] error: could not locate own executable path");
+        return false;
+    }
+    int[] vmBytes = read_bytes(me);
+    int n = len(vmBytes);
+    if (n == 0) {
+        print("[cryoc_native] error: failed to read VM image from " + me);
+        return false;
+    }
+    int baseLen = n;
+    if (hasBundleTrailer(vmBytes)) {
+        int oldLen = readBeU64(vmBytes, n - 16);
+        if (oldLen > 0 && oldLen + 16 < n) {
+            baseLen = n - 16 - oldLen;
+        }
+    }
+    int[] codeBytes = read_bytes(pyroPath);
+    int codeLen = len(codeBytes);
+    if (codeLen == 0) {
+        print("[cryoc_native] error: empty or unreadable .pyro file: " + pyroPath);
+        return false;
+    }
+    int[] baseVm = slice(vmBytes, 0, baseLen);
+    int[] out = concat(baseVm, codeBytes);
+    // 8-byte big-endian payload length + "PYROBND1"
+    out.push((codeLen >> 56) & 255);
+    out.push((codeLen >> 48) & 255);
+    out.push((codeLen >> 40) & 255);
+    out.push((codeLen >> 32) & 255);
+    out.push((codeLen >> 24) & 255);
+    out.push((codeLen >> 16) & 255);
+    out.push((codeLen >> 8) & 255);
+    out.push(codeLen & 255);
+    out.push(80); out.push(89); out.push(82); out.push(79);
+    out.push(66); out.push(78); out.push(68); out.push(49);
+    bool ok = write_bytes(outExe, out);
+    if (ok) {
+        print("[cryoc_native] bundled standalone executable -> " + outExe + " (" + to_string(len(out)) + " bytes)");
+    } else {
+        print("[cryoc_native] error: could not write " + outExe);
+    }
+    return ok;
+}
+
+// ── Native .pyro Bytecode Disassembler ───────────────────────
+
+fn rdU16Le(int[] b, int off) -> int ={
+    return (b[off] & 255) | ((b[off + 1] & 255) << 8);
+}
+
+fn rdU32Le(int[] b, int off) -> int ={
+    return (b[off] & 255)
+         | ((b[off + 1] & 255) << 8)
+         | ((b[off + 2] & 255) << 16)
+         | ((b[off + 3] & 255) << 24);
+}
+
+fn rdI32Le(int[] b, int off) -> int ={
+    int u = rdU32Le(b, off);
+    if (u >= 2147483648) { return u - 4294967296; }
+    return u;
+}
+
+fn rdI64Le(int[] b, int off) -> int ={
+    int v = 0;
+    int i = 7;
+    while (i >= 0) {
+        v = (v << 8) | (b[off + i] & 255);
+        i = i - 1;
+    }
+    return v;
+}
+
+fn byteToAscii(int c) -> string ={
+    if (c == 9)  { return "\\t"; }
+    if (c == 10) { return "\\n"; }
+    if (c == 13) { return "\\r"; }
+    string tbl = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    if (c >= 32 && c <= 126) { return substr(tbl, c - 32, 1); }
+    return ".";
+}
+
+fn opName(int op) -> string ={
+    if (op == 0)   { return "HALT"; }
+    if (op == 1)   { return "CONST"; }
+    if (op == 2)   { return "TRUE"; }
+    if (op == 3)   { return "FALSE"; }
+    if (op == 4)   { return "NULL"; }
+    if (op == 5)   { return "POP"; }
+    if (op == 6)   { return "LOAD"; }
+    if (op == 7)   { return "STORE"; }
+    if (op == 16)  { return "ADD"; }
+    if (op == 17)  { return "SUB"; }
+    if (op == 18)  { return "MUL"; }
+    if (op == 19)  { return "DIV"; }
+    if (op == 20)  { return "MOD"; }
+    if (op == 21)  { return "NEG"; }
+    if (op == 22)  { return "BAND"; }
+    if (op == 23)  { return "BOR"; }
+    if (op == 24)  { return "BXOR"; }
+    if (op == 25)  { return "SHL"; }
+    if (op == 26)  { return "SHR"; }
+    if (op == 27)  { return "BNOT"; }
+    if (op == 32)  { return "EQ"; }
+    if (op == 33)  { return "NE"; }
+    if (op == 34)  { return "LT"; }
+    if (op == 35)  { return "GT"; }
+    if (op == 36)  { return "LE"; }
+    if (op == 37)  { return "GE"; }
+    if (op == 38)  { return "NOT"; }
+    if (op == 48)  { return "JMP"; }
+    if (op == 49)  { return "JMPF"; }
+    if (op == 50)  { return "JMPT"; }
+    if (op == 64)  { return "CALL"; }
+    if (op == 65)  { return "RET"; }
+    if (op == 66)  { return "PUSHFN"; }
+    if (op == 67)  { return "CALL_VALUE"; }
+    if (op == 68)  { return "CLOSURE"; }
+    if (op == 80)  { return "PRINT"; }
+    if (op == 81)  { return "ASSERT"; }
+    if (op == 82)  { return "PRINTLN"; }
+    if (op == 96)  { return "NEWARR"; }
+    if (op == 97)  { return "NEWMAP"; }
+    if (op == 98)  { return "INDEX"; }
+    if (op == 99)  { return "SETIDX"; }
+    if (op == 100) { return "LEN"; }
+    if (op == 101) { return "APPEND"; }
+    if (op == 102) { return "HAS"; }
+    if (op == 103) { return "KEYS"; }
+    if (op == 112) { return "NATIVE"; }
+    if (op == 113) { return "TRYPUSH"; }
+    if (op == 114) { return "TRYPOP"; }
+    if (op == 115) { return "THROW"; }
+    if (op == 116) { return "COALESCE"; }
+    if (op == 117) { return "UNWRAP"; }
+    if (op == 118) { return "GETGLOBAL"; }
+    if (op == 119) { return "SETGLOBAL"; }
+    if (op == 120) { return "SPAWN"; }
+    if (op == 121) { return "AWAIT"; }
+    return "OP_" + to_string(op);
+}
+
+fn disassemblePyro(string pyroPath) -> void ={
+    int[] b = read_bytes(pyroPath);
+    if (len(b) < 8 || b[0] != 80 || b[1] != 89 || b[2] != 82 || b[3] != 79) {
+        throw("[cryoc_native] invalid .pyro file: " + pyroPath);
+    }
+    int ver = b[4];
+    int flags = b[5];
+    print("=== PYRO DISASSEMBLY (" + pyroPath + ") ===");
+    print("version: " + to_string(ver) + "  flags: " + to_string(flags) + "  size: " + to_string(len(b)) + " bytes");
+
+    int pos = 6;
+    int nconsts = rdU16Le(b, pos);
+    pos = pos + 2;
+    string[] cdisp = [];
+    print("\n[constants: " + to_string(nconsts) + "]");
+    int ci = 0;
+    while (ci < nconsts) {
+        int tag = b[pos];
+        pos = pos + 1;
+        if (tag == 1) {
+            int iv = rdI64Le(b, pos);
+            pos = pos + 8;
+            string s = to_string(iv);
+            cdisp.push(s);
+            print("  [" + to_string(ci) + "] int " + s);
+        } else if (tag == 2) {
+            pos = pos + 8;
+            cdisp.push("<float>");
+            print("  [" + to_string(ci) + "] float");
+        } else if (tag == 3) {
+            int slen = 0;
+            if (ver >= 3) { slen = rdU32Le(b, pos); pos = pos + 4; }
+            else { slen = rdU16Le(b, pos); pos = pos + 2; }
+            string preview = "";
+            int show = slen;
+            if (show > 48) { show = 48; }
+            int si = 0;
+            while (si < show) {
+                preview = preview + byteToAscii(b[pos + si]);
+                si = si + 1;
+            }
+            if (slen > 48) { preview = preview + "..."; }
+            pos = pos + slen;
+            string label = "\"" + preview + "\"";
+            cdisp.push(label);
+            print("  [" + to_string(ci) + "] str " + label);
+        } else if (tag == 4) {
+            int bv = b[pos];
+            pos = pos + 1;
+            string bs = bv != 0 ? "true" : "false";
+            cdisp.push(bs);
+            print("  [" + to_string(ci) + "] bool " + bs);
+        } else {
+            throw("[cryoc_native] unknown constant tag " + to_string(tag));
+        }
+        ci = ci + 1;
+    }
+
+    int nfuncs = rdU16Le(b, pos);
+    pos = pos + 2;
+    string[] fnames = [];
+    int[] fentries = [];
+    print("\n[functions: " + to_string(nfuncs) + "]");
+    int fi = 0;
+    while (fi < nfuncs) {
+        int nameIdx = rdU16Le(b, pos);
+        int entry = rdU32Le(b, pos + 2);
+        int nparams = b[pos + 6];
+        int nlocals = rdU16Le(b, pos + 7);
+        pos = pos + 9;
+        string fnLabel = nameIdx < len(cdisp) ? cdisp[nameIdx] : ("#" + to_string(nameIdx));
+        fnames.push(fnLabel);
+        fentries.push(entry);
+        print("  [" + to_string(fi) + "] " + fnLabel + "  entry=" + to_string(entry) + "  params=" + to_string(nparams) + "  locals=" + to_string(nlocals));
+        fi = fi + 1;
+    }
+
+    int entryFn = rdU16Le(b, pos);
+    pos = pos + 2;
+    int codeLen = rdU32Le(b, pos);
+    pos = pos + 4;
+    int[] code = slice(b, pos, pos + codeLen);
+    if ((flags & 1) != 0) {
+        int key = 90;
+        int di = 0;
+        while (di < len(code)) {
+            int dec = code[di] ^ key;
+            code[di] = dec;
+            key = (key * 31 + 7 + dec) & 255;
+            di = di + 1;
+        }
+    }
+
+    print("\n[code: " + to_string(codeLen) + " bytes, entryFn=" + to_string(entryFn) + "]");
+    int pc = 0;
+    while (pc < len(code)) {
+        int f = 0;
+        while (f < len(fentries)) {
+            if (fentries[f] == pc) {
+                print("  -- fn " + fnames[f] + " --");
+            }
+            f = f + 1;
+        }
+        int at = pc;
+        int op = code[pc];
+        pc = pc + 1;
+        string nm = opName(op);
+        string argStr = "";
+        if (op == 1 || op == 6 || op == 7 || op == 66 || op == 96 || op == 97 || op == 118 || op == 119) {
+            int u = rdU16Le(code, pc);
+            pc = pc + 2;
+            argStr = to_string(u);
+            if (op == 1 && u < len(cdisp)) { argStr = argStr + " (" + cdisp[u] + ")"; }
+            if (op == 66 && u < len(fnames)) { argStr = argStr + " (" + fnames[u] + ")"; }
+        } else if (op == 48 || op == 49 || op == 50) {
+            int rel = rdI32Le(code, pc);
+            pc = pc + 4;
+            argStr = to_string(rel) + " -> @" + to_string(pc + rel);
+        } else if (op == 64 || op == 68) {
+            int idx = rdU16Le(code, pc);
+            int argc = code[pc + 2];
+            pc = pc + 3;
+            string fl = idx < len(fnames) ? (" (" + fnames[idx] + ")") : "";
+            argStr = to_string(idx) + fl + " argc=" + to_string(argc);
+        } else if (op == 67) {
+            int argc = code[pc];
+            pc = pc + 1;
+            argStr = "argc=" + to_string(argc);
+        } else if (op == 112) {
+            int nid = code[pc];
+            int argc = code[pc + 1];
+            pc = pc + 2;
+            argStr = "id=" + to_string(nid) + " argc=" + to_string(argc);
+        } else if (op == 113) {
+            int rel = rdI32Le(code, pc);
+            int slot = rdU16Le(code, pc + 4);
+            pc = pc + 6;
+            argStr = "catch=@" + to_string(pc + rel) + " slot=" + to_string(slot);
+        }
+        print("  " + pad_start(to_string(at), 5, "0") + ": " + pad_end(nm, 11, " ") + " " + argStr);
+    }
+}
+
+// ── Native Test Runner (`test fn <name>()`) ──────────────────
+
+fn runTestFile(string path) -> int ={
+    string src = loadResolvedSource(path);
+    string[] tt = [];
+    string[] tv = [];
+    lex(src, tt, tv);
+    string[] testNames = [];
+    int i = 0;
+    while (i + 2 < len(tt)) {
+        if (tt[i] == "IDENT" && tv[i] == "test" && tt[i + 1] == "FN" && tt[i + 2] == "IDENT") {
+            testNames.push(tv[i + 2]);
+        }
+        i = i + 1;
+    }
+    if (len(testNames) == 0) {
+        print("[cryoc_native] no `test fn` declarations found in " + path);
+        return 0;
+    }
+    // Rewrite `test fn ` -> `fn ` and append a native harness
+    string rewritten = replace(src, "test fn ", "fn ");
+    string[] harness = [];
+    harness.push(rewritten);
+    harness.push("int __t_pass = 0;");
+    harness.push("int __t_fail = 0;");
+    int k = 0;
+    while (k < len(testNames)) {
+        string tn = testNames[k];
+        harness.push("try {");
+        harness.push("    " + tn + "();");
+        harness.push("    print(\"  ok   " + tn + "\");");
+        harness.push("    __t_pass = __t_pass + 1;");
+        harness.push("} catch (string __e) {");
+        harness.push("    print(\"  FAIL " + tn + ": \" + __e);");
+        harness.push("    __t_fail = __t_fail + 1;");
+        harness.push("}");
+        k = k + 1;
+    }
+    harness.push("print(to_string(__t_pass) + \" passed, \" + to_string(__t_fail) + \" failed\");");
+    harness.push("if (__t_fail > 0) { throw(\"tests failed\"); }");
+
+    string tmpPyro = path + ".__native_test.pyro";
+    bool ok = compile(join(harness, "\n"), tmpPyro);
+    if (!ok) {
+        throw("[cryoc_native] failed to compile test suite: " + path);
+    }
+    string[] emptyArgs = [];
+    int rc = run_pyro(tmpPyro, emptyArgs);
+    delete_file(tmpPyro);
+    return rc;
+}
+
+// ── Native AI Inspection, Audit & Function Call on .pyro ─────
+
+fn nativeNameById(int nid) -> string ={
+    if (nid == 24) { return "http_get"; }
+    if (nid == 25) { return "http_post"; }
+    if (nid == 27) { return "write_bytes"; }
+    if (nid == 28) { return "read_file"; }
+    if (nid == 30) { return "http_serve"; }
+    if (nid == 52) { return "http_listen"; }
+    if (nid == 53) { return "http_accept"; }
+    if (nid == 54) { return "http_respond"; }
+    if (nid == 58) { return "make_dir"; }
+    if (nid == 59) { return "delete_file"; }
+    if (nid == 61) { return "write_file"; }
+    if (nid == 62) { return "env"; }
+    if (nid == 63) { return "exec"; }
+    if (nid == 64) { return "write_file_atomic"; }
+    if (nid == 72) { return "append_file"; }
+    if (nid == 75) { return "read_bytes"; }
+    if (nid == 76) { return "self_exe"; }
+    if (nid == 77) { return "run_pyro"; }
+    if (nid == 78) { return "pyro_run_capture"; }
+    if (nid == 79) { return "pyro_call"; }
+    if (nid == 80) { return "polyglot_exec"; }
+    return "native_" + to_string(nid);
+}
+
+fn nativeCapById(int nid) -> string ={
+    if (nid == 28 || nid == 75) { return "fs.read"; }
+    if (nid == 27 || nid == 58 || nid == 59 || nid == 61 || nid == 64 || nid == 72) { return "fs.write"; }
+    if (nid == 24 || nid == 25 || nid == 30 || nid == 52 || nid == 53 || nid == 54) { return "net"; }
+    if (nid == 63) { return "exec"; }
+    if (nid == 62) { return "env"; }
+    if (nid == 77 || nid == 78 || nid == 79) { return "vm.nest"; }
+    if (nid == 80) { return "polyglot"; }
+    return "";
+}
+
+fn pushUniqueStr(string[] xs, string v) -> void ={
+    if (!strInList(xs, v)) { xs.push(v); }
+}
+
+fn inspectOrAuditPyro(string pyroPath, bool auditOnly, bool asJson) -> void ={
+    int[] b = read_bytes(pyroPath);
+    if (len(b) < 8 || b[0] != 80 || b[1] != 89 || b[2] != 82 || b[3] != 79) {
+        throw("[cryoc_native] invalid .pyro file: " + pyroPath);
+    }
+    int ver = b[4];
+    int flags = b[5];
+    bool isEnc = (flags & 1) != 0;
+    bool hasDbg = (flags & 2) != 0;
+    bool isSb = (flags & 4) != 0;
+    bool isSigned = (flags & 32) != 0;
+
+    int pos = 6;
+    int nconsts = rdU16Le(b, pos);
+    pos = pos + 2;
+    string[] cdisp = [];
+    int ci = 0;
+    while (ci < nconsts) {
+        int tag = b[pos];
+        pos = pos + 1;
+        if (tag == 1) { cdisp.push(to_string(rdI64Le(b, pos))); pos = pos + 8; }
+        else if (tag == 2) { cdisp.push("<float>"); pos = pos + 8; }
+        else if (tag == 3) {
+            int slen = 0;
+            if (ver >= 3) { slen = rdU32Le(b, pos); pos = pos + 4; }
+            else { slen = rdU16Le(b, pos); pos = pos + 2; }
+            string s = "";
+            int show = slen;
+            if (show > 64) { show = 64; }
+            int si = 0;
+            while (si < show) { s = s + byteToAscii(b[pos + si]); si = si + 1; }
+            pos = pos + slen;
+            cdisp.push(s);
+        } else if (tag == 4) {
+            cdisp.push(b[pos] != 0 ? "true" : "false");
+            pos = pos + 1;
+        }
+        ci = ci + 1;
+    }
+
+    int nfuncs = rdU16Le(b, pos);
+    pos = pos + 2;
+    string[] fnames = [];
+    int[] farities = [];
+    int fi = 0;
+    while (fi < nfuncs) {
+        int nameIdx = rdU16Le(b, pos);
+        int nparams = b[pos + 6];
+        pos = pos + 9;
+        string fnLabel = nameIdx < len(cdisp) ? cdisp[nameIdx] : ("#" + to_string(nameIdx));
+        fnames.push(fnLabel);
+        farities.push(nparams);
+        fi = fi + 1;
+    }
+
+    int entryFn = rdU16Le(b, pos);
+    pos = pos + 2;
+    int codeLen = rdU32Le(b, pos);
+    pos = pos + 4;
+    int[] code = slice(b, pos, pos + codeLen);
+    if (isEnc) {
+        int key = 90;
+        int di = 0;
+        while (di < len(code)) {
+            int dec = code[di] ^ key;
+            code[di] = dec;
+            key = (key * 31 + 7 + dec) & 255;
+            di = di + 1;
+        }
+    }
+
+    string[] natives = [];
+    string[] caps = [];
+    int pc = 0;
+    while (pc < len(code)) {
+        int op = code[pc];
+        pc = pc + 1;
+        if (op == 1 || op == 6 || op == 7 || op == 66 || op == 96 || op == 97 || op == 118 || op == 119) { pc = pc + 2; }
+        else if (op == 48 || op == 49 || op == 50) { pc = pc + 4; }
+        else if (op == 64 || op == 68) { pc = pc + 3; }
+        else if (op == 67) { pc = pc + 1; }
+        else if (op == 112) {
+            int nid = code[pc];
+            pc = pc + 2;
+            pushUniqueStr(natives, nativeNameById(nid));
+            string cap = nativeCapById(nid);
+            if (cap != "") { pushUniqueStr(caps, cap); }
+        } else if (op == 113) { pc = pc + 6; }
+    }
+
+    bool hasHigh = strInList(caps, "exec") || strInList(caps, "polyglot") || strInList(caps, "fs.write") || strInList(caps, "net");
+    string risk = "low";
+    if (hasHigh && !isSb) { risk = "high"; }
+    else if (hasHigh || len(caps) > 0) { risk = "medium"; }
+
+    if (asJson) {
+        map<string, any> out = {
+            "path": pyroPath,
+            "version": ver,
+            "size_bytes": len(b),
+            "code_size": codeLen,
+            "entry_fn": entryFn,
+            "sandboxed": isSb,
+            "signed": isSigned,
+            "has_debug": hasDbg,
+            "risk_level": risk,
+            "functions": fnames,
+            "natives_used": natives,
+            "capabilities": caps
+        };
+        print(json_encode(out));
+        return;
+    }
+
+    if (auditOnly) {
+        print("=== PYRO SECURITY AUDIT (" + pyroPath + ") ===");
+        print("risk_level   : " + risk);
+        print("sandboxed    : " + to_string(isSb));
+        print("signed       : " + to_string(isSigned));
+        print("capabilities : " + (len(caps) > 0 ? join(caps, ", ") : "none (pure)"));
+        print("natives_used : " + (len(natives) > 0 ? join(natives, ", ") : "none"));
+        return;
+    }
+
+    print("=== PYRO INSPECT (" + pyroPath + ") ===");
+    print("version=" + to_string(ver) + " size=" + to_string(len(b)) + "B code=" + to_string(codeLen) + "B risk=" + risk);
+    print("flags: encoded=" + to_string(isEnc) + " debug=" + to_string(hasDbg) + " sandbox=" + to_string(isSb) + " signed=" + to_string(isSigned));
+    print("functions (" + to_string(len(fnames)) + "):");
+    int j = 0;
+    while (j < len(fnames)) {
+        print("  - " + fnames[j] + "(" + to_string(farities[j]) + " args)");
+        j = j + 1;
+    }
+    print("capabilities: " + (len(caps) > 0 ? join(caps, ", ") : "none (pure)"));
+}
+
+fn parseCliArgVal(string raw) -> any ={
+    if (raw == "true")  { return true; }
+    if (raw == "false") { return false; }
+    if (raw == "null")  { return null; }
+    // Check if integer literal (optional leading '-')
+    int start = 0;
+    if (len(raw) > 1 && raw[0] == "-") { start = 1; }
+    if (len(raw) > start) {
+        bool allDig = true;
+        int i = start;
+        while (i < len(raw)) {
+            if (!isDigit(raw[i])) { allDig = false; break; }
+            i = i + 1;
+        }
+        if (allDig) { return to_int(raw); }
+    }
+    return raw;
+}
+
+// ── CLI Help & Dispatch ──────────────────────────────────────
+
+fn printUsage() -> void ={
+    print("cryoc_native v1.1.0 — 100% Native Standalone Cryo Toolchain (Pyro VM)");
+    print("");
+    print("Usage:");
+    print("  cryoc_native run <file.cryo> [args...]        Compile and run in-process");
+    print("  cryoc_native build <file.cryo> [-o out.pyro]  Compile to .pyro bytecode");
+    print("  cryoc_native bundle <file.cryo|.pyro> [-o out.exe]");
+    print("                                                Build standalone native executable");
+    print("  cryoc_native check <file.cryo>                Run lexer + semantic analysis");
+    print("  cryoc_native dis <file.cryo|.pyro>            Disassemble .pyro bytecode");
+    print("  cryoc_native inspect <file.pyro> [--json]     AI-ready inspection of .pyro binary");
+    print("  cryoc_native audit <file.pyro>                Security capability audit of .pyro");
+    print("  cryoc_native call <file.pyro> <fn> [args...]  Call an exported function in .pyro");
+    print("  cryoc_native tokens <file.cryo>               Print lexer tokens");
+    print("  cryoc_native test <file.cryo>                 Run `test fn` declarations");
+    print("  cryoc_native version                          Show toolchain version");
+    print("  cryoc_native help                             Show this message");
+    print("");
+    print("Legacy 2-arg form:");
+    print("  cryoc_native <input.cryo> <output.pyro>");
+}
+
+fn mainCli() -> void ={
+    string[] a = args();
+    if (len(a) == 0) {
+        printUsage();
+        return;
+    }
+    string cmd = a[0];
+
+    if (cmd == "help" || cmd == "--help" || cmd == "-h") {
+        printUsage();
+        return;
+    }
+    if (cmd == "version" || cmd == "--version" || cmd == "-v") {
+        print("cryoc_native v1.1.0 (self-hosted Cryo + Pyro VM; zero external runtime)");
+        return;
+    }
+
+    // Legacy 2-arg compatibility: `pyroc <input.cryo> <output.pyro>`
+    if (ends_with(cmd, ".cryo") && len(a) >= 2 && cmd != "run" && cmd != "build") {
+        string src = loadResolvedSource(a[0]);
+        bool ok = compile(src, a[1]);
+        if (!ok) { throw("[pyroc] compile failed for " + a[0]); }
+        return;
+    }
+
+    if (cmd == "tokens") {
+        if (len(a) < 2) { throw("usage: cryoc_native tokens <file.cryo>"); }
+        tokenize(loadResolvedSource(a[1]));
+        return;
+    }
+
+    if (cmd == "check") {
+        if (len(a) < 2) { throw("usage: cryoc_native check <file.cryo>"); }
+        string src = loadResolvedSource(a[1]);
+        string[] tt = [];
+        string[] tv = [];
+        lex(src, tt, tv);
+        string[] errs = [];
+        bool ok = analyze(tt, tv, errs);
+        if (!ok) {
+            int ei = 0;
+            while (ei < len(errs)) {
+                print("[Semantic Error] " + errs[ei]);
+                ei = ei + 1;
+            }
+            throw("[cryoc_native] semantic check failed (" + to_string(len(errs)) + " error(s))");
+        }
+        print("[cryoc_native] check OK: " + a[1]);
+        return;
+    }
+
+    if (cmd == "build") {
+        if (len(a) < 2) { throw("usage: cryoc_native build <file.cryo> [-o out.pyro]"); }
+        string inPath = a[1];
+        string outPath = stripExt(inPath, ".cryo") + ".pyro";
+        int i = 2;
+        while (i < len(a)) {
+            if (a[i] == "-o" && i + 1 < len(a)) {
+                outPath = a[i + 1];
+                i = i + 2;
+            } else {
+                i = i + 1;
+            }
+        }
+        string src = loadResolvedSource(inPath);
+        bool ok = compile(src, outPath);
+        if (!ok) { throw("[cryoc_native] build failed for " + inPath); }
+        print("[cryoc_native] built -> " + outPath);
+        return;
+    }
+
+    if (cmd == "run") {
+        if (len(a) < 2) { throw("usage: cryoc_native run <file.cryo|.pyro> [args...]"); }
+        string inPath = a[1];
+        string[] passArgs = [];
+        int i = 2;
+        while (i < len(a)) {
+            passArgs.push(a[i]);
+            i = i + 1;
+        }
+        if (ends_with(inPath, ".pyro")) {
+            int rc = run_pyro(inPath, passArgs);
+            if (rc != 0) { throw("[cryoc_native] program exited with code " + to_string(rc)); }
+            return;
+        }
+        string src = loadResolvedSource(inPath);
+        string tmpPyro = inPath + ".__native_run.pyro";
+        bool ok = compile(src, tmpPyro);
+        if (!ok) { throw("[cryoc_native] compile failed for " + inPath); }
+        int rc = run_pyro(tmpPyro, passArgs);
+        delete_file(tmpPyro);
+        if (rc != 0) { throw("[cryoc_native] program exited with code " + to_string(rc)); }
+        return;
+    }
+
+    if (cmd == "bundle") {
+        if (len(a) < 2) { throw("usage: cryoc_native bundle <file.cryo|.pyro> [-o out.exe]"); }
+        string inPath = a[1];
+        string outExe = "";
+        int i = 2;
+        while (i < len(a)) {
+            if (a[i] == "-o" && i + 1 < len(a)) {
+                outExe = a[i + 1];
+                i = i + 2;
+            } else {
+                i = i + 1;
+            }
+        }
+        if (outExe == "") {
+            string stem = stripExt(stripExt(inPath, ".cryo"), ".pyro");
+            string me = self_exe();
+            if (ends_with(lower(me), ".exe")) { outExe = stem + ".exe"; }
+            else { outExe = stem; }
+        }
+        string pyroPath = inPath;
+        bool cleanup = false;
+        if (ends_with(inPath, ".cryo")) {
+            pyroPath = inPath + ".__native_bundle.pyro";
+            string src = loadResolvedSource(inPath);
+            bool cok = compile(src, pyroPath);
+            if (!cok) { throw("[cryoc_native] compile failed for " + inPath); }
+            cleanup = true;
+        }
+        bool bok = bundleExecutable(pyroPath, outExe);
+        if (cleanup) { delete_file(pyroPath); }
+        if (!bok) { throw("[cryoc_native] bundle failed for " + inPath); }
+        return;
+    }
+
+    if (cmd == "dis") {
+        if (len(a) < 2) { throw("usage: cryoc_native dis <file.cryo|.pyro>"); }
+        string inPath = a[1];
+        if (ends_with(inPath, ".pyro")) {
+            disassemblePyro(inPath);
+            return;
+        }
+        string tmpPyro = inPath + ".__native_dis.pyro";
+        string src = loadResolvedSource(inPath);
+        bool cok = compile(src, tmpPyro);
+        if (!cok) { throw("[cryoc_native] compile failed for " + inPath); }
+        disassemblePyro(tmpPyro);
+        delete_file(tmpPyro);
+        return;
+    }
+
+    if (cmd == "inspect") {
+        if (len(a) < 2) { throw("usage: cryoc_native inspect <file.pyro> [--json]"); }
+        bool asJson = len(a) >= 3 && a[2] == "--json";
+        inspectOrAuditPyro(a[1], false, asJson);
+        return;
+    }
+
+    if (cmd == "audit") {
+        if (len(a) < 2) { throw("usage: cryoc_native audit <file.pyro> [--json]"); }
+        bool asJson = len(a) >= 3 && a[2] == "--json";
+        inspectOrAuditPyro(a[1], true, asJson);
+        return;
+    }
+
+    if (cmd == "call") {
+        if (len(a) < 3) { throw("usage: cryoc_native call <file.pyro> <fn_name> [args...]"); }
+        string pyroPath = a[1];
+        string fnName = a[2];
+        any[] callArgs = [];
+        int i = 3;
+        while (i < len(a)) {
+            callArgs.push(parseCliArgVal(a[i]));
+            i = i + 1;
+        }
+        map<string, any> res = pyro_call(pyroPath, fnName, callArgs, false);
+        if (!res["ok"]) {
+            throw("[cryoc_native] call failed: " + to_string(res["error"]));
+        }
+        if (len(res["stdout"]) > 0) {
+            print(trim(res["stdout"]));
+        }
+        print(to_string(res["result"]));
+        return;
+    }
+
+    if (cmd == "test") {
+        if (len(a) < 2) { throw("usage: cryoc_native test <file.cryo>"); }
+        int rc = runTestFile(a[1]);
+        if (rc != 0) { throw("[cryoc_native] test run failed"); }
+        return;
+    }
+
+    throw("[cryoc_native] unknown command: " + cmd + " (run `cryoc_native help`)");
+}
+
+mainCli();

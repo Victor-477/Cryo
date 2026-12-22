@@ -1,0 +1,36 @@
+// ============================================================
+//  PLC Example 2 — Part Counter with Batch Limit (Contador de Peças)
+//  Compile to CODESYS ST:  cryoc part_counter.cryo --backend st
+//  Compile to TIA Portal:  cryoc part_counter.cryo --backend scl
+// ============================================================
+
+struct BatchStatus {
+    int count;
+    int target;
+    bool batch_done;
+}
+
+int total_parts = 0;
+bool prev_sensor = false;
+
+fn step_counter(bool sensor_now, bool reset_cmd, int batch_target) -> bool ={
+    if (reset_cmd) {
+        total_parts = 0;
+        prev_sensor = false;
+        return false;
+    }
+    bool rising_edge = sensor_now && !prev_sensor;
+    prev_sensor = sensor_now;
+    if (rising_edge && total_parts < batch_target) {
+        total_parts += 1;
+    }
+    return total_parts >= batch_target;
+}
+
+fn sum_shift_bins(int bins) -> int ={
+    int acc = 0;
+    for (int i = 0; i < bins; i++) {
+        acc += i * 10;
+    }
+    return acc;
+}

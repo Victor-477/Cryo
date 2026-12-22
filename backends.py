@@ -53,6 +53,9 @@ _SUPPORTS = {
     'node': {'float', 'string', 'array', 'map', 'struct', 'enum', 'optional',
              'json', 'cast', 'trycatch', 'convfn', 'mathfn', 'mapremove', 'strfn',
              'firstclassfn'},
+    'python': {'float', 'string', 'array', 'map', 'struct', 'enum', 'optional',
+               'json', 'cast', 'trycatch', 'convfn', 'mathfn', 'mapremove', 'strfn',
+               'input', 'http', 'firstclassfn'},
     'go':   {'float', 'string', 'array', 'map', 'struct', 'enum', 'optional',
              'json', 'cast', 'trycatch', 'convfn', 'mathfn', 'mapremove', 'strfn',
              'concurrency', 'llm', 'http', 'machine', 'input', 'firstclassfn'},
@@ -74,7 +77,7 @@ _SUPPORTS = {
 
 # foreign languages that each backend can emit
 _LANG_OF = {
-    'go': {'go'}, 'node': {'node', 'js', 'javascript'}, 'c': {'c'},
+    'go': {'go'}, 'node': {'node', 'js', 'javascript'}, 'python': {'python', 'py'}, 'c': {'c'},
     'pyro': set(), 'asm': set(), 'csharp': {'c#', 'cs', 'csharp', 'dotnet'},
     'cpp': {'c++', 'cpp', 'cxx'},
     # The front-end backend is the only one that emits a page. It was missing
@@ -90,7 +93,7 @@ _LANG_OF = {
 _PAGE_LANGS = {'html', 'css'}
 
 # preference order: more lightweight/native first
-_PREF = ['pyro', 'go', 'node', 'c', 'csharp', 'cpp', 'asm']
+_PREF = ['pyro', 'go', 'node', 'python', 'c', 'csharp', 'cpp', 'asm']
 
 
 def _walk(node: Any):

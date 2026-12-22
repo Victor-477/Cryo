@@ -55,14 +55,71 @@ class Manifest:
         return os.path.abspath(os.path.join(self.root, self.deps[name]))
 
 
+def _parse_toml_minimal(text, path):
+    """Minimal TOML subset parser for Python 3.10 (where tomllib is absent).
+
+    Handles the cryo.toml grammar: [section] headers, string assignments,
+    inline tables `{ path = "..." }`, and `#` comments.
+    """
+    import ast as _ast
+    data = {}
+    cur = data
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        # strip comments outside double quotes
+        in_str = False
+        esc = False
+        clean_chars = []
+        for ch in raw:
+            if esc:
+                clean_chars.append(ch); esc = False; continue
+            if ch == '\\' and in_str:
+                clean_chars.append(ch); esc = True; continue
+            if ch == '"':
+                in_str = not in_str
+            if ch == '#' and not in_str:
+                break
+            clean_chars.append(ch)
+        line = ''.join(clean_chars).strip()
+        if not line:
+            continue
+        if line.startswith('[') and line.endswith(']'):
+            sec = line[1:-1].strip()
+            if not sec:
+                raise PackageError(f"{path}:{lineno}: empty section header")
+            cur = data.setdefault(sec, {})
+            continue
+        if '=' not in line:
+            raise PackageError(f"{path}:{lineno}: expected key = value")
+        k, v = line.split('=', 1)
+        k = k.strip().strip('"')
+        v = v.strip()
+        if v.startswith('{') and v.endswith('}'):
+            tbl = {}
+            inner = v[1:-1].strip()
+            if inner:
+                for item in inner.split(','):
+                    if '=' not in item:
+                        raise PackageError(f"{path}:{lineno}: invalid inline table")
+                    ik, iv = item.split('=', 1)
+                    try:
+                        tbl[ik.strip().strip('"')] = _ast.literal_eval(iv.strip())
+                    except Exception as e:
+                        raise PackageError(f"{path}:{lineno}: {e}")
+            cur[k] = tbl
+        else:
+            try:
+                cur[k] = _ast.literal_eval(v)
+            except Exception as e:
+                raise PackageError(f"{path}:{lineno}: {e}")
+    return data
+
+
 def _load_toml(path):
     try:
         import tomllib
-    except ModuleNotFoundError:                      # Python < 3.11
-        raise PackageError(
-            "reading cryo.toml needs Python 3.11 or newer (the standard "
-            "library's tomllib). The compiler itself does not — only the "
-            "package commands.")
+    except ModuleNotFoundError:                      # Python 3.10
+        with open(path, 'r', encoding='utf-8') as f:
+            return _parse_toml_minimal(f.read(), path)
     with open(path, 'rb') as f:
         try:
             return tomllib.load(f)

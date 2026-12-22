@@ -19,8 +19,8 @@ from typing import Dict, List, Set, Tuple
 
 import diagnostics as _dx          # 11.24 — suggestions and carets
 from ast_nodes import (
-    Program, Node, FunctionDecl, StructDecl, EnumMember, EnumDecl, ConstDecl, SkillDecl,
-    VarDecl, Assignment, IndexAssignment, CompoundAssignment, Increment,
+    Program, Node, FunctionDecl, StructDecl, ImplDecl, EnumMember, EnumDecl, ConstDecl, SkillDecl,
+    VarDecl, Assignment, IndexAssignment, FieldAssignment, CompoundAssignment, Increment,
     PermissionsDecl,
     Return, If, While, For, DoWhile, ForEach, Switch, TryCatch, Break,
     Continue, Assert, SafetyBlock, Block, ForeignBlock, Import, ModuleImport, Library,
@@ -55,6 +55,16 @@ BUILTINS: Set[str] = {
     'agent_call', 'agent_try',                            # 11.20 agent
     'url_decode', 'url_encode',
     'asset', 'asset_names',
+    'sha256', 'hmac_sha256', 'random_token', 'append_file',   # Phase 16 / B2-B3
+    'typeof',                                                 # Phase 16 / B5
+    'byte_len',                                               # ISSUES/30 (UTF-8 byte length)
+    'read_bytes', 'self_exe', 'run_pyro',                     # Phase 17 (native self-hosted CLI)
+    'pyro_run_capture', 'pyro_call', 'polyglot_exec',         # Phase 18 (AI .pyro & polyglot bridge)
+    # Phase 19: true OS multi-threading, channels, mutexes & lock-free atomics
+    'cpu_count', 'thread_spawn', 'thread_join',
+    'chan_new', 'chan_send', 'chan_recv', 'chan_try_recv', 'chan_close',
+    'mutex_new', 'mutex_lock', 'mutex_unlock',
+    'atomic_new', 'atomic_load', 'atomic_store', 'atomic_add', 'atomic_cas',
     'json_encode', 'json_decode',
     'http_get', 'http_post', 'sleep', 'write_bytes', 'read_file', 'args', 'http_serve',
     'schema_of', 'llm', 'tools', 'tools_json', 'tool_get', 'agent',
@@ -104,12 +114,13 @@ class _Scope:
 # runtime gates in pyro_runtime.c / main.go; a builtin missing from here would
 # be checked at runtime but not at compile time, which is the wrong way round.
 GATED_BUILTINS = {
-    'read_file': 'read',
+    'read_file': 'read', 'read_bytes': 'read', 'run_pyro': 'read',
+    'pyro_run_capture': 'read', 'pyro_call': 'read',
     'write_bytes': 'write', 'write_file': 'write',
     'write_file_atomic': 'write', 'make_dir': 'write', 'delete_file': 'write',
     'http_get': 'net', 'http_post': 'net',
     'http_serve': 'net', 'http_listen': 'net',
-    'exec': 'exec',
+    'exec': 'exec', 'polyglot_exec': 'exec',
     'env': 'env',
 }
 
@@ -126,6 +137,7 @@ class _Checker:
         self.fn_arity: Dict[str, int] = {}
         self.enum_members: Set[str] = set()     # 'Nivel_ALTO'
         self.enum_defs: Dict[str, EnumDecl] = {}
+        self.struct_defs: Dict[str, StructDecl] = {}
         self.member_to_enum: Dict[str, str] = {}
         self.global_consts: Set[str] = set()
         # Roadmap 11.1 — top-level `var` declarations are MODULE STATE:
@@ -158,6 +170,7 @@ class _Checker:
             elif isinstance(n, StructDecl):
                 name, kind = n.name, 'struct'
                 self.type_names.add(n.name)
+                self.struct_defs[n.name] = n
             elif isinstance(n, EnumDecl):
                 name, kind = n.name, 'enum'
                 self.type_names.add(n.name)
@@ -198,6 +211,13 @@ class _Checker:
         for n in self.program.statements:
             if isinstance(n, FunctionDecl):
                 self.check_function(n)
+            elif isinstance(n, ImplDecl):
+                for m in n.methods:
+                    m_scope = _Scope()
+                    m_scope.declare('this', n.target_type)
+                    for pt, pn in m.params:
+                        m_scope.declare(pn, pt)
+                    self.check_block(m.body, m_scope)
             else:
                 self.check_stmt(n, scope)
         return self.errors
@@ -248,6 +268,8 @@ class _Checker:
             self.check_expr(n.obj, scope)
             self.check_expr(n.index, scope)
             self.check_expr(n.value, scope)
+        elif isinstance(n, FieldAssignment):
+            self._check_field_assignment(n, scope)
         elif isinstance(n, Return):
             if n.value is not None:
                 self.check_expr(n.value, scope)
@@ -281,7 +303,7 @@ class _Checker:
         elif isinstance(n, ForEach):
             self.check_expr(n.iterable, scope)
             scope.push()
-            scope.declare(n.var_name)
+            scope.declare(n.var_name, getattr(n, 'var_type', None))
             self.loop_depth += 1
             self.check_block(n.body, scope)
             self.loop_depth -= 1
@@ -421,6 +443,60 @@ class _Checker:
                 or name in self.global_vars
                 or name in self.enum_members or name in self.type_names
                 or name in self.fn_arity)   # function name = 1st class value
+
+    def _expr_type_of(self, n: Node, scope: _Scope):
+        if isinstance(n, Identifier):
+            return scope.type_of(n.name) or self.global_var_types.get(n.name)
+        if isinstance(n, FieldAccess):
+            ot = self._expr_type_of(n.obj, scope)
+            if ot:
+                base = ot[:-1] if ot.endswith('?') else ot
+                sd = self.struct_defs.get(base)
+                if sd:
+                    for f in sd.fields:
+                        if f.name == n.field:
+                            return f.field_type
+        if isinstance(n, IndexAccess):
+            ot = self._expr_type_of(n.obj, scope)
+            if ot and ot.endswith('[]'):
+                return ot[:-2]
+        if isinstance(n, CallExpr):
+            return self.fn_ret_types.get(n.callee)
+        if isinstance(n, StructInit):
+            return n.struct_name
+        if isinstance(n, CastExpr):
+            return n.target_type
+        if isinstance(n, Literal):
+            return 'number' if n.kind == 'float' else n.kind
+        return None
+
+    def _check_field_assignment(self, n: FieldAssignment, scope: _Scope):
+        ln = getattr(n, 'line', 0) or getattr(n.obj, 'line', 0)
+        self.check_expr(n.obj, scope)
+        self.check_expr(n.value, scope)
+        if not isinstance(n.obj, (Identifier, FieldAccess, IndexAccess)):
+            self.err(ln,
+                     f"[Semantic Error] cannot assign to field '{n.field}' of a temporary expression")
+            return
+        ot = self._expr_type_of(n.obj, scope)
+        if ot is None:
+            return
+        base = ot[:-1] if ot.endswith('?') else ot
+        if base == 'any':
+            return
+        sd = self.struct_defs.get(base)
+        if sd is None:
+            needle = n.obj.name if isinstance(n.obj, Identifier) else n.field
+            self.err(ln,
+                     f"[Semantic Error] cannot assign to field '{n.field}' on non-struct type '{ot}'",
+                     needle=needle)
+            return
+        fnames = [f.name for f in sd.fields]
+        if n.field not in fnames:
+            self.err(ln,
+                     f"[Semantic Error] struct '{base}' has no field '{n.field}'",
+                     needle=n.field,
+                     note=_dx.hint(n.field, fnames))
 
     def _is_string_expr(self, n: Node, scope: _Scope) -> bool:
         if isinstance(n, Identifier):
@@ -576,6 +652,11 @@ def check(program: Program, source: str = None, path: str = None) -> None:
     they are given, each error is rendered against the line it is about.
     """
     _Checker(program, source, path).run()
+
+
+def detailed_findings(program: Program):
+    """Structured (line, message, needle, note) findings without raising."""
+    return _Checker(program).analyze()
 
 
 def findings(program: Program):

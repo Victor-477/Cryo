@@ -25,6 +25,7 @@ class TokenType(Enum):
     TRY      = auto()
     CATCH    = auto()
     FINALLY  = auto()
+    DEFER    = auto()
     BREAK    = auto()
     CONTINUE = auto()
     SWITCH   = auto()
@@ -96,6 +97,7 @@ class TokenType(Enum):
     # Bitwise
     AMP   = auto()   # &
     PIPE  = auto()   # |
+    PIPE_GT = auto() # |> (pipe operator)
     CARET = auto()   # ^
     TILDE = auto()   # ~
     SHL   = auto()   # <<
@@ -104,6 +106,7 @@ class TokenType(Enum):
     ARROW     = auto()
     FAT_ARROW = auto()   # => (lambda)
     NULL_COAL = auto()
+    QUESTION_DOT = auto()
     QUESTION  = auto()
     # Punctuation
     LPAREN    = auto()
@@ -143,6 +146,7 @@ KEYWORDS = {
     'try':     TokenType.TRY,
     'catch':   TokenType.CATCH,
     'finally': TokenType.FINALLY,
+    'defer':   TokenType.DEFER,
     'break':    TokenType.BREAK,
     'continue': TokenType.CONTINUE,
     'switch':   TokenType.SWITCH,
@@ -491,6 +495,8 @@ class Lexer:
                     self._advance(); tokens.append(Token(TokenType.OR, '||', sl, sc))
                 elif self._peek() == '=':
                     self._advance(); tokens.append(Token(TokenType.PIPE_ASSIGN, '|=', sl, sc))
+                elif self._peek() == '>':
+                    self._advance(); tokens.append(Token(TokenType.PIPE_GT, '|>', sl, sc))
                 else:
                     tokens.append(Token(TokenType.PIPE, '|', sl, sc))
             elif ch == '^':
@@ -505,6 +511,8 @@ class Lexer:
                 self._advance()
                 if self._peek() == '?':
                     self._advance(); tokens.append(Token(TokenType.NULL_COAL, '??', sl, sc))
+                elif self._peek() == '.':
+                    self._advance(); tokens.append(Token(TokenType.QUESTION_DOT, '?.', sl, sc))
                 else:
                     tokens.append(Token(TokenType.QUESTION, '?', sl, sc))
             elif ch == '(':
