@@ -2687,78 +2687,45 @@ class Parser:
             return TernaryExpr(cond, then_v, else_v)
         return cond
 
+    # Phase 27: Precedence-climbing table replacing 11 recursive descent methods
+    # (_or.._mul) — cuts parser stack frames per expression by >2x and speeds up
+    # parsing while preserving exact precedence and left-associativity.
+    _BIN_PREC = {
+        TokenType.OR: 1,
+        TokenType.AND: 2,
+        TokenType.NULL_COAL: 3,
+        TokenType.PIPE: 4,
+        TokenType.CARET: 5,
+        TokenType.AMP: 6,
+        TokenType.EQ: 7, TokenType.NEQ: 7,
+        TokenType.LT: 8, TokenType.GT: 8, TokenType.LEQ: 8, TokenType.GEQ: 8,
+        TokenType.SHL: 9, TokenType.SHR: 9,
+        TokenType.PLUS: 10, TokenType.MINUS: 10,
+        TokenType.STAR: 11, TokenType.SLASH: 11, TokenType.PERCENT: 11,
+    }
+
     def _cast(self):
-        expr = self._or()
+        expr = self._binop(1)
         while self._match(TokenType.AS):
             self._advance()
             expr = CastExpr(expr, self._parse_type())
         return expr
 
-    def _or(self):
-        left = self._and()
-        while self._match(TokenType.OR):
-            left = BinaryExpr(self._advance().value, left, self._and())
-        return left
-
-    def _and(self):
-        left = self._null_coal()
-        while self._match(TokenType.AND):
-            left = BinaryExpr(self._advance().value, left, self._null_coal())
-        return left
-
-    def _null_coal(self):
-        left = self._bitor()
-        while self._match(TokenType.NULL_COAL):
-            left = BinaryExpr(self._advance().value, left, self._bitor())
-        return left
-
-    def _bitor(self):
-        left = self._bitxor()
-        while self._match(TokenType.PIPE):
-            left = BinaryExpr(self._advance().value, left, self._bitxor())
-        return left
-
-    def _bitxor(self):
-        left = self._bitand()
-        while self._match(TokenType.CARET):
-            left = BinaryExpr(self._advance().value, left, self._bitand())
-        return left
-
-    def _bitand(self):
-        left = self._equality()
-        while self._match(TokenType.AMP):
-            left = BinaryExpr(self._advance().value, left, self._equality())
-        return left
-
-    def _equality(self):
-        left = self._compare()
-        while self._match(TokenType.EQ, TokenType.NEQ):
-            left = BinaryExpr(self._advance().value, left, self._compare())
-        return left
-
-    def _compare(self):
-        left = self._shift()
-        while self._match(TokenType.LT, TokenType.GT, TokenType.LEQ, TokenType.GEQ):
-            left = BinaryExpr(self._advance().value, left, self._shift())
-        return left
-
-    def _shift(self):
-        left = self._add()
-        while self._match(TokenType.SHL, TokenType.SHR):
-            left = BinaryExpr(self._advance().value, left, self._add())
-        return left
-
-    def _add(self):
-        left = self._mul()
-        while self._match(TokenType.PLUS, TokenType.MINUS):
-            left = BinaryExpr(self._advance().value, left, self._mul())
-        return left
-
-    def _mul(self):
+    def _binop(self, min_prec: int):
         left = self._unary()
-        while self._match(TokenType.STAR, TokenType.SLASH, TokenType.PERCENT):
-            left = BinaryExpr(self._advance().value, left, self._unary())
+        prec_map = self._BIN_PREC
+        while True:
+            tok = self._cur()
+            p = prec_map.get(tok.type)
+            if p is None or p < min_prec:
+                break
+            op = self._advance().value
+            right = self._binop(p + 1)
+            left = BinaryExpr(op, left, right)
         return left
+
+    def _or(self):
+        return self._binop(1)
 
     def _unary(self):
         if self._match(TokenType.MINUS, TokenType.NOT, TokenType.TILDE):
