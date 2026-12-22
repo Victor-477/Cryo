@@ -121,7 +121,35 @@ fn univShellRun(string cmdLine) -> map<string, any> ={
     return polyglot_exec("shell", cmdLine, "{}");
 }
 
+// ── Phase 23 Security Guards: Command Injection & HTTPS Enforcement ──
+
+fn univAssertSafeArg(string val, string ctx) -> void ={
+    string bad = ";|&`$()<>\n\r\"'";
+    int i = 0;
+    while (i < len(val)) {
+        string ch = val[i];
+        if (contains(bad, ch)) {
+            throw("[Cryo Security] CommandInjection: forbidden shell character '" + ch + "' in " + ctx);
+        }
+        i = i + 1;
+    }
+}
+
+fn univAssertSafeUpdateUrl(string url) -> void ={
+    string lo = lower(trim(url));
+    if (starts_with(lo, "https://")) { return; }
+    if (starts_with(lo, "http://127.0.0.1") || starts_with(lo, "http://localhost")) { return; }
+    throw("[Cryo Security] InsecureTransport: update URL must use https:// (got: " + url + ")");
+}
+
 fn univExecUniversal(string lang, string action, string target, string outPath, string[] extraArgs, map<string, any> cfg, bool showTime) -> void ={
+    univAssertSafeArg(target, "target path");
+    if (outPath != "") { univAssertSafeArg(outPath, "output path"); }
+    int ai = 0;
+    while (ai < len(extraArgs)) {
+        univAssertSafeArg(extraArgs[ai], "argument");
+        ai = ai + 1;
+    }
     if (!burnoutLangEnabled(cfg, lang)) {
         throw("[burnout] language '" + lang + "' is not enabled in " + burnoutConfigPath()
             + ". Enable it with: burnout config langs +" + lang);
@@ -358,6 +386,7 @@ fn univHandleUpdate(string[] a) -> void ={
         print("[burnout update] no update_url configured.");
         return;
     }
+    univAssertSafeUpdateUrl(url);
     string body = "";
     try {
         body = trim(http_get(url));
@@ -400,6 +429,7 @@ fn univHandleUpdate(string[] a) -> void ={
         return;
     }
     string dlUrl = to_string(mf["download_url"]);
+    univAssertSafeUpdateUrl(dlUrl);
     string expectedSha = has(mf, "sha256") ? lower(trim(to_string(mf["sha256"]))) : "";
     string payload = http_get(dlUrl);
     if (len(payload) == 0) {

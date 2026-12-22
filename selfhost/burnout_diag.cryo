@@ -263,6 +263,68 @@ fn diagAnalyzeFile(string filePath, string src, bool asJson) -> int ={
         if (contains(tr, "mutex_lock(")) { sawMutexLock = true; }
         if (contains(tr, "mutex_unlock(") || contains(tr, "with_lock(")) { sawMutexUnlock = true; }
 
+        // SEC-002: Dynamic command injection risk in exec() / polyglot_exec()
+        if ((contains(tr, "exec(") || contains(tr, "polyglot_exec(")) && contains(tr, " + ")) {
+            map<string, any> d = {
+                "file": filePath, "line": lno, "code": "SEC-002", "severity": "critical",
+                "message": "dynamic string concatenation passed to `exec()`/`polyglot_exec()` (command injection risk)",
+                "hint": "Validate/allowlist all inputs and avoid interpolating untrusted strings into shell commands."
+            };
+            findings.push(d);
+        }
+
+        // SEC-003: Path traversal literal `..` in file write/delete calls
+        if ((contains(tr, "write_file(") || contains(tr, "delete_file(") || contains(tr, "write_bytes(") || contains(tr, "surf_save_bmp(") || contains(tr, "append_file(")) && contains(tr, "..")) {
+            map<string, any> d = {
+                "file": filePath, "line": lno, "code": "SEC-003", "severity": "critical",
+                "message": "parent-directory traversal (`..`) detected in filesystem write/delete operation",
+                "hint": "Canonicalize paths inside a dedicated output directory and enforce `permissions { write = \"./out\"; }`."
+            };
+            findings.push(d);
+        }
+
+        // SEC-004: Hardcoded secrets / API keys / tokens
+        string loTr = lower(tr);
+        if (contains(tr, "sk-") || contains(tr, "ghp_") || contains(tr, "AKIA")
+            || ((contains(loTr, "password") || contains(loTr, "api_key") || contains(loTr, "secret")) && contains(tr, " = \"") && !contains(tr, " = \"\""))) {
+            map<string, any> d = {
+                "file": filePath, "line": lno, "code": "SEC-004", "severity": "critical",
+                "message": "possible hardcoded credential or API token detected in source code",
+                "hint": "Load secrets at runtime via `env(\"MY_SECRET\")` and never commit tokens into source files."
+            };
+            findings.push(d);
+        }
+
+        // SEC-005: Cleartext HTTP to non-localhost endpoint
+        if (contains(loTr, "http://") && !contains(loTr, "http://127.0.0.1") && !contains(loTr, "http://localhost")) {
+            map<string, any> d = {
+                "file": filePath, "line": lno, "code": "SEC-005", "severity": "warning",
+                "message": "cleartext `http://` URL to a remote host (vulnerable to MITM interception)",
+                "hint": "Use `https://` for all non-local network traffic."
+            };
+            findings.push(d);
+        }
+
+        // SEC-006: `unsafe {` block requires explicit security audit
+        if (starts_with(tr, "unsafe ") || starts_with(tr, "unsafe{")) {
+            map<string, any> d = {
+                "file": filePath, "line": lno, "code": "SEC-006", "severity": "warning",
+                "message": "`unsafe` block disables runtime bounds/overflow guards",
+                "hint": "Keep `unsafe` blocks minimal, documented, and covered by regression tests."
+            };
+            findings.push(d);
+        }
+
+        // SEC-007: Unbounded thread_spawn inside an infinite loop (fork-bomb risk)
+        if (inLoop && contains(tr, "thread_spawn(")) {
+            map<string, any> d = {
+                "file": filePath, "line": lno, "code": "SEC-007", "severity": "warning",
+                "message": "`thread_spawn()` inside a loop — ensure bounded worker count (VM hard cap: 128 threads)",
+                "hint": "Prefer `parallel_for_chunked` or `parallel_tiles` bounded by `cpu_count()`."
+            };
+            findings.push(d);
+        }
+
         // PERF-001: legacy bytecode framebuffer where native surf_* is >200x faster
         if (contains(tr, "fb_new(") || contains(tr, "fb_rect(") || contains(tr, "fb_ppm(")) {
             map<string, any> d = {
@@ -437,5 +499,41 @@ fn diagExplainCode(string rawCode) -> void ={
         print("  Fixed : Add `permissions { read = \"./data\"; write = \"./out\"; }` and audit with `burnout audit`.");
         return;
     }
-    print("Unknown code '" + c + "'. Known codes: CRY-E0101..CRY-E0105, PERF-001..PERF-003, QUAL-001..QUAL-002, SEC-001.");
+    if (c == "SEC-002") {
+        print("[SEC-002] Dynamic command injection risk in `exec()` / `polyglot_exec()`");
+        print("  Why   : Concatenating user input into a shell string allows arbitrary command execution.");
+        print("  Fixed : Validate/allowlist inputs or pass structured JSON via `CRYO_INPUT`.");
+        return;
+    }
+    if (c == "SEC-003") {
+        print("[SEC-003] Path traversal (`..`) in write/delete operation");
+        print("  Why   : `..` segments can escape a project folder and overwrite/delete host files.");
+        print("  Fixed : Restrict writes to a clean subfolder and declare `permissions { write = \"./out\"; }`.");
+        return;
+    }
+    if (c == "SEC-004") {
+        print("[SEC-004] Hardcoded credential or API secret");
+        print("  Why   : Secrets embedded in source leak into repositories and compiled artifacts.");
+        print("  Fixed : Read credentials from `env(\"API_KEY\")` at runtime.");
+        return;
+    }
+    if (c == "SEC-005") {
+        print("[SEC-005] Cleartext remote HTTP URL");
+        print("  Why   : Plain `http://` traffic can be intercepted or tampered in transit (MITM).");
+        print("  Fixed : Switch to `https://` for all remote endpoints.");
+        return;
+    }
+    if (c == "SEC-006") {
+        print("[SEC-006] `unsafe` block disables safety guards");
+        print("  Why   : Runtime overflow/bounds checks are suspended inside `unsafe { ... }`.");
+        print("  Fixed : Keep `unsafe` tiny or remove it entirely.");
+        return;
+    }
+    if (c == "SEC-007") {
+        print("[SEC-007] Thread spawning inside a loop");
+        print("  Why   : Unbounded `thread_spawn` can exhaust OS threads (VM hard cap is 128).");
+        print("  Fixed : Bound worker count to `cpu_count()` or use `parallel_for_chunked`.");
+        return;
+    }
+    print("Unknown code '" + c + "'. Known codes: CRY-E0101..CRY-E0105, PERF-001..PERF-003, QUAL-001..QUAL-002, SEC-001..SEC-007.");
 }

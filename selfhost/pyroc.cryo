@@ -709,12 +709,13 @@ fn printUsage() -> void ={
     print("Burnout v" + burnoutVersionStr() + " (cryoc_native) — 100% Native Standalone Universal Compiler (Pyro VM)");
     print("");
     print("Core Commands (Cryo native + universal multi-language):");
-    print("  burnout run <file> [args...]                  Compile & run (Cryo native or universal lang)");
+    print("  burnout run <file> [--sandbox] [args...]      Compile & run (use --sandbox for untrusted code)");
     print("  burnout build <file> [-o out] [--no-cache] [--time]");
     print("                                                Build with SHA-256 incremental cache");
     print("  burnout bundle <file.cryo|.pyro> [-o out.exe] Emit standalone native executable");
     print("  burnout check <file> [--json]                 Smart diagnostics with caret + suggestions");
     print("  burnout analyze <file.cryo> [--json]          Performance, quality & security advisor");
+    print("  burnout security <file.cryo|.pyro> [--strict] Full static security / exploit gate");
     print("  burnout explain <CODE>                        Offline explanation & fix examples");
     print("  burnout test <file.cryo>                      Discover & run `test fn` declarations");
     print("");
@@ -827,6 +828,28 @@ fn mainCli() -> void ={
         diagAnalyzeFile(a[1], src, asJson);
         return;
     }
+    if (cmd == "security") {
+        if (len(a) < 2) { throw("usage: burnout security <file.cryo|.pyro> [--strict] [--json]"); }
+        string target = a[1];
+        bool strict = false;
+        bool asJson = false;
+        int si = 2;
+        while (si < len(a)) {
+            if (a[si] == "--strict") { strict = true; }
+            if (a[si] == "--json")   { asJson = true; }
+            si = si + 1;
+        }
+        if (ends_with(lower(target), ".pyro")) {
+            inspectOrAuditPyro(target, true, asJson);
+            return;
+        }
+        string src = loadResolvedSource(target);
+        int cnt = diagAnalyzeFile(target, src, asJson);
+        if (strict && cnt > 0) {
+            throw("[Cryo Security] strict security gate failed: " + to_string(cnt) + " advisory(ies) in " + target);
+        }
+        return;
+    }
     if (cmd == "watch")    {
         if (len(a) < 2) { throw("usage: burnout watch <file.cryo> [--once]"); }
         string inPath = a[1];
@@ -930,25 +953,36 @@ fn mainCli() -> void ={
     }
 
     if (cmd == "run") {
-        if (len(a) < 2) { throw("usage: burnout run <file> [args...]"); }
+        if (len(a) < 2) { throw("usage: burnout run <file> [--sandbox] [args...]"); }
         string inPath = a[1];
         string[] passArgs = [];
         bool useCache = true;
         bool showTime = false;
+        bool forceSandbox = false;
         int i = 2;
         while (i < len(a)) {
             if (a[i] == "--no-cache") { useCache = false; }
             else if (a[i] == "--time") { showTime = true; }
+            else if (a[i] == "--sandbox") { forceSandbox = true; }
             else { passArgs.push(a[i]); }
             i = i + 1;
         }
         string lg = univDetectLang(inPath);
         if (lg == "pyro") {
+            if (forceSandbox) {
+                map<string, any> cap = pyro_run_capture(inPath, passArgs, true);
+                if (len(to_string(cap["stdout"])) > 0) { print(trim(to_string(cap["stdout"]))); }
+                if (!cap["ok"]) { throw(to_string(cap["error"])); }
+                return;
+            }
             int rc = run_pyro(inPath, passArgs);
             if (rc != 0) { throw("[cryoc_native] program exited with code " + to_string(rc)); }
             return;
         }
         if (lg != "cryo") {
+            if (forceSandbox) {
+                throw("[Cryo Security] --sandbox is enforced natively on .cryo/.pyro targets; refusing unsandboxed external language '" + lg + "'");
+            }
             univExecUniversal(lg, "run", inPath, "", passArgs, cfg, showTime);
             return;
         }
@@ -958,12 +992,25 @@ fn mainCli() -> void ={
         string cachedPyro = joinPath(cdir, key + ".pyro");
         if (useCache && file_exists(cachedPyro)) {
             if (showTime) { print("[burnout timing] cache=HIT (direct run)"); }
+            if (forceSandbox) {
+                map<string, any> cap0 = pyro_run_capture(cachedPyro, passArgs, true);
+                if (len(to_string(cap0["stdout"])) > 0) { print(trim(to_string(cap0["stdout"]))); }
+                if (!cap0["ok"]) { throw(to_string(cap0["error"])); }
+                return;
+            }
             int rc0 = run_pyro(cachedPyro, passArgs);
             if (rc0 != 0) { throw("[cryoc_native] program exited with code " + to_string(rc0)); }
             return;
         }
         string tmpPyro = inPath + ".__native_run.pyro";
         compileCryoCached(inPath, tmpPyro, useCache, showTime, cfg);
+        if (forceSandbox) {
+            map<string, any> cap1 = pyro_run_capture(tmpPyro, passArgs, true);
+            delete_file(tmpPyro);
+            if (len(to_string(cap1["stdout"])) > 0) { print(trim(to_string(cap1["stdout"]))); }
+            if (!cap1["ok"]) { throw(to_string(cap1["error"])); }
+            return;
+        }
         int rc = run_pyro(tmpPyro, passArgs);
         delete_file(tmpPyro);
         if (rc != 0) { throw("[cryoc_native] program exited with code " + to_string(rc)); }
