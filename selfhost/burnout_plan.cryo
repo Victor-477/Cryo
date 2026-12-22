@@ -1,0 +1,300 @@
+// ============================================================
+//  Burnout Native — Deterministic Compilation Decision Engine
+//  100% pure self-hosted Cryo (zero Python/external runtime)
+//
+//  Analyzes source tokens & structure in a single deterministic
+//  pass to choose the optimal compilation route, optimization
+//  tier, caching strategy, security mode, and dual .pyroa emit.
+// ============================================================
+
+fn planAddUnique(string[] xs, string v) -> void ={
+    int i = 0;
+    while (i < len(xs)) {
+        if (xs[i] == v) { return; }
+        i = i + 1;
+    }
+    xs.push(v);
+}
+
+fn planIsValidProfile(string p) -> bool ={
+    return p == "balanced" || p == "speed" || p == "size" || p == "portable" || p == "strict";
+}
+
+fn planBuildDecision(string path, string rawSrc, string profile, bool sandbox) -> map<string, any> ={
+    string prof = planIsValidProfile(profile) ? profile : "balanced";
+
+    // Route 1: Markdown -> .pyroa directly
+    if (ends_with(lower(path), ".md")) {
+        return {
+            "path": path,
+            "profile": prof,
+            "chosen_route": "pyroa",
+            "workload_class": "markdown-pyroa",
+            "reason": "Markdown instruction file -> direct PYROA v1 binary compilation",
+            "tokens": 0,
+            "funcs": 0,
+            "loops": 0,
+            "max_loop_depth": 0,
+            "branches": 0,
+            "recursive_fns": [],
+            "capabilities": ["pyroa"],
+            "dual_pyroa": true,
+            "opt_tier": "pyroa-dict-compress",
+            "security_mode": sandbox ? "sandbox-enforced" : "sha256-sealed",
+            "recommendations": ["Use `burnout pyroa verify <out.pyroa>` to validate SHA-256 integrity."]
+        };
+    }
+
+    // Route 2: Non-Cryo language via universal driver
+    string lg = univDetectLang(path);
+    if (lg != "cryo" && lg != "pyro") {
+        string route = sandbox ? "refused-sandbox" : ("universal-" + lg);
+        string rsn = sandbox
+            ? ("sandbox requires native .cryo/.pyro target; external '" + lg + "' refused under --sandbox")
+            : ("detected external language '" + lg + "' -> Burnout universal toolchain driver");
+        string[] recs = [];
+        if (sandbox) { recs.push("Port logic to .cryo to run under zero-trust Pyro VM sandbox."); }
+        return {
+            "path": path,
+            "profile": prof,
+            "chosen_route": route,
+            "workload_class": "universal-external",
+            "reason": rsn,
+            "tokens": 0,
+            "funcs": 0,
+            "loops": 0,
+            "max_loop_depth": 0,
+            "branches": 0,
+            "recursive_fns": [],
+            "capabilities": [lg],
+            "dual_pyroa": false,
+            "opt_tier": "external-toolchain",
+            "security_mode": sandbox ? "blocked-by-sandbox" : "safe-arg-validated",
+            "recommendations": recs
+        };
+    }
+
+    // Route 3: Single-pass deterministic token & structural scan of Cryo source
+    string[] tt = [];
+    string[] tv = [];
+    lex(rawSrc, tt, tv);
+    int ntok = len(tt);
+
+    int funcs = 0;
+    int loops = 0;
+    int branches = 0;
+    int maxLoopDepth = 0;
+    int curLoopDepth = 0;
+    int braceDepth = 0;
+    int[] loopBraceStack = [];
+    string curFn = "";
+    int fnBrace = 0 - 1;
+
+    string[] caps = [];
+    string[] recFns = [];
+    bool hasThreads = false;
+    bool hasGfx = false;
+    bool hasLlm = false;
+    bool hasForeign = false;
+    bool hasPage = false;
+    bool hasVmNest = false;
+    bool hasPyroaAi = pyroaHasCryoAI(rawSrc);
+
+    int i = 0;
+    while (i < ntok) {
+        string t = tt[i];
+        string v = tv[i];
+
+        if (t == "LBRACE") {
+            braceDepth = braceDepth + 1;
+        } else if (t == "RBRACE") {
+            if (len(loopBraceStack) > 0 && loopBraceStack[len(loopBraceStack) - 1] == braceDepth) {
+                loopBraceStack = slice(loopBraceStack, 0, len(loopBraceStack) - 1);
+                curLoopDepth = curLoopDepth - 1;
+            }
+            if (fnBrace == braceDepth) {
+                curFn = "";
+                fnBrace = 0 - 1;
+            }
+            if (braceDepth > 0) { braceDepth = braceDepth - 1; }
+        } else if (t == "FN") {
+            funcs = funcs + 1;
+            if (i + 1 < ntok && tt[i + 1] == "IDENT") {
+                curFn = tv[i + 1];
+                fnBrace = braceDepth + 1;
+            }
+        } else if (t == "WHILE" || t == "FOR") {
+            loops = loops + 1;
+            curLoopDepth = curLoopDepth + 1;
+            if (curLoopDepth > maxLoopDepth) { maxLoopDepth = curLoopDepth; }
+            loopBraceStack.push(braceDepth + 1);
+        } else if (t == "IF" || t == "MATCH" || t == "SWITCH") {
+            branches = branches + 1;
+        } else if (t == "FOREIGN" || v == "foreign") {
+            hasForeign = true;
+            planAddUnique(caps, "foreign");
+        } else if (t == "IDENT") {
+            if (curFn != "" && v == curFn && i + 1 < ntok && tt[i + 1] == "LPAREN") {
+                planAddUnique(recFns, curFn);
+            }
+            if (v == "thread_spawn" || v == "chan_new" || v == "mutex_new" || v == "atomic_new") {
+                hasThreads = true;
+                planAddUnique(caps, "threads");
+            } else if (starts_with(v, "surf_") || starts_with(v, "fbuf_")) {
+                hasGfx = true;
+                planAddUnique(caps, "gfx");
+            } else if (v == "sha256" || v == "hmac_sha256" || v == "random_token") {
+                planAddUnique(caps, "crypto");
+            } else if (v == "run_pyro" || v == "pyro_run_capture" || v == "pyro_call") {
+                hasVmNest = true;
+                planAddUnique(caps, "vm_nest");
+            } else if (v == "llm" || v == "llm_try" || v == "agent") {
+                hasLlm = true;
+                planAddUnique(caps, "llm");
+            } else if (v == "http_get" || v == "http_post" || v == "http_serve") {
+                planAddUnique(caps, "http");
+            } else if (v == "read_file" || v == "write_file" || v == "append_file") {
+                planAddUnique(caps, "fs");
+            }
+        }
+        i = i + 1;
+    }
+
+    if (contains(rawSrc, ">html(") || contains(rawSrc, ">CSS(")) {
+        hasPage = true;
+        hasForeign = true;
+        planAddUnique(caps, "frontend");
+    }
+
+    // Deterministic workload classification
+    string wclass = "script";
+    if (hasPage) { wclass = "frontend-page"; }
+    else if (hasForeign) { wclass = "polyglot"; }
+    else if (hasLlm || hasPyroaAi) { wclass = "ai-agent"; }
+    else if (hasThreads || hasGfx) { wclass = "concurrent-gfx"; }
+    else if (maxLoopDepth >= 2 || len(recFns) > 0 || (loops >= 3 && ntok >= 180)) { wclass = "compute-intensive"; }
+    else if (ntok <= 60 && loops == 0 && funcs == 0) { wclass = "trivial"; }
+
+    // Deterministic target route & optimization tier
+    string chosen = "pyro-native";
+    string reason = "internal Burnout/Pyro VM (zero external toolchain, incremental SHA-256 cache)";
+    string optTier = "adaptive-standard";
+    string[] recs = [];
+
+    if (hasPage) {
+        chosen = "frontend";
+        reason = "contains >html/>CSS page blocks -> use `cryoc --backend frontend`";
+        optTier = "page-assembly";
+    } else if (hasLlm) {
+        chosen = "go";
+        reason = "uses live LLM runtime (`llm`/`llm_try`/`agent`) -> route to Go backend";
+        optTier = "full-ast-opt";
+        recs.push("Compile with `cryoc <file> --backend go --run` for live HTTP LLM runtime.");
+    } else if (prof == "speed" && (wclass == "compute-intensive" || wclass == "concurrent-gfx") && !hasVmNest) {
+        chosen = "go";
+        reason = "speed profile on compute-intensive workload -> native Go machine code";
+        optTier = "aggressive-speed";
+        recs.push("Use `cryoc <file> --backend go --profile speed` for compiled machine code.");
+    } else {
+        if (wclass == "trivial") {
+            optTier = "fast-trivial";
+            reason = "trivial script (" + to_string(ntok) + " tokens, 0 loops/fns) -> fast Pyro VM path";
+        } else if (prof == "size" || prof == "portable") {
+            optTier = "compact-bytecode";
+            reason = prof + " profile -> compact portable .pyro bytecode";
+        } else if (prof == "strict" || sandbox) {
+            optTier = "strict-sandbox";
+            reason = "strict security profile -> Pyro VM capability + watchdog sandbox";
+        }
+        if (wclass == "compute-intensive" && prof == "balanced") {
+            recs.push("Nested loops/recursion detected; use `--profile speed` or `--backend go` for native CPU loops.");
+        }
+        if (hasPyroaAi) {
+            recs.push("Dual output active: builds BOTH `<stem>.pyro` and companion `<stem>.pyroa`.");
+        }
+    }
+
+    string secMode = (sandbox || prof == "strict") ? "sandbox-enforced" : "standard-safe";
+    return {
+        "path": path,
+        "profile": prof,
+        "chosen_route": chosen,
+        "workload_class": wclass,
+        "reason": reason,
+        "tokens": ntok,
+        "funcs": funcs,
+        "loops": loops,
+        "max_loop_depth": maxLoopDepth,
+        "branches": branches,
+        "recursive_fns": recFns,
+        "capabilities": caps,
+        "dual_pyroa": hasPyroaAi && chosen == "pyro-native",
+        "opt_tier": optTier,
+        "security_mode": secMode,
+        "recommendations": recs
+    };
+}
+
+fn planPrint(map<string, any> p, bool asJson) -> void ={
+    if (asJson) {
+        print(json_encode(p));
+        return;
+    }
+    print("=== BURNOUT DETERMINISTIC COMPILATION PLAN (" + to_string(p["path"]) + ") ===");
+    print("  decision     : route=" + to_string(p["chosen_route"])
+        + "  profile=" + to_string(p["profile"])
+        + "  workload=" + to_string(p["workload_class"]));
+    print("  reason       : " + to_string(p["reason"]));
+    print("  metrics      : tokens=" + to_string(p["tokens"])
+        + "  funcs=" + to_string(p["funcs"])
+        + "  loops=" + to_string(p["loops"])
+        + " (max_depth=" + to_string(p["max_loop_depth"]) + ")"
+        + "  branches=" + to_string(p["branches"]));
+    string[] caps = p["capabilities"];
+    print("  capabilities : " + (len(caps) > 0 ? join(caps, ", ") : "core-only"));
+    print("  opt / cache  : tier=" + to_string(p["opt_tier"]) + "  security=" + to_string(p["security_mode"]));
+    print("  dual .pyroa  : " + (p["dual_pyroa"] == true ? "YES (emits .pyro + .pyroa)" : "no"));
+    string[] recs = p["recommendations"];
+    if (len(recs) > 0) {
+        print("  advice       :");
+        int i = 0;
+        while (i < len(recs)) {
+            print("    -> " + recs[i]);
+            i = i + 1;
+        }
+    }
+}
+
+fn planHandleCli(string[] a) -> void ={
+    if (len(a) < 2) {
+        throw("usage: burnout plan <file> [--profile balanced|speed|size|portable|strict] [--sandbox] [--json]");
+    }
+    string path = a[1];
+    if (!file_exists(path)) {
+        throw("[burnout plan] file not found: " + path);
+    }
+    string prof = "balanced";
+    bool sb = false;
+    bool asJson = false;
+    int i = 2;
+    while (i < len(a)) {
+        if (a[i] == "--profile" && i + 1 < len(a)) {
+            prof = a[i + 1];
+            i = i + 2;
+        } else if (starts_with(a[i], "--profile=")) {
+            prof = substr(a[i], 10, len(a[i]) - 10);
+            i = i + 1;
+        } else if (a[i] == "--sandbox") {
+            sb = true;
+            i = i + 1;
+        } else if (a[i] == "--json") {
+            asJson = true;
+            i = i + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    string raw = read_file(path);
+    map<string, any> plan = planBuildDecision(path, raw, prof, sb);
+    planPrint(plan, asJson);
+}

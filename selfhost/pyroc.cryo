@@ -25,6 +25,7 @@ import "codegen.cryo"
 import "burnout_diag.cryo"
 import "burnout_univ.cryo"
 import "burnout_pyroa.cryo"
+import "burnout_plan.cryo"
 
 // ── Path helpers (pure Cryo, '/' normalised) ─────────────────
 
@@ -711,8 +712,9 @@ fn printUsage() -> void ={
     print("");
     print("Core Commands (Cryo native + universal multi-language):");
     print("  burnout run <file> [--sandbox] [args...]      Compile & run (use --sandbox for untrusted code)");
-    print("  burnout build <file> [-o out] [--no-cache] [--time] [--emit-pyroa]");
+    print("  burnout build <file> [-o out] [--no-cache] [--time] [--emit-pyroa] [--plan] [--profile P]");
     print("                                                Build (.cryo->.pyro[+.pyroa], .md->.pyroa, or universal)");
+    print("  burnout plan <file> [--profile P] [--json]    Deterministic compilation planner & workload analysis");
     print("  burnout bundle <file.cryo|.pyro> [-o out.exe] Emit standalone native executable");
     print("  burnout check <file> [--json]                 Smart diagnostics with caret + suggestions");
     print("  burnout analyze <file.cryo> [--json]          Performance, quality & security advisor");
@@ -749,18 +751,23 @@ fn compileCryoCached(string inPath, string outPath, bool useCache, bool showTime
     int t0 = monotonic_us();
     string src = loadResolvedSource(inPath);
     int tRes = monotonic_us();
-    string cdir = burnoutCacheDir(cfg);
-    string key = sha256("burnout-" + burnoutVersionStr() + "|" + src);
-    string cachedPyro = joinPath(cdir, key + ".pyro");
+    string cdir = "";
+    string cachedPyro = "";
 
-    if (useCache && file_exists(cachedPyro)) {
-        int[] cb = read_bytes(cachedPyro);
-        if (len(cb) > 0 && write_bytes(outPath, cb)) {
-            if (showTime) {
-                int tot = monotonic_us() - t0;
-                print("[burnout timing] cache=HIT resolve=" + to_string(tRes - t0) + "us total=" + to_string(tot) + "us");
+    // Phase 25: skip SHA-256 hashing & cache lookup completely when --no-cache
+    if (useCache) {
+        cdir = burnoutCacheDir(cfg);
+        string key = sha256("burnout-" + burnoutVersionStr() + "|" + src);
+        cachedPyro = joinPath(cdir, key + ".pyro");
+        if (file_exists(cachedPyro)) {
+            int[] cb = read_bytes(cachedPyro);
+            if (len(cb) > 0 && write_bytes(outPath, cb)) {
+                if (showTime) {
+                    int tot = monotonic_us() - t0;
+                    print("[burnout timing] cache=HIT resolve=" + to_string(tRes - t0) + "us total=" + to_string(tot) + "us");
+                }
+                return true;
             }
-            return true;
         }
     }
 
@@ -820,6 +827,7 @@ fn mainCli() -> void ={
     if (cmd == "portable") { univMakePortable(a); return; }
     if (cmd == "clean")    { univCleanCache(cfg); return; }
     if (cmd == "pyroa")    { pyroaHandleCli(a); return; }
+    if (cmd == "plan")     { planHandleCli(a); return; }
     if (cmd == "explain")  {
         if (len(a) < 2) { throw("usage: burnout explain <CODE>"); }
         diagExplainCode(a[1]);
@@ -925,12 +933,14 @@ fn mainCli() -> void ={
     }
 
     if (cmd == "build") {
-        if (len(a) < 2) { throw("usage: burnout build <file> [-o out] [--no-cache] [--time] [--emit-pyroa]"); }
+        if (len(a) < 2) { throw("usage: burnout build <file> [-o out] [--no-cache] [--time] [--emit-pyroa] [--plan] [--profile P]"); }
         string inPath = a[1];
         string outPath = "";
         bool useCache = true;
         bool showTime = false;
         bool emitPyroa = false;
+        bool showPlan = false;
+        string prof = "balanced";
         int i = 2;
         while (i < len(a)) {
             if (a[i] == "-o" && i + 1 < len(a)) {
@@ -945,6 +955,15 @@ fn mainCli() -> void ={
             } else if (a[i] == "--emit-pyroa") {
                 emitPyroa = true;
                 i = i + 1;
+            } else if (a[i] == "--plan") {
+                showPlan = true;
+                i = i + 1;
+            } else if (a[i] == "--profile" && i + 1 < len(a)) {
+                prof = a[i + 1];
+                i = i + 2;
+            } else if (starts_with(a[i], "--profile=")) {
+                prof = substr(a[i], 10, len(a[i]) - 10);
+                i = i + 1;
             } else {
                 i = i + 1;
             }
@@ -952,22 +971,28 @@ fn mainCli() -> void ={
         // Route A: Markdown (.md) -> .pyroa directly
         if (ends_with(lower(inPath), ".md")) {
             if (!file_exists(inPath)) { throw("[burnout] file not found: " + inPath); }
+            string mdRaw = read_file(inPath);
+            if (showPlan) { planPrint(planBuildDecision(inPath, mdRaw, prof, false), false); }
             if (outPath == "") { outPath = stripExt(stripExt(inPath, ".md"), ".MD") + ".pyroa"; }
-            if (!pyroaCompileMarkdown(read_file(inPath), inPath, outPath)) {
+            if (!pyroaCompileMarkdown(mdRaw, inPath, outPath)) {
                 throw("[burnout] failed to emit " + outPath);
             }
             return;
         }
         string lg = univDetectLang(inPath);
         if (lg != "cryo") {
+            if (showPlan && file_exists(inPath)) { planPrint(planBuildDecision(inPath, "", prof, false), false); }
             univExecUniversal(lg, "build", inPath, outPath, [], cfg, showTime);
             return;
+        }
+        string rawSrc = file_exists(inPath) ? read_file(inPath) : "";
+        if (showPlan && rawSrc != "") {
+            planPrint(planBuildDecision(inPath, rawSrc, prof, false), false);
         }
         if (outPath == "") { outPath = stripExt(inPath, ".cryo") + ".pyro"; }
         bool hit = compileCryoCached(inPath, outPath, useCache, showTime, cfg);
         print("[cryoc_native] built -> " + outPath + (hit ? " (cached)" : ""));
         // Route B: Dual output (.pyro + companion .pyroa) when AI instructions/tools are present
-        string rawSrc = read_file(inPath);
         if (emitPyroa || pyroaHasCryoAI(rawSrc)) {
             string pyroaPath = stripExt(outPath, ".pyro") + ".pyroa";
             pyroaCompileCryo(rawSrc, inPath, outPath, pyroaPath);

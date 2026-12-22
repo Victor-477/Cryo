@@ -28,40 +28,75 @@ _CALL_TAG = {
     'input': 'input',
     'sqrt': 'mathfn', 'pow': 'mathfn', 'abs': 'mathfn', 'min': 'mathfn',
     'max': 'mathfn', 'floor': 'mathfn', 'ceil': 'mathfn', 'round': 'mathfn',
+    'sin': 'mathfn', 'cos': 'mathfn', 'tan': 'mathfn', 'atan2': 'mathfn',
+    'exp': 'mathfn', 'log': 'mathfn', 'clamp': 'mathfn', 'sign': 'mathfn',
+    'gcd': 'mathfn', 'hypot': 'mathfn',
     'json_encode': 'json', 'json_decode': 'json',
     'upper': 'strfn', 'lower': 'strfn', 'trim': 'strfn', 'contains': 'strfn',
     'find': 'strfn', 'replace': 'strfn', 'substr': 'strfn', 'split': 'strfn',
-    'join': 'strfn',
+    'join': 'strfn', 'starts_with': 'strfn', 'ends_with': 'strfn',
+    'repeat': 'strfn', 'pad_start': 'strfn', 'pad_end': 'strfn',
+    'byte_len': 'strfn', 'url_encode': 'strfn', 'url_decode': 'strfn',
     'http_get': 'http', 'http_post': 'http', 'sleep': 'http',
-    'llm': 'llm', 'agent': 'llm', 'tools': 'llm', 'tools_json': 'llm',
-    'tool_get': 'llm', 'schema_of': 'llm', 'skills': 'llm', 'skill_get': 'llm',
-    'skill_has': 'llm', 'skills_json': 'llm',
+    'http_serve': 'http_server', 'http_listen': 'http_server',
+    'http_accept': 'http_server', 'http_respond': 'http_server',
+    'llm': 'llm', 'llm_try': 'llm', 'agent': 'llm', 'tools': 'llm',
+    'tools_json': 'llm', 'tool_get': 'llm', 'schema_of': 'llm',
+    'skills': 'llm', 'skill_get': 'llm', 'skill_has': 'llm', 'skills_json': 'llm',
     'remove': 'mapremove',
     'pyro_exec': 'machine', 'pyro_env': 'machine', 'pyro_args': 'machine',
     'pyro_time': 'machine', 'pyro_read': 'machine', 'pyro_write': 'machine',
     'pyro_write_file': 'machine', 'pyro_open': 'machine', 'pyro_exit': 'machine',
+    # Phase 16 — crypto & fs
+    'sha256': 'crypto', 'hmac_sha256': 'crypto', 'random_token': 'crypto',
+    'append_file': 'fs', 'read_file': 'fs', 'write_file': 'fs',
+    'write_file_atomic': 'fs', 'read_bytes': 'fs', 'write_bytes': 'fs',
+    'file_exists': 'fs', 'is_dir': 'fs', 'list_dir': 'fs', 'make_dir': 'fs',
+    'delete_file': 'fs', 'file_size': 'fs', 'self_exe': 'fs',
+    # Phase 17/18 — nested Pyro VM & polyglot
+    'run_pyro': 'vm_nest', 'pyro_run_capture': 'vm_nest', 'pyro_call': 'vm_nest',
+    'polyglot_exec': 'polyglot',
+    # Phase 19 — real OS multi-threading
+    'thread_spawn': 'threads', 'thread_join': 'threads', 'thread_join_all': 'threads',
+    'chan_new': 'threads', 'chan_send': 'threads', 'chan_recv': 'threads',
+    'chan_try_recv': 'threads', 'chan_close': 'threads',
+    'mutex_new': 'threads', 'mutex_lock': 'threads', 'mutex_unlock': 'threads',
+    'with_lock': 'threads',
+    'atomic_new': 'threads', 'atomic_load': 'threads', 'atomic_store': 'threads',
+    'atomic_add': 'threads', 'atomic_cas': 'threads',
+    # Phase 21 — zero-copy buffers & native surfaces
+    'fbuf_new': 'gfx', 'fbuf_get': 'gfx', 'fbuf_set': 'gfx', 'fbuf_len': 'gfx', 'fbuf_free': 'gfx',
+    'surf_new': 'gfx', 'surf_clear': 'gfx', 'surf_set': 'gfx', 'surf_get': 'gfx',
+    'surf_rect': 'gfx', 'surf_line': 'gfx', 'surf_circle': 'gfx', 'surf_tri': 'gfx',
+    'surf_blit': 'gfx', 'surf_save_bmp': 'gfx', 'surf_free': 'gfx',
+    'monotonic_us': 'mathfn', 'monotonic_ms': 'mathfn', 'now_ms': 'mathfn',
 }
 
 # backend -> set of supported capability tags
 _SUPPORTS = {
     'asm':  set(),
+    'wasm': set(),
+    'st':   {'float', 'struct', 'enum'},
     'pyro': {'float', 'string', 'array', 'map', 'struct', 'enum',
              'convfn', 'mathfn', 'mapremove', 'strfn', 'trycatch',
-             'optional', 'cast', 'input', 'json', 'http',
-             'concurrency'},   # 12.5 — the VM has its own scheduler
+             'optional', 'cast', 'input', 'json', 'http', 'http_server',
+             'concurrency', 'crypto', 'fs', 'vm_nest', 'polyglot',
+             'threads', 'gfx'},
     'c':    {'float', 'string', 'array', 'struct', 'enum', 'trycatch', 'mathfn'},
     'node': {'float', 'string', 'array', 'map', 'struct', 'enum', 'optional',
              'json', 'cast', 'trycatch', 'convfn', 'mathfn', 'mapremove', 'strfn',
-             'firstclassfn'},
+             'firstclassfn', 'crypto', 'fs', 'polyglot', 'gfx'},
     'python': {'float', 'string', 'array', 'map', 'struct', 'enum', 'optional',
                'json', 'cast', 'trycatch', 'convfn', 'mathfn', 'mapremove', 'strfn',
-               'input', 'http', 'firstclassfn'},
+               'input', 'http', 'firstclassfn', 'crypto', 'fs', 'polyglot', 'gfx'},
     'go':   {'float', 'string', 'array', 'map', 'struct', 'enum', 'optional',
              'json', 'cast', 'trycatch', 'convfn', 'mathfn', 'mapremove', 'strfn',
-             'concurrency', 'llm', 'http', 'machine', 'input', 'firstclassfn'},
+             'concurrency', 'llm', 'http', 'http_server', 'machine', 'input',
+             'firstclassfn', 'crypto', 'fs', 'polyglot', 'threads', 'gfx'},
     'llm':  {'float', 'string', 'array', 'map', 'struct', 'enum', 'optional',
              'json', 'cast', 'trycatch', 'convfn', 'mathfn', 'mapremove', 'strfn',
-             'concurrency', 'llm', 'http', 'machine', 'input', 'firstclassfn'},
+             'concurrency', 'llm', 'http', 'http_server', 'machine', 'input',
+             'firstclassfn', 'crypto', 'fs', 'polyglot', 'threads', 'gfx'},
     # .NET brings containers, optionals and exceptions with it, so the C#
     # backend starts where the C one needed a hand-written runtime to get. What
     # it does NOT have is the Pyro layer (llm/http/machine) or first-class
@@ -152,8 +187,9 @@ def analyze(program) -> Tuple[Set[str], Set[str]]:
         elif isinstance(n, ForeignBlock):
             foreign.add(n.lang.strip().lower())
         elif isinstance(n, FunctionDecl):
-            if n.is_tool:
-                tags.add('llm')
+            # Note: `tool fn` compiles cleanly on `pyro` (emitting dual .pyro+.pyroa)
+            # as well as `go`; only actual LLM runtime calls (`llm`, `agent`, `skill`)
+            # force the `llm` capability tag.
             tags |= _type_tags(n.return_type)
             for p in n.params:
                 tags |= _type_tags(p[0])
@@ -178,9 +214,9 @@ def analyze(program) -> Tuple[Set[str], Set[str]]:
     return tags, foreign
 
 
-_ADVANCED = {'concurrency', 'llm', 'http', 'machine', 'optional', 'json',
+_ADVANCED = {'concurrency', 'llm', 'http', 'http_server', 'machine', 'optional', 'json',
              'cast', 'enum', 'trycatch', 'convfn', 'mathfn', 'mapremove', 'input',
-             'firstclassfn'}
+             'firstclassfn', 'threads', 'gfx', 'crypto', 'vm_nest', 'polyglot'}
 
 
 def _reason(backend: str, tags: Set[str], foreign: Set[str]) -> str:
