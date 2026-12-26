@@ -368,6 +368,22 @@ class Parser:
             )
         return self._advance()
 
+    def _close_angle(self):
+        """The `>` that closes a type's argument list.
+
+        In `map<string,map<string,int>>` the lexer reads the end as one `>>`
+        shift. Inside a type that can only be two closings, so it is split: one
+        is consumed here and the other is left for the enclosing type. The
+        list is replaced, not edited, so that a speculative parse which guessed
+        wrong (`a < b >> c`) can put the original back.
+        """
+        tok = self._cur()
+        if tok.type == TokenType.SHR:
+            one = Token(TokenType.GT, '>', tok.line, tok.col)
+            two = Token(TokenType.GT, '>', tok.line, tok.col + 1)
+            self.tokens = self.tokens[:self.pos] + [one, two] + self.tokens[self.pos + 1:]
+        return self._expect(TokenType.GT)
+
     def _match(self, *types):
         return self._cur().type in types
 
@@ -383,14 +399,14 @@ class Parser:
             k = self._parse_type()
             self._expect(TokenType.COMMA)
             v = self._parse_type()
-            self._expect(TokenType.GT)
+            self._close_angle()
             base = f"map<{k},{v}>"
         # future<T>
         elif self._match(TokenType.FUTURE):
             self._advance()
             self._expect(TokenType.LT)
             t = self._parse_type()
-            self._expect(TokenType.GT)
+            self._close_angle()
             base = f"future<{t}>"
         # function type: fn(T1, T2, ...) -> R   (R optional -> void)
         elif self._match(TokenType.FN):
@@ -430,11 +446,11 @@ class Parser:
             if self._match(TokenType.LT):
                 self._advance()
                 targs = []
-                while not self._match(TokenType.GT, TokenType.EOF):
+                while not self._match(TokenType.GT, TokenType.SHR, TokenType.EOF):
                     targs.append(self._parse_type())
                     if self._match(TokenType.COMMA):
                         self._advance()
-                self._expect(TokenType.GT)
+                self._close_angle()
                 base = f"{base}<{','.join(targs)}>"
         # array suffix [] (applies to any base: primitive, map, future)
         while self._match(TokenType.LBRACKET) and self._peek().type == TokenType.RBRACKET:
@@ -2875,7 +2891,7 @@ class Parser:
         return tok.type in self._EXPR_START
 
     def _is_generic_var_decl_ahead(self):
-        saved = self.pos
+        saved, tokens = self.pos, self.tokens
         try:
             if self._cur().type != TokenType.IDENT:
                 return False
@@ -2899,10 +2915,10 @@ class Parser:
         except Exception:
             return False
         finally:
-            self.pos = saved
+            self.pos, self.tokens = saved, tokens
 
     def _type_args_ahead(self):
-        saved = self.pos
+        saved, tokens = self.pos, self.tokens
         try:
             if not self._match(TokenType.LT):
                 return False
@@ -2918,7 +2934,7 @@ class Parser:
         except Exception:
             return False
         finally:
-            self.pos = saved
+            self.pos, self.tokens = saved, tokens
 
     def _primary(self):
         tok = self._cur()
