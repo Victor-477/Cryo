@@ -1,0 +1,254 @@
+// ============================================================
+//  Cryo Standard Library — SaaS Security, Auth & Multi-Tenancy
+//
+//  Production primitives built over Cryo's native crypto (69-71, 120-125):
+//    - PBKDF2-SHA256 salted password hashing + constant-time verify
+//    - RFC 7519 HS256 JWT sign & verify (expiry + tamper checks)
+//    - Scoped API key generation (returns raw key once + SHA-256 hash)
+//    - Stripe/GitHub-style signed webhooks with timestamp replay guard
+//    - Per-tenant / per-key Token-Bucket rate limiter
+//    - Tenant-isolated AES-256-GCM PII & Secrets Vault (AAD-bound)
+//    - Role-Based Access Control (RBAC) & SaaS plan quota checks
+//
+//  Usage:
+//      import "@std/saas.cryo"
+// ============================================================
+
+// ── 1. Salted Password Hashing (PBKDF2-HMAC-SHA256) ──────────
+
+/// Hashes a password with a fresh 16-byte CSPRNG salt using PBKDF2-SHA256.
+/// Format: "pbkdf2_sha256$<iterations>$<salt_hex>$<dk_hex>"
+pub fn password_hash(string password, int iterations) -> string ={
+    int iters = iterations < 1000 ? 1000 : iterations;
+    string salt = random_token(16);
+    string dk = pbkdf2_sha256(password, salt, iters, 32);
+    return "pbkdf2_sha256$" + to_string(iters) + "$" + salt + "$" + dk;
+}
+
+/// Verifies a password against a stored PBKDF2-SHA256 hash in constant time.
+pub fn password_verify(string password, string stored) -> bool ={
+    string[] parts = split(stored, "$");
+    if (len(parts) != 4 || parts[0] != "pbkdf2_sha256") { return false; }
+    int iters = to_int(parts[1]);
+    if (iters < 1 || iters > 1000000) { return false; }
+    string salt = parts[2];
+    string expected = parts[3];
+    string actual = pbkdf2_sha256(password, salt, iters, 32);
+    return constant_time_eq(actual, expected);
+}
+
+// ── 2. JWT HS256 (RFC 7519) ──────────────────────────────────
+
+pub struct JwtHeader {
+    string alg;
+    string typ;
+}
+
+pub struct JwtClaims {
+    string sub;
+    string tenant;
+    string role;
+    int iat;
+    int exp;
+}
+
+/// Signs a JWT (HS256) with `sub`, `tenant`, `role`, `iat`, and `exp` claims.
+pub fn jwt_sign(string subject, string tenant_id, string role, string secret, int now_ms_val, int ttl_ms) -> string ={
+    JwtHeader hdr = JwtHeader { alg: "HS256", typ: "JWT" };
+    JwtClaims pay = JwtClaims {
+        sub: subject,
+        tenant: tenant_id,
+        role: role,
+        iat: now_ms_val,
+        exp: now_ms_val + ttl_ms
+    };
+    string h64 = base64url_encode(json_encode(hdr));
+    string p64 = base64url_encode(json_encode(pay));
+    string signing_input = h64 + "." + p64;
+    string sig = base64url_encode(hmac_sha256(secret, signing_input));
+    return signing_input + "." + sig;
+}
+
+/// Verifies an HS256 JWT signature, algorithm header, and expiration timestamp.
+/// Returns `{ "ok": bool, "sub": string, "tenant": string, "role": string, "error": string }`.
+pub fn jwt_verify(string token, string secret, int now_ms_val) -> map<string, any> ={
+    string[] parts = split(token, ".");
+    if (len(parts) != 3) {
+        return { "ok": false, "sub": "", "tenant": "", "role": "", "error": "malformed token" };
+    }
+    string signing_input = parts[0] + "." + parts[1];
+    string expected_sig = base64url_encode(hmac_sha256(secret, signing_input));
+    if (!constant_time_eq(parts[2], expected_sig)) {
+        return { "ok": false, "sub": "", "tenant": "", "role": "", "error": "invalid signature" };
+    }
+    map<string, any> out = { "ok": false, "sub": "", "tenant": "", "role": "", "error": "decode error" };
+    try {
+        string hdr_raw = base64url_decode(parts[0]);
+        JwtHeader hdr = json_decode(hdr_raw) as JwtHeader;
+        if (hdr.alg != "HS256") {
+            out = { "ok": false, "sub": "", "tenant": "", "role": "", "error": "unsupported alg" };
+        } else {
+            string pay_raw = base64url_decode(parts[1]);
+            JwtClaims pay = json_decode(pay_raw) as JwtClaims;
+            if (now_ms_val >= pay.exp) {
+                out = { "ok": false, "sub": "", "tenant": "", "role": "", "error": "token expired" };
+            } else {
+                out = {
+                    "ok": true,
+                    "sub": pay.sub,
+                    "tenant": pay.tenant,
+                    "role": pay.role,
+                    "exp": pay.exp,
+                    "error": ""
+                };
+            }
+        }
+    } catch (string e) {
+        out = { "ok": false, "sub": "", "tenant": "", "role": "", "error": "decode error: " + e };
+    }
+    return out;
+}
+
+// ── 3. Scoped API Keys & RBAC ────────────────────────────────
+
+/// Generates a prefixed API key (returned once to user) + its SHA-256 hash (for DB storage).
+pub fn apikey_generate(string prefix) -> map<string, string> ={
+    string raw = prefix + "_" + random_token(24);
+    string key_hash = sha256(raw);
+    string hint = substr(raw, 0, len(prefix) + 5) + "..." + substr(raw, len(raw) - 4, 4);
+    return { "raw_key": raw, "key_hash": key_hash, "hint": hint };
+}
+
+/// Verifies a presented API key against its stored SHA-256 digest in constant time.
+pub fn apikey_verify(string raw_key, string stored_hash) -> bool ={
+    if (len(raw_key) < 16 || len(stored_hash) != 64) { return false; }
+    return constant_time_eq(sha256(raw_key), stored_hash);
+}
+
+/// Deterministic Role-Based Access Control matrix for multi-tenant SaaS.
+pub fn rbac_allows(string role, string permission) -> bool ={
+    if (role == "owner") { return true; }
+    if (role == "admin") {
+        return permission != "tenant.delete";
+    }
+    if (role == "billing") {
+        return permission == "billing.read" || permission == "billing.charge"
+            || permission == "ledger.read" || permission == "webhook.read";
+    }
+    if (role == "developer") {
+        return permission == "api.call" || permission == "apikey.create"
+            || permission == "webhook.read" || permission == "ledger.read";
+    }
+    if (role == "viewer") {
+        return permission == "billing.read" || permission == "ledger.read" || permission == "webhook.read";
+    }
+    return false;
+}
+
+// ── 4. Signed Webhooks with Replay Protection ────────────────
+
+/// Signs a webhook body using Stripe/GitHub-style `"t=<ts>,v1=<hmac_sha256>"`.
+pub fn webhook_sign(string payload, string secret, int ts_ms) -> string ={
+    string signed_payload = to_string(ts_ms) + "." + payload;
+    string sig = hmac_sha256(secret, signed_payload);
+    return "t=" + to_string(ts_ms) + ",v1=" + sig;
+}
+
+/// Verifies a webhook signature header and rejects replayed/stale timestamps outside `max_skew_ms`.
+pub fn webhook_verify(string payload, string sig_header, string secret, int now_ms_val, int max_skew_ms) -> map<string, any> ={
+    string[] parts = split(sig_header, ",");
+    int ts = 0 - 1;
+    string sig = "";
+    int i = 0;
+    while (i < len(parts)) {
+        string kv = trim(parts[i]);
+        if (starts_with(kv, "t=")) { ts = to_int(substr(kv, 2, len(kv) - 2)); }
+        else if (starts_with(kv, "v1=")) { sig = substr(kv, 3, len(kv) - 3); }
+        i = i + 1;
+    }
+    if (ts < 0 || len(sig) != 64) {
+        return { "ok": false, "error": "invalid signature header" };
+    }
+    int skew = now_ms_val - ts;
+    if (skew < 0) { skew = 0 - skew; }
+    if (skew > max_skew_ms) {
+        return { "ok": false, "error": "timestamp outside replay window" };
+    }
+    string expected = hmac_sha256(secret, to_string(ts) + "." + payload);
+    if (!constant_time_eq(sig, expected)) {
+        return { "ok": false, "error": "signature mismatch" };
+    }
+    return { "ok": true, "ts_ms": ts, "error": "" };
+}
+
+// ── 5. Token-Bucket Rate Limiter (Scaled x1000 integer math) ─
+
+/// Creates a deterministic token-bucket rate limiter (no floating-point drift).
+pub fn ratelimit_new(int capacity, int refill_per_sec, int now_ms_val) -> map<string, int> ={
+    return {
+        "cap_milli": capacity * 1000,
+        "tokens_milli": capacity * 1000,
+        "refill_per_sec": refill_per_sec,
+        "last_ms": now_ms_val
+    };
+}
+
+/// Attempts to consume `cost` tokens at `now_ms_val`. Mutates `bucket` in-place; returns true if allowed.
+pub fn ratelimit_allow(map<string, int> bucket, int cost, int now_ms_val) -> bool ={
+    int last = bucket["last_ms"];
+    int elapsed = now_ms_val > last ? (now_ms_val - last) : 0;
+    int added = elapsed * bucket["refill_per_sec"];
+    int cur = bucket["tokens_milli"] + added;
+    int cap = bucket["cap_milli"];
+    if (cur > cap) { cur = cap; }
+    int need = cost * 1000;
+    if (cur < need) {
+        bucket["tokens_milli"] = cur;
+        bucket["last_ms"] = now_ms_val;
+        return false;
+    }
+    bucket["tokens_milli"] = cur - need;
+    bucket["last_ms"] = now_ms_val;
+    return true;
+}
+
+// ── 6. Tenant-Isolated AES-256-GCM PII & Secrets Vault ───────
+
+/// Encrypts a secret/PII string binding `tenant_id` + `purpose` as GCM AAD.
+/// Ciphertext sealed for Tenant A can NEVER be decrypted under Tenant B.
+pub fn vault_seal(string master_key_hex, string tenant_id, string purpose, string plaintext) -> string ={
+    string aad = "cryo-vault-v1|tenant=" + tenant_id + "|purpose=" + purpose;
+    return aes_gcm_encrypt(master_key_hex, plaintext, aad);
+}
+
+/// Decrypts a tenant-bound vault blob; throws on key, ciphertext, or tenant AAD mismatch.
+pub fn vault_open(string master_key_hex, string tenant_id, string purpose, string sealed) -> string ={
+    string aad = "cryo-vault-v1|tenant=" + tenant_id + "|purpose=" + purpose;
+    return aes_gcm_decrypt(master_key_hex, sealed, aad);
+}
+
+// ── 7. Multi-Tenant SaaS Plan Quotas ─────────────────────────
+
+/// Returns monthly API request quota for a SaaS subscription tier.
+pub fn saas_plan_limit(string plan, string metric) -> int ={
+    if (metric == "api_calls") {
+        if (plan == "free")       { return 1000; }
+        if (plan == "starter")    { return 50000; }
+        if (plan == "pro")        { return 500000; }
+        if (plan == "enterprise") { return 10000000; }
+    }
+    if (metric == "seats") {
+        if (plan == "free")       { return 2; }
+        if (plan == "starter")    { return 10; }
+        if (plan == "pro")        { return 50; }
+        if (plan == "enterprise") { return 1000; }
+    }
+    return 0;
+}
+
+/// Returns true iff adding `delta` stays within the tenant's plan quota.
+pub fn saas_check_quota(string plan, string metric, int used, int delta) -> bool ={
+    if (delta < 0) { return false; }
+    int lim = saas_plan_limit(plan, metric);
+    return used + delta <= lim;
+}

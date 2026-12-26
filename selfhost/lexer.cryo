@@ -120,6 +120,7 @@ fn tokenize(string src) -> void ={
 fn lex(string src, string[] tt, string[] tv) -> void ={
     int n = len(src);
     int i = 0;
+    int angle = 0;
     while (i < n) {
         string c = src[i];
 
@@ -250,6 +251,16 @@ fn lex(string src, string[] tt, string[] tv) -> void ={
         if (c == "." && d == "." && e == "=") { pushTok(tt, tv, "RANGE_INCL", "..="); i = i + 3; continue; }
         if (c == "?" && d == "?" && e == "=") { pushTok(tt, tv, "NULL_COAL_ASSIGN", "??="); i = i + 3; continue; }
         if (c == "<" && d == "<" && e == "=") { pushTok(tt, tv, "SHL_ASSIGN", "<<="); i = i + 3; continue; }
+        // Open angle brackets of a TYPE, counted from the `map`/`future` that
+        // starts one. The end of `map<string,map<string,int>>` is two closings,
+        // not a shift; nothing else can open a `<` right after those words.
+        if (c == "<" && len(tt) > 0 && (angle > 0 || tt[len(tt) - 1] == "MAP" || tt[len(tt) - 1] == "FUTURE")) {
+            angle = angle + 1; pushTok(tt, tv, "LT", "<"); i = i + 1; continue;
+        }
+        if (c == ">" && angle > 0) {
+            angle = angle - 1; pushTok(tt, tv, "GT", ">"); i = i + 1; continue;
+        }
+        if (c == ";" || c == "{") { angle = 0; }
         if (c == ">" && d == ">" && e == "=") { pushTok(tt, tv, "SHR_ASSIGN", ">>="); i = i + 3; continue; }
 
         // two-character operators

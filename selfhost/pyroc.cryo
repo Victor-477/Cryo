@@ -208,6 +208,7 @@ fn bundleExecutable(string pyroPath, string outExe) -> bool ={
     out.push(66); out.push(78); out.push(68); out.push(49);
     bool ok = write_bytes(outExe, out);
     if (ok) {
+        univMarkExecutable(outExe);
         print("[cryoc_native] bundled standalone executable -> " + outExe + " (" + to_string(len(out)) + " bytes)");
     } else {
         print("[cryoc_native] error: could not write " + outExe);

@@ -1,0 +1,103 @@
+// ============================================================
+//  Cryo Standard Library — Tables (`@std/table.cryo`)
+//
+//  Aligned text tables for a terminal, and Markdown tables. A
+//  column whose cells are all numbers is aligned to the right.
+//
+//  Usage:
+//      import "@std/table.cryo"
+//      print(table_text(["item", "qtd"], [["parafuso", "40"], ["porca", "7"]]));
+//
+//      item      qtd
+//      --------  ---
+//      parafuso   40
+//      porca       7
+// ============================================================
+
+// "12", "-3.5", "1.234,56" and "15%" read as numbers; "" and "-" are neutral.
+fn _tbl_numeric(string s) -> bool ={
+    string t = strip_suffix(strip_prefix(trim(s), "-"), "%");
+    if (t == "") { return true; }
+    bool digit = false;
+    for (string c in chars(t)) {
+        if (c >= "0" && c <= "9") { digit = true; }
+        else if (c != "." && c != ",") { return false; }
+    }
+    return digit;
+}
+
+fn _tbl_check(string[] headers, string[][] rows) ={
+    if (len(headers) == 0) { throw("[table] at least one column is needed"); }
+    for (int i = 0; i < len(rows); i++) {
+        if (len(rows[i]) != len(headers)) {
+            throw("[table] row " + to_string(i + 1) + " has " + to_string(len(rows[i]))
+                  + " cell(s), the header has " + to_string(len(headers)));
+        }
+    }
+}
+
+fn _tbl_right(string[][] rows, int col) -> bool ={
+    bool any_value = false;
+    for (string[] r in rows) {
+        if (!_tbl_numeric(r[col])) { return false; }
+        if (trim(r[col]) != "") { any_value = true; }
+    }
+    return any_value;
+}
+
+// one line per cell: a line break inside a cell would break the grid
+fn _tbl_flat(string s) -> string ={
+    return replace(replace(s, "\r", ""), "\n", " ");
+}
+
+fn _tbl_line(string[] cells, int[] widths, bool[] right) -> string ={
+    string[] out = [];
+    for (int i = 0; i < len(cells); i++) {
+        if (right[i]) { out.push(pad_start(_tbl_flat(cells[i]), widths[i], " ")); }
+        else { out.push(pad_end(_tbl_flat(cells[i]), widths[i], " ")); }
+    }
+    return trim_end(join(out, "  "));
+}
+
+/// The table as text, without a trailing line break.
+pub fn table_text(string[] headers, string[][] rows) -> string ={
+    _tbl_check(headers, rows);
+    int[] widths = [];
+    bool[] right = [];
+    string[] rule = [];
+    for (int c = 0; c < len(headers); c++) {
+        int w = len(_tbl_flat(headers[c]));
+        for (string[] r in rows) {
+            int n = len(_tbl_flat(r[c]));
+            if (n > w) { w = n; }
+        }
+        widths.push(w);
+        right.push(_tbl_right(rows, c));
+        rule.push(repeat("-", w));
+    }
+    string[] out = [];
+    out.push(_tbl_line(headers, widths, right));
+    out.push(join(rule, "  "));
+    for (string[] r in rows) { out.push(_tbl_line(r, widths, right)); }
+    return join(out, "\n");
+}
+
+fn _tbl_md_row(string[] cells) -> string ={
+    string[] out = [];
+    for (string c in cells) { out.push(replace(_tbl_flat(c), "|", "\\|")); }
+    return "| " + join(out, " | ") + " |";
+}
+
+/// The table as GitHub-flavoured Markdown.
+pub fn table_markdown(string[] headers, string[][] rows) -> string ={
+    _tbl_check(headers, rows);
+    string[] rule = [];
+    for (int c = 0; c < len(headers); c++) {
+        if (_tbl_right(rows, c)) { rule.push("---:"); } else { rule.push("---"); }
+    }
+    string[] out = [];
+    out.push(_tbl_md_row(headers));
+    out.push("| " + join(rule, " | ") + " |");
+    for (string[] r in rows) { out.push(_tbl_md_row(r)); }
+    return join(out, "\n");
+}

@@ -88,6 +88,8 @@ fn isBuiltin(string n) -> bool ={
     if (n == "fbuf_new" || n == "fbuf_get" || n == "fbuf_set" || n == "fbuf_len" || n == "fbuf_free") { return true; }
     if (n == "surf_new" || n == "surf_clear" || n == "surf_set" || n == "surf_get" || n == "surf_rect") { return true; }
     if (n == "surf_line" || n == "surf_circle" || n == "surf_tri" || n == "surf_blit" || n == "surf_save_bmp" || n == "surf_free") { return true; }
+    if (n == "sha512" || n == "pbkdf2_sha256" || n == "aes_gcm_encrypt" || n == "aes_gcm_decrypt") { return true; }
+    if (n == "base64url_encode" || n == "base64url_decode") { return true; }
     if (n == "json_encode" || n == "json_decode") { return true; }
     if (n == "http_get" || n == "http_post" || n == "sleep") { return true; }
     if (n == "write_bytes" || n == "read_file" || n == "args" || n == "http_serve") { return true; }

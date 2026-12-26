@@ -1,0 +1,130 @@
+// ============================================================
+//  Cryo Medium App 1 — Multi-Tenant SaaS & Microtransaction Clearinghouse
+//
+//  Demonstrates production cryptography, SaaS auth/tenancy, and
+//  zero-float double-entry microtransactions end-to-end:
+//    - PBKDF2-SHA256 salted password authentication
+//    - HS256 JWT issuance, validation & expiry rejection
+//    - Tenant-isolated AES-256-GCM PII Vault (cross-tenant AAD guard)
+//    - Signed Stripe-style webhook verification + replay rejection
+//    - Token-bucket per-tenant API rate limiter
+//    - Double-entry microtransaction ledger (10^-4 micro-units = $0.0001)
+//    - Idempotent retry safety + conflicting-key rejection
+//    - Marketplace penny-accurate 3-way split & escrow hold/partial capture
+//    - Full SHA-256 hash-chained audit verification
+//
+//  Run:
+//    python Burnout/cryoc.py Cryo/examples/apps/fintech_microtx_saas.cryo --backend pyro --run
+// ============================================================
+import "../../lib/saas.cryo"
+import "../../lib/ledger.cryo"
+
+int NOW = 1760000000000;
+string JWT_SECRET = "cryo-saas-prod-jwt-signing-secret-v1";
+string WEBHOOK_SECRET = "whsec_cryo_live_9f8e7d6c5b4a";
+string MASTER_KEY = sha256("cryo-vault-master-kdf-seed-2026");
+
+print("=== CryoPay Multi-Tenant SaaS & Microtransaction Clearinghouse ===");
+
+// ── 1. Tenant Onboarding: PBKDF2 Password + API Key + JWT + RBAC ──
+string pw_hash = password_hash("S3cure!Merchant#2026", 4000);
+bool pw_ok = password_verify("S3cure!Merchant#2026", pw_hash);
+bool pw_bad = password_verify("WrongPassword", pw_hash);
+print("[auth] pbkdf2_ok=" + to_string(pw_ok) + " wrong_rejected=" + to_string(!pw_bad));
+
+map<string, string> ak = apikey_generate("sk_live");
+bool ak_ok = apikey_verify(ak["raw_key"], ak["key_hash"]);
+bool ak_bad = apikey_verify("sk_live_tampered_key_value", ak["key_hash"]);
+print("[apikey] verified=" + to_string(ak_ok) + " tampered_rejected=" + to_string(!ak_bad));
+
+string jwt = jwt_sign("usr_ana", "tenant_acme", "billing", JWT_SECRET, NOW, 3600000);
+map<string, any> j_ok = jwt_verify(jwt, JWT_SECRET, NOW + 1000);
+map<string, any> j_exp = jwt_verify(jwt, JWT_SECRET, NOW + 7200000);
+print("[jwt] valid=" + to_string(j_ok["ok"]) + " sub=" + to_string(j_ok["sub"])
+    + " role=" + to_string(j_ok["role"]) + " expired_rejected=" + to_string(j_exp["ok"] == false));
+print("[rbac] billing.charge=" + to_string(rbac_allows(to_string(j_ok["role"]), "billing.charge"))
+    + " tenant.delete=" + to_string(rbac_allows(to_string(j_ok["role"]), "tenant.delete")));
+
+// ── 2. Tenant-Isolated AES-256-GCM Vault (AAD prevents cross-tenant replay) ──
+string pii = "{\"tax_id\":\"12.345.678/0001-90\",\"iban\":\"BR1800360305000010009795493P1\"}";
+string sealed = vault_seal(MASTER_KEY, "tenant_acme", "payout_bank", pii);
+string opened = vault_open(MASTER_KEY, "tenant_acme", "payout_bank", sealed);
+bool cross_tenant_blocked = false;
+try {
+    string _stolen = vault_open(MASTER_KEY, "tenant_evil", "payout_bank", sealed);
+} catch (string _e) {
+    cross_tenant_blocked = true;
+}
+print("[vault] roundtrip_ok=" + to_string(opened == pii) + " cross_tenant_blocked=" + to_string(cross_tenant_blocked));
+
+// ── 3. Signed Webhook Verification + Replay Window Protection ──
+string wh_body = "{\"event\":\"topup.succeeded\",\"tenant\":\"tenant_acme\",\"amount_micro\":500000}";
+string wh_hdr = webhook_sign(wh_body, WEBHOOK_SECRET, NOW);
+map<string, any> wh_ok = webhook_verify(wh_body, wh_hdr, WEBHOOK_SECRET, NOW + 5000, 300000);
+map<string, any> wh_old = webhook_verify(wh_body, wh_hdr, WEBHOOK_SECRET, NOW + 600000, 300000);
+print("[webhook] valid=" + to_string(wh_ok["ok"]) + " replay_rejected=" + to_string(wh_old["ok"] == false));
+
+// ── 4. Per-Tenant Token-Bucket Rate Limiter & SaaS Quota ──
+map<string, int> bucket = ratelimit_new(3, 1, NOW);
+int allowed = 0;
+int i = 0;
+while (i < 5) {
+    if (ratelimit_allow(bucket, 1, NOW)) { allowed = allowed + 1; }
+    i = i + 1;
+}
+bool refilled = ratelimit_allow(bucket, 1, NOW + 1500);
+bool quota_ok = saas_check_quota("pro", "api_calls", 499990, 10);
+bool quota_over = saas_check_quota("pro", "api_calls", 499995, 10);
+print("[ratelimit] burst_allowed=" + to_string(allowed) + "/5 refilled_ok=" + to_string(refilled)
+    + " quota_ok=" + to_string(quota_ok) + " over_blocked=" + to_string(!quota_over));
+
+// ── 5. Double-Entry Microtransaction Ledger (1 USD = 10,000 micro-units) ──
+map<string, any> led = ledger_new("cryopay-us-east", "USD");
+ledger_create_account(led, "treasury", true);
+ledger_create_account(led, "tenant_acme", false);
+ledger_create_account(led, "platform_fees", false);
+ledger_create_account(led, "creator_a", false);
+ledger_create_account(led, "creator_b", false);
+
+// Top-up tenant wallet with $50.0000 (500,000 micro-units)
+ledger_transfer(led, "topup-001", "treasury", "tenant_acme", 500000, NOW, "Stripe top-up");
+
+// Metered API microtransactions: 40 calls @ $0.0025 (25 micro-units) each = $0.1000
+int c = 0;
+while (c < 40) {
+    ledger_transfer(led, "api-" + to_string(c), "tenant_acme", "platform_fees", 25, NOW + c, "AI inference micro-charge");
+    c = c + 1;
+}
+
+// Idempotent retry test: exact replay succeeds without double-charging; conflict rejected
+map<string, any> r_dup = ledger_transfer(led, "api-0", "tenant_acme", "platform_fees", 25, NOW, "retry");
+map<string, any> r_conf = ledger_transfer(led, "api-0", "tenant_acme", "platform_fees", 99, NOW, "tampered retry");
+print("[idempotency] replay_safe=" + to_string(r_dup["ok"] == true && r_dup["replayed"] == true)
+    + " conflict_rejected=" + to_string(r_conf["ok"] == false));
+
+// Marketplace purchase ($10.0000 = 100,000 micro) with 2.90% fee + penny-accurate 70/30 split
+map<string, int> sp = money_split_fee(100000, 290, 0);
+int[] shares = money_allocate(sp["net"], [7, 3]);
+ledger_transfer(led, "mkt-fee-1", "tenant_acme", "platform_fees", sp["fee"], NOW + 100, "2.9% platform fee");
+ledger_transfer(led, "mkt-a-1", "tenant_acme", "creator_a", shares[0], NOW + 101, "creator A 70% share");
+ledger_transfer(led, "mkt-b-1", "tenant_acme", "creator_b", shares[1], NOW + 102, "creator B 30% share");
+
+// Escrow Hold ($15.0000) -> Partial Capture ($12.5000) -> Automatic Refund ($2.5000)
+ledger_hold(led, "esc-900", "tenant_acme", 150000, NOW + 200);
+map<string, any> cap = ledger_capture(led, "esc-900", "creator_a", 125000, NOW + 250);
+print("[escrow] captured=" + micro_format(to_int(cap["captured"]), "USD")
+    + " auto_refunded=" + micro_format(to_int(cap["released"]), "USD"));
+
+// Anti-overdraft guard: attempting to spend $999.0000 must fail
+map<string, any> ov = ledger_transfer(led, "drain-1", "tenant_acme", "creator_b", 9990000, NOW + 300, "overdraft");
+print("[overdraft] blocked=" + to_string(ov["ok"] == false));
+
+// Final Balances & Cryptographic Double-Entry Audit
+print("[balances] tenant_acme=" + micro_format(ledger_balance(led, "tenant_acme"), "USD")
+    + " platform_fees=" + micro_format(ledger_balance(led, "platform_fees"), "USD")
+    + " creator_a=" + micro_format(ledger_balance(led, "creator_a"), "USD")
+    + " creator_b=" + micro_format(ledger_balance(led, "creator_b"), "USD"));
+
+map<string, any> aud = ledger_audit(led);
+print("[audit] ok=" + to_string(aud["ok"]) + " zero_sum=" + to_string(aud["zero_sum_ok"])
+    + " chain_ok=" + to_string(aud["chain_ok"]) + " tx_count=" + to_string(aud["tx_count"]));

@@ -4,6 +4,7 @@ Lowers generic templates (FunctionDecl / StructDecl with type_params) and
 their instantiations (CallExpr / StructInit / VarDecl with type_args)
 into concrete, non-generic AST nodes before codegen.
 """
+from dataclasses import fields, is_dataclass
 from typing import Dict, List, Set, Tuple
 from ast_nodes import (
     Program, Node, FunctionDecl, StructDecl, StructField,
@@ -33,6 +34,48 @@ def _mangle_name(base: str, targs: List[str]) -> str:
     return f"{base}__{mangled_args}"
 
 
+def split_type_args(inner: str) -> List[str]:
+    """'string,map<int,fn(T,U)->V>' -> its TOP-LEVEL comma-separated parts.
+
+    A plain split(',') also cuts inside nested <...> and (...), which turned
+    `map<string,map<string,T>>` into three nonsense pieces.
+    """
+    parts, depth, cur = [], 0, ''
+    prev = ''
+    for ch in inner:
+        if ch in '<(':
+            depth += 1
+        elif ch == ')' or (ch == '>' and prev != '-'):   # the '>' of '->' closes nothing
+            depth -= 1
+        if ch == ',' and depth == 0:
+            parts.append(cur.strip())
+            cur = ''
+        else:
+            cur += ch
+        prev = ch
+    if cur.strip():
+        parts.append(cur.strip())
+    return parts
+
+
+def _split_fn_type(t: str):
+    """'fn(A,B)->R' -> (['A','B'], 'R'), or None when `t` is not one."""
+    if not t.startswith('fn('):
+        return None
+    depth = 0
+    for i in range(2, len(t)):
+        if t[i] == '(':
+            depth += 1
+        elif t[i] == ')':
+            depth -= 1
+            if depth == 0:
+                rest = t[i + 1:].strip()
+                if rest and not rest.startswith('->'):
+                    return None                       # e.g. `fn(T)->U` followed by []
+                return split_type_args(t[3:i]), rest[2:].strip()
+    return None
+
+
 class _TypeSubst:
     def __init__(self, mapping: Dict[str, str]):
         self.mapping = mapping
@@ -42,6 +85,14 @@ class _TypeSubst:
             return t
         if t in self.mapping:
             return self.mapping[t]
+        # Before the '[]' / '?' suffixes: in `fn(T)->U[]` the suffix belongs to
+        # the RETURN type. Left alone, a template taking a callback kept the
+        # literal `T` in its signature — the untyped backends never noticed,
+        # and Go answered "undefined: T".
+        fn_t = _split_fn_type(t)
+        if fn_t is not None:
+            ps = ','.join(self.subst_type(p) for p in fn_t[0])
+            return f"fn({ps})->{self.subst_type(fn_t[1]) if fn_t[1] else 'void'}"
         if t.endswith('[]'):
             base = self.subst_type(t[:-2])
             return f"{base}[]"
@@ -54,7 +105,7 @@ class _TypeSubst:
             return f"future<{sub}>"
         if t.startswith('map<') and t.endswith('>'):
             inner = t[4:-1]
-            parts = [p.strip() for p in inner.split(',')]
+            parts = split_type_args(inner)
             if len(parts) == 2:
                 k = self.subst_type(parts[0])
                 v = self.subst_type(parts[1])
@@ -65,7 +116,7 @@ class _TypeSubst:
             if base_name in ('future', 'map'):
                 return t
             inner = t[idx+1:-1]
-            parts = [self.subst_type(p.strip()) for p in inner.split(',')]
+            parts = [self.subst_type(p) for p in split_type_args(inner)]
             return _mangle_name(base_name, parts)
         return t
 
@@ -123,7 +174,7 @@ def monomorphize(program: Program) -> Program:
             idx = t_sub.index('<')
             sname = t_sub[:idx]
             inner = t_sub[idx+1:-1]
-            targs = tuple(p.strip() for p in inner.split(','))
+            targs = tuple(split_type_args(inner))
             if sname in struct_templates:
                 return request_struct_instantiation(sname, targs)
         return t_sub
@@ -247,7 +298,28 @@ def monomorphize(program: Program) -> Program:
             new_ret = transform_type_str(node.return_type, subst) if node.return_type else None
             return Lambda(new_params, new_ret, [transform_node(s, subst) for s in node.body], line=node.line)
 
+        # Every other node (try/catch, switch, assert, match, `as`, `!`, `?`,
+        # spawn, call-by-value ...): rebuild it with its children visited.
+        # Returned as-is, `id<int>(3)` inside a try was never instantiated and
+        # was reported as "unknown function 'id'". modules.py had the same gap.
+        if is_dataclass(node):
+            kwargs = {}
+            for f in fields(node):
+                val = getattr(node, f.name)
+                if f.name in ('target_type', 'catch_type') and isinstance(val, str):
+                    val = transform_type_str(val, subst)
+                kwargs[f.name] = _transform_value(val, subst)
+            return type(node)(**kwargs)
         return node
+
+    def _transform_value(v, subst: _TypeSubst):
+        if isinstance(v, Node):
+            return transform_node(v, subst)
+        if isinstance(v, list):
+            return [_transform_value(x, subst) for x in v]
+        if isinstance(v, tuple):
+            return tuple(_transform_value(x, subst) for x in v)
+        return v
 
     empty_subst = _TypeSubst({})
     transformed_stmts = [transform_node(stmt, empty_subst) for stmt in non_generic_stmts]

@@ -1,0 +1,141 @@
+// ============================================================
+//  Cryo Standard Library — Configuration (`@std/config.cryo`)
+//
+//  Reads .env and .ini text into a map<string,string>, then takes
+//  typed values out of it. A missing key takes the default; a key
+//  that is PRESENT but malformed throws, because silently running
+//  with the default is how PORT=80a0 becomes an outage.
+//
+//  Usage:
+//      import "@std/config.cryo"
+//      map<string,string> cfg = dotenv_parse(read_file(".env"));
+//      int port = config_int(cfg, "PORT", 8080);
+//      string key = config_require(cfg, "API_KEY");
+// ============================================================
+
+// The value part of a line: quotes removed, or a trailing comment cut.
+fn _cfg_value(string raw, string where) -> string ={
+    string v = trim(raw);
+    string q = substr(v, 0, 1);
+    if (q == "\"" || q == "'") {
+        string body = substr(v, 1, len(v));
+        string out = "";
+        string[] cs = chars(body);
+        int i = 0;
+        while (i < len(cs)) {
+            string c = cs[i];
+            if (c == q) {
+                string tail = trim(substr(body, i + 1, len(body)));
+                if (tail != "" && !starts_with(tail, "#") && !starts_with(tail, ";")) {
+                    throw("[config] " + where + ": text after the closing quote");
+                }
+                return out;
+            }
+            if (c == "\\" && q == "\"" && i + 1 < len(cs)) {
+                i++;
+                if (cs[i] == "n") { out = out + "\n"; }
+                else if (cs[i] == "t") { out = out + "\t"; }
+                else { out = out + cs[i]; }
+            } else {
+                out = out + c;
+            }
+            i++;
+        }
+        throw("[config] " + where + ": quote never closed");
+    }
+    // unquoted: a '#' starts a comment only after a space, so that
+    // COLOR=#fff and URL=http://x/#top keep their value
+    int h = find(v, " #");
+    if (h >= 0) { v = trim(substr(v, 0, h)); }
+    return v;
+}
+
+/// .env text: KEY=value, an optional `export `, # comments, 'single' quotes
+/// (verbatim) and "double" quotes (\n \t \" \\). $VAR is not expanded. The last
+/// assignment of a key wins.
+pub fn dotenv_parse(string text) -> map<string,string> ={
+    map<string,string> out = {};
+    int n = 0;
+    for (string raw in lines(text)) {
+        n++;
+        string line = trim(raw);
+        if (line == "" || starts_with(line, "#")) { continue; }
+        string where = "line " + to_string(n);
+        line = trim(strip_prefix(line, "export "));
+        int eq = find(line, "=");
+        if (eq <= 0) { throw("[config] " + where + ": expected KEY=value"); }
+        out[trim(substr(line, 0, eq))] = _cfg_value(substr(line, eq + 1, len(line)), where);
+    }
+    return out;
+}
+
+/// .ini text: [section] headers, key = value, comments starting with # or ;.
+/// A key inside a section becomes "section.key".
+pub fn ini_parse(string text) -> map<string,string> ={
+    map<string,string> out = {};
+    string section = "";
+    int n = 0;
+    for (string raw in lines(text)) {
+        n++;
+        string line = trim(raw);
+        if (line == "" || starts_with(line, "#") || starts_with(line, ";")) { continue; }
+        string where = "line " + to_string(n);
+        if (starts_with(line, "[")) {
+            string name = trim(substr(line, 1, len(line) - 2));
+            if (!ends_with(line, "]") || name == "") {
+                throw("[config] " + where + ": malformed section header");
+            }
+            section = name + ".";
+            continue;
+        }
+        int eq = find(line, "=");
+        if (eq <= 0) { throw("[config] " + where + ": expected key = value"); }
+        out[section + trim(substr(line, 0, eq))] = _cfg_value(substr(line, eq + 1, len(line)), where);
+    }
+    return out;
+}
+
+pub fn config_str(map<string,string> cfg, string key, string fallback) -> string ={
+    if (!has(cfg, key)) { return fallback; }
+    return cfg[key];
+}
+
+/// The value, or a throw naming the key when it is missing or empty.
+pub fn config_require(map<string,string> cfg, string key) -> string ={
+    string v = config_str(cfg, key, "");
+    if (v == "") { throw("[config] missing required key '" + key + "'"); }
+    return v;
+}
+
+pub fn config_int(map<string,string> cfg, string key, int fallback) -> int ={
+    if (!has(cfg, key)) { return fallback; }
+    int? v = parse_int(cfg[key]);
+    if (v == null) { throw("[config] '" + key + "' is not an integer: " + json_encode(cfg[key])); }
+    return v!;
+}
+
+pub fn config_number(map<string,string> cfg, string key, number fallback) -> number ={
+    if (!has(cfg, key)) { return fallback; }
+    number? v = parse_number(cfg[key]);
+    if (v == null) { throw("[config] '" + key + "' is not a number: " + json_encode(cfg[key])); }
+    return v!;
+}
+
+/// true/yes/on/1 and false/no/off/0, in any case.
+pub fn config_bool(map<string,string> cfg, string key, bool fallback) -> bool ={
+    if (!has(cfg, key)) { return fallback; }
+    string v = lower(cfg[key]);
+    if (v == "true" || v == "yes" || v == "on" || v == "1") { return true; }
+    if (v == "false" || v == "no" || v == "off" || v == "0") { return false; }
+    throw("[config] '" + key + "' is not a boolean: " + json_encode(cfg[key]));
+    return fallback;
+}
+
+/// Comma-separated values, trimmed, empty ones dropped.
+pub fn config_list(map<string,string> cfg, string key) -> string[] ={
+    string[] out = [];
+    for (string p in split(config_str(cfg, key, ""), ",")) {
+        if (trim(p) != "") { out.push(trim(p)); }
+    }
+    return out;
+}

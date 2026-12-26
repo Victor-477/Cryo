@@ -1,0 +1,205 @@
+// ============================================================
+//  Cryo Standard Library — Validation (`@std/validate.cryo`)
+//
+//  Checks for data a person typed. Every function answers a bool
+//  and none of them throws, whatever the input.
+//
+//  Brazilian documents: CPF, CNPJ (numeric and the alphanumeric
+//  format issued from July 2026), CEP. General: email, URL, IPv4,
+//  UUID, ISO date, card number (Luhn).
+//
+//  Usage:
+//      import "@std/validate.cryo"
+//      if (!is_cpf(cpf)) { print("CPF inválido"); }
+//      print(format_cnpj("12ABC34501DE35"));       // 12.ABC.345/01DE-35
+// ============================================================
+
+fn _val_in(string s, string allowed) -> bool ={
+    if (s == "") { return false; }
+    for (string c in chars(s)) { if (!contains(allowed, c)) { return false; } }
+    return true;
+}
+
+fn _val_digits(string s) -> bool ={ return _val_in(s, "0123456789"); }
+
+fn _val_strip(string s, string punct) -> string ={
+    string r = trim(s);
+    for (string p in chars(punct)) { r = replace(r, p, ""); }
+    return r;
+}
+
+fn _val_all_same(string s) -> bool ={
+    return s == repeat(substr(s, 0, 1), len(s));
+}
+
+// '0'..'9' -> 0..9 and 'A'..'Z' -> 17..42: the character's ASCII code minus
+// 48, which is the rule Receita Federal set for the alphanumeric CNPJ.
+fn _val_weight(string c) -> int ={
+    int d = find("0123456789", c);
+    if (d >= 0) { return d; }
+    return 17 + find("ABCDEFGHIJKLMNOPQRSTUVWXYZ", c);
+}
+
+// Modulo-11 check digit; the weights run right to left from 2 and restart
+// after `top`.
+fn _val_mod11(string s, int top) -> string ={
+    int total = 0;
+    int w = 2;
+    for (int i = len(s) - 1; i >= 0; i--) {
+        total = total + _val_weight(substr(s, i, 1)) * w;
+        w++;
+        if (w > top) { w = 2; }
+    }
+    int r = total % 11;
+    if (r < 2) { return "0"; }
+    return to_string(11 - r);
+}
+
+fn _val_check_digits(string body, int top) -> string ={
+    string d1 = _val_mod11(body, top);
+    return d1 + _val_mod11(body + d1, top);
+}
+
+// ── Brazil ───────────────────────────────────────────────────
+
+/// "529.982.247-25" or "52998224725".
+pub fn is_cpf(string s) -> bool ={
+    string d = _val_strip(s, ".-");
+    if (len(d) != 11 || !_val_digits(d) || _val_all_same(d)) { return false; }
+    return _val_check_digits(substr(d, 0, 9), 11) == substr(d, 9, 2);
+}
+
+/// Numeric or alphanumeric, with or without punctuation, any letter case.
+pub fn is_cnpj(string s) -> bool ={
+    string d = upper(_val_strip(s, "./-"));
+    if (len(d) != 14 || _val_all_same(d)) { return false; }
+    if (!_val_in(substr(d, 0, 12), "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")) { return false; }
+    if (!_val_digits(substr(d, 12, 2))) { return false; }
+    return _val_check_digits(substr(d, 0, 12), 9) == substr(d, 12, 2);
+}
+
+/// Shape only: whether the CEP exists is a question for the Correios.
+pub fn is_cep(string s) -> bool ={
+    string d = _val_strip(s, "-");
+    return len(d) == 8 && _val_digits(d);
+}
+
+/// Adds the punctuation. Text that is not 11 digits comes back unchanged.
+pub fn format_cpf(string s) -> string ={
+    string d = _val_strip(s, ".-");
+    if (len(d) != 11) { return s; }
+    return substr(d, 0, 3) + "." + substr(d, 3, 3) + "." + substr(d, 6, 3) + "-" + substr(d, 9, 2);
+}
+
+pub fn format_cnpj(string s) -> string ={
+    string d = upper(_val_strip(s, "./-"));
+    if (len(d) != 14) { return s; }
+    return substr(d, 0, 2) + "." + substr(d, 2, 3) + "." + substr(d, 5, 3)
+         + "/" + substr(d, 8, 4) + "-" + substr(d, 12, 2);
+}
+
+pub fn format_cep(string s) -> string ={
+    string d = _val_strip(s, "-");
+    if (len(d) != 8) { return s; }
+    return substr(d, 0, 5) + "-" + substr(d, 5, 3);
+}
+
+// ── General ──────────────────────────────────────────────────
+
+const string _VAL_ALNUM = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+// a DNS name with at least two labels
+fn _val_domain(string s) -> bool ={
+    string[] labels = split(s, ".");
+    if (len(s) > 253 || len(labels) < 2) { return false; }
+    for (string l in labels) {
+        if (len(l) > 63 || !_val_in(l, _VAL_ALNUM + "-")) { return false; }
+        if (starts_with(l, "-") || ends_with(l, "-")) { return false; }
+    }
+    return !_val_digits(labels[len(labels) - 1]);
+}
+
+/// The practical shape name@domain.tld. Quoted local parts and non-ASCII
+/// addresses are refused. Only sending a message proves that it exists.
+pub fn is_email(string s) -> bool ={
+    string[] p = split(s, "@");
+    if (len(p) != 2 || len(p[0]) > 64) { return false; }
+    if (!_val_in(p[0], _VAL_ALNUM + ".!#$%&'*+/=?^_`{|}~-")) { return false; }
+    if (starts_with(p[0], ".") || ends_with(p[0], ".") || contains(p[0], "..")) { return false; }
+    return _val_domain(p[1]);
+}
+
+/// An http or https URL with a domain, an IPv4 address or localhost. It does
+/// not say that the URL is safe to fetch: "http://localhost" is valid.
+pub fn is_url(string s) -> bool ={
+    string rest = "";
+    string low = lower(s);
+    if (starts_with(low, "https://")) { rest = substr(s, 8, len(s)); }
+    else if (starts_with(low, "http://")) { rest = substr(s, 7, len(s)); }
+    else { return false; }
+    if (contains(s, " ") || contains(s, "\t") || contains(s, "\n") || contains(s, "\r")) { return false; }
+    string host = split(split(split(rest, "/")[0], "?")[0], "#")[0];
+    string[] hp = split(host, ":");
+    if (len(hp) > 2) { return false; }
+    if (len(hp) == 2) {
+        if (len(hp[1]) > 5 || !_val_digits(hp[1])) { return false; }
+        int port = to_int(hp[1]);
+        if (port < 1 || port > 65535) { return false; }
+    }
+    return lower(hp[0]) == "localhost" || is_ipv4(hp[0]) || _val_domain(hp[0]);
+}
+
+/// Four decimal octets. A leading zero ("010") is refused: some systems read
+/// it as octal, so it is not one address.
+pub fn is_ipv4(string s) -> bool ={
+    string[] p = split(s, ".");
+    if (len(p) != 4) { return false; }
+    for (string o in p) {
+        if (len(o) > 3 || !_val_digits(o)) { return false; }
+        if (len(o) > 1 && starts_with(o, "0")) { return false; }
+        if (to_int(o) > 255) { return false; }
+    }
+    return true;
+}
+
+/// 8-4-4-4-12 hexadecimal digits, any version, any case.
+pub fn is_uuid(string s) -> bool ={
+    string[] p = split(s, "-");
+    int[] sizes = [8, 4, 4, 4, 12];
+    if (len(p) != 5) { return false; }
+    for (int i = 0; i < 5; i++) {
+        if (len(p[i]) != sizes[i] || !_val_in(p[i], "0123456789abcdefABCDEF")) { return false; }
+    }
+    return true;
+}
+
+/// A calendar date YYYY-MM-DD that exists: "2023-02-29" is false.
+pub fn is_iso_date(string s) -> bool ={
+    string[] p = split(s, "-");
+    if (len(p) != 3 || len(p[0]) != 4 || len(p[1]) != 2 || len(p[2]) != 2) { return false; }
+    for (string x in p) { if (!_val_digits(x)) { return false; } }
+    int y = to_int(p[0]);
+    int m = to_int(p[1]);
+    int d = to_int(p[2]);
+    if (m < 1 || m > 12 || d < 1) { return false; }
+    int[] days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    int max = days[m - 1];
+    if (m == 2 && (y % 4 == 0 && y % 100 != 0 || y % 400 == 0)) { max = 29; }
+    return d <= max;
+}
+
+/// Payment card number: 12 to 19 digits with a valid Luhn check digit. Spaces
+/// and hyphens are ignored.
+pub fn is_card_number(string s) -> bool ={
+    string d = _val_strip(s, " -");
+    if (len(d) < 12 || len(d) > 19 || !_val_digits(d) || _val_all_same(d)) { return false; }
+    int total = 0;
+    bool twice = false;
+    for (int i = len(d) - 1; i >= 0; i--) {
+        int v = to_int(substr(d, i, 1));
+        if (twice) { v = v * 2; if (v > 9) { v = v - 9; } }
+        total = total + v;
+        twice = !twice;
+    }
+    return total % 10 == 0;
+}

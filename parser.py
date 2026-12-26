@@ -368,6 +368,22 @@ class Parser:
             )
         return self._advance()
 
+    def _close_angle(self):
+        """The `>` that closes a type's argument list.
+
+        In `map<string,map<string,int>>` the lexer reads the end as one `>>`
+        shift. Inside a type that can only be two closings, so it is split: one
+        is consumed here and the other is left for the enclosing type. The
+        list is replaced, not edited, so that a speculative parse which guessed
+        wrong (`a < b >> c`) can put the original back.
+        """
+        tok = self._cur()
+        if tok.type == TokenType.SHR:
+            one = Token(TokenType.GT, '>', tok.line, tok.col)
+            two = Token(TokenType.GT, '>', tok.line, tok.col + 1)
+            self.tokens = self.tokens[:self.pos] + [one, two] + self.tokens[self.pos + 1:]
+        return self._expect(TokenType.GT)
+
     def _match(self, *types):
         return self._cur().type in types
 
@@ -383,14 +399,14 @@ class Parser:
             k = self._parse_type()
             self._expect(TokenType.COMMA)
             v = self._parse_type()
-            self._expect(TokenType.GT)
+            self._close_angle()
             base = f"map<{k},{v}>"
         # future<T>
         elif self._match(TokenType.FUTURE):
             self._advance()
             self._expect(TokenType.LT)
             t = self._parse_type()
-            self._expect(TokenType.GT)
+            self._close_angle()
             base = f"future<{t}>"
         # function type: fn(T1, T2, ...) -> R   (R optional -> void)
         elif self._match(TokenType.FN):
@@ -430,11 +446,11 @@ class Parser:
             if self._match(TokenType.LT):
                 self._advance()
                 targs = []
-                while not self._match(TokenType.GT, TokenType.EOF):
+                while not self._match(TokenType.GT, TokenType.SHR, TokenType.EOF):
                     targs.append(self._parse_type())
                     if self._match(TokenType.COMMA):
                         self._advance()
-                self._expect(TokenType.GT)
+                self._close_angle()
                 base = f"{base}<{','.join(targs)}>"
         # array suffix [] (applies to any base: primitive, map, future)
         while self._match(TokenType.LBRACKET) and self._peek().type == TokenType.RBRACKET:
@@ -2687,78 +2703,45 @@ class Parser:
             return TernaryExpr(cond, then_v, else_v)
         return cond
 
+    # Phase 27: Precedence-climbing table replacing 11 recursive descent methods
+    # (_or.._mul) — cuts parser stack frames per expression by >2x and speeds up
+    # parsing while preserving exact precedence and left-associativity.
+    _BIN_PREC = {
+        TokenType.OR: 1,
+        TokenType.AND: 2,
+        TokenType.NULL_COAL: 3,
+        TokenType.PIPE: 4,
+        TokenType.CARET: 5,
+        TokenType.AMP: 6,
+        TokenType.EQ: 7, TokenType.NEQ: 7,
+        TokenType.LT: 8, TokenType.GT: 8, TokenType.LEQ: 8, TokenType.GEQ: 8,
+        TokenType.SHL: 9, TokenType.SHR: 9,
+        TokenType.PLUS: 10, TokenType.MINUS: 10,
+        TokenType.STAR: 11, TokenType.SLASH: 11, TokenType.PERCENT: 11,
+    }
+
     def _cast(self):
-        expr = self._or()
+        expr = self._binop(1)
         while self._match(TokenType.AS):
             self._advance()
             expr = CastExpr(expr, self._parse_type())
         return expr
 
-    def _or(self):
-        left = self._and()
-        while self._match(TokenType.OR):
-            left = BinaryExpr(self._advance().value, left, self._and())
-        return left
-
-    def _and(self):
-        left = self._null_coal()
-        while self._match(TokenType.AND):
-            left = BinaryExpr(self._advance().value, left, self._null_coal())
-        return left
-
-    def _null_coal(self):
-        left = self._bitor()
-        while self._match(TokenType.NULL_COAL):
-            left = BinaryExpr(self._advance().value, left, self._bitor())
-        return left
-
-    def _bitor(self):
-        left = self._bitxor()
-        while self._match(TokenType.PIPE):
-            left = BinaryExpr(self._advance().value, left, self._bitxor())
-        return left
-
-    def _bitxor(self):
-        left = self._bitand()
-        while self._match(TokenType.CARET):
-            left = BinaryExpr(self._advance().value, left, self._bitand())
-        return left
-
-    def _bitand(self):
-        left = self._equality()
-        while self._match(TokenType.AMP):
-            left = BinaryExpr(self._advance().value, left, self._equality())
-        return left
-
-    def _equality(self):
-        left = self._compare()
-        while self._match(TokenType.EQ, TokenType.NEQ):
-            left = BinaryExpr(self._advance().value, left, self._compare())
-        return left
-
-    def _compare(self):
-        left = self._shift()
-        while self._match(TokenType.LT, TokenType.GT, TokenType.LEQ, TokenType.GEQ):
-            left = BinaryExpr(self._advance().value, left, self._shift())
-        return left
-
-    def _shift(self):
-        left = self._add()
-        while self._match(TokenType.SHL, TokenType.SHR):
-            left = BinaryExpr(self._advance().value, left, self._add())
-        return left
-
-    def _add(self):
-        left = self._mul()
-        while self._match(TokenType.PLUS, TokenType.MINUS):
-            left = BinaryExpr(self._advance().value, left, self._mul())
-        return left
-
-    def _mul(self):
+    def _binop(self, min_prec: int):
         left = self._unary()
-        while self._match(TokenType.STAR, TokenType.SLASH, TokenType.PERCENT):
-            left = BinaryExpr(self._advance().value, left, self._unary())
+        prec_map = self._BIN_PREC
+        while True:
+            tok = self._cur()
+            p = prec_map.get(tok.type)
+            if p is None or p < min_prec:
+                break
+            op = self._advance().value
+            right = self._binop(p + 1)
+            left = BinaryExpr(op, left, right)
         return left
+
+    def _or(self):
+        return self._binop(1)
 
     def _unary(self):
         if self._match(TokenType.MINUS, TokenType.NOT, TokenType.TILDE):
@@ -2908,7 +2891,7 @@ class Parser:
         return tok.type in self._EXPR_START
 
     def _is_generic_var_decl_ahead(self):
-        saved = self.pos
+        saved, tokens = self.pos, self.tokens
         try:
             if self._cur().type != TokenType.IDENT:
                 return False
@@ -2932,10 +2915,10 @@ class Parser:
         except Exception:
             return False
         finally:
-            self.pos = saved
+            self.pos, self.tokens = saved, tokens
 
     def _type_args_ahead(self):
-        saved = self.pos
+        saved, tokens = self.pos, self.tokens
         try:
             if not self._match(TokenType.LT):
                 return False
@@ -2951,7 +2934,7 @@ class Parser:
         except Exception:
             return False
         finally:
-            self.pos = saved
+            self.pos, self.tokens = saved, tokens
 
     def _primary(self):
         tok = self._cur()

@@ -1,0 +1,333 @@
+// ============================================================
+//  Cryo Standard Library — Monetary & Microtransaction Ledger
+//
+//  Exact integer-minor-unit double-entry accounting (zero float error):
+//    - Cents (10^-2) or micro-units (10^-4) over fail-fast int64
+//    - Balanced double-entry transfers (`sum(all accounts) == 0`)
+//    - Idempotency keys with conflict detection (safe retries)
+//    - Escrow hold / capture / release lifecycle
+//    - SHA-256 hash-chained tamper-evident transaction audit log
+//    - Penny-accurate fee splitting (basis points) & Hamilton allocation
+//    - Exact multi-currency formatting (`BRL 1234.56`, `-USD 0.50`)
+//
+//  Usage:
+//      import "@std/ledger.cryo"
+// ============================================================
+
+// ── 1. Exact Monetary Arithmetic & Formatting ────────────────
+
+/// Formats an integer minor-unit amount (scale 2 = cents) with currency code.
+pub fn money_format(int cents, string currency) -> string ={
+    bool neg = cents < 0;
+    int a = neg ? (0 - cents) : cents;
+    int whole = a / 100;
+    int frac = a % 100;
+    string fstr = frac < 10 ? ("0" + to_string(frac)) : to_string(frac);
+    return (neg ? "-" : "") + currency + " " + to_string(whole) + "." + fstr;
+}
+
+/// Formats micro-units (1 unit = 10,000 micro-units, e.g. $0.0025 = 25 micro-units).
+pub fn micro_format(int micro_units, string currency) -> string ={
+    bool neg = micro_units < 0;
+    int a = neg ? (0 - micro_units) : micro_units;
+    int whole = a / 10000;
+    int frac = a % 10000;
+    string fstr = pad_start(to_string(frac), 4, "0");
+    return (neg ? "-" : "") + currency + " " + to_string(whole) + "." + fstr;
+}
+
+/// Splits a gross minor-unit amount into `{ "gross", "fee", "net" }` using basis points
+/// (100 bps = 1.00%) + flat fixed fee. Guarantees `fee + net == gross` with zero rounding leak.
+pub fn money_split_fee(int gross_cents, int fee_bps, int fixed_cents) -> map<string, int> ={
+    if (gross_cents < 0 || fee_bps < 0 || fee_bps > 10000 || fixed_cents < 0) {
+        throw("[Cryo Ledger] invalid fee split parameters");
+    }
+    // Round-half-up exact integer basis-point calculation: (gross * bps + 5000) / 10000
+    int pct_fee = (gross_cents * fee_bps + 5000) / 10000;
+    int fee = pct_fee + fixed_cents;
+    if (fee > gross_cents) { fee = gross_cents; }
+    int net = gross_cents - fee;
+    return { "gross": gross_cents, "fee": fee, "net": net };
+}
+
+/// Penny-accurate Hamilton (largest-remainder) allocation of `total_units` across `weights`.
+/// Guarantees `sum(result) == total_units` — never loses or fabricates a single cent.
+pub fn money_allocate(int total_units, int[] weights) -> int[] ={
+    int n = len(weights);
+    if (n == 0) { return []; }
+    int wsum = 0;
+    int i = 0;
+    while (i < n) {
+        if (weights[i] < 0) { throw("[Cryo Ledger] negative allocation weight"); }
+        wsum = wsum + weights[i];
+        i = i + 1;
+    }
+    if (wsum == 0) { throw("[Cryo Ledger] zero total allocation weight"); }
+
+    int[] shares = [];
+    int[] rems = [];
+    int distributed = 0;
+    i = 0;
+    while (i < n) {
+        int num = total_units * weights[i];
+        int q = num / wsum;
+        int r = num % wsum;
+        shares.push(q);
+        rems.push(r);
+        distributed = distributed + q;
+        i = i + 1;
+    }
+
+    int leftover = total_units - distributed;
+    bool[] picked = [];
+    i = 0;
+    while (i < n) { picked.push(false); i = i + 1; }
+
+    while (leftover > 0) {
+        int best_idx = 0 - 1;
+        int best_rem = 0 - 1;
+        i = 0;
+        while (i < n) {
+            if (!picked[i] && rems[i] > best_rem) {
+                best_rem = rems[i];
+                best_idx = i;
+            }
+            i = i + 1;
+        }
+        if (best_idx < 0) { break; }
+        shares[best_idx] = shares[best_idx] + 1;
+        picked[best_idx] = true;
+        leftover = leftover - 1;
+    }
+    return shares;
+}
+
+// ── 2. Double-Entry Hash-Chained Ledger Engine ───────────────
+
+fn _led_tx_hash(int seq, string prev_hash, string idem_key, string from_acc, string to_acc, int amount, string currency, int ts_ms) -> string ={
+    string payload = to_string(seq) + "|" + prev_hash + "|" + idem_key + "|" + from_acc
+        + "|" + to_acc + "|" + to_string(amount) + "|" + currency + "|" + to_string(ts_ms);
+    return sha256(payload);
+}
+
+/// Creates a new double-entry ledger with a genesis SHA-256 chain anchor.
+pub fn ledger_new(string ledger_id, string currency) -> map<string, any> ={
+    string genesis = sha256("CRYO-LEDGER-V1|" + ledger_id + "|" + currency);
+    map<string, int> bals = {};
+    map<string, bool> allow_neg = {};
+    map<string, any> idem_cache = {};
+    map<string, any> holds = {};
+    any[] entries = [];
+    return {
+        "id": ledger_id,
+        "currency": currency,
+        "genesis_hash": genesis,
+        "head_hash": genesis,
+        "seq": 0,
+        "balances": bals,
+        "allow_negative": allow_neg,
+        "idem": idem_cache,
+        "holds": holds,
+        "entries": entries
+    };
+}
+
+/// Registers an account in the ledger. Set `allow_overdraft = true` only for treasury/clearing roots.
+pub fn ledger_create_account(map<string, any> led, string account_id, bool allow_overdraft) -> void ={
+    map<string, int> bals = led["balances"];
+    map<string, bool> aneg = led["allow_negative"];
+    if (!has(bals, account_id)) {
+        bals[account_id] = 0;
+        aneg[account_id] = allow_overdraft;
+    }
+}
+
+/// Returns the exact minor-unit balance of `account_id`.
+pub fn ledger_balance(map<string, any> led, string account_id) -> int ={
+    map<string, int> bals = led["balances"];
+    if (!has(bals, account_id)) { return 0; }
+    return to_int(bals[account_id]);
+}
+
+/// Executes an atomic double-entry transfer with idempotency, anti-overdraft, and SHA-256 chaining.
+/// Returns `{ "ok": bool, "tx_hash": string, "seq": int, "replayed": bool, "error": string }`.
+pub fn ledger_transfer(map<string, any> led, string idem_key, string from_acc, string to_acc, int amount, int ts_ms, string memo) -> map<string, any> ={
+    if (amount <= 0) {
+        return { "ok": false, "tx_hash": "", "seq": 0, "replayed": false, "error": "amount must be strictly positive" };
+    }
+    if (from_acc == to_acc) {
+        return { "ok": false, "tx_hash": "", "seq": 0, "replayed": false, "error": "self-transfer rejected" };
+    }
+    if (len(trim(idem_key)) == 0) {
+        return { "ok": false, "tx_hash": "", "seq": 0, "replayed": false, "error": "missing idempotency key" };
+    }
+
+    // Check idempotency key: identical retry returns cached receipt; conflicting reuse is rejected!
+    map<string, any> idem = led["idem"];
+    string sig = from_acc + "->" + to_acc + ":" + to_string(amount);
+    if (has(idem, idem_key)) {
+        map<string, any> prev = idem[idem_key];
+        if (to_string(prev["sig"]) != sig) {
+            return { "ok": false, "tx_hash": "", "seq": 0, "replayed": false, "error": "idempotency key conflict" };
+        }
+        return {
+            "ok": true,
+            "tx_hash": to_string(prev["tx_hash"]),
+            "seq": to_int(prev["seq"]),
+            "replayed": true,
+            "error": ""
+        };
+    }
+
+    map<string, int> bals = led["balances"];
+    map<string, bool> aneg = led["allow_negative"];
+    if (!has(bals, from_acc) || !has(bals, to_acc)) {
+        return { "ok": false, "tx_hash": "", "seq": 0, "replayed": false, "error": "unknown account" };
+    }
+
+    int cur_from = to_int(bals[from_acc]);
+    bool can_neg = aneg[from_acc] == true;
+    if (!can_neg && cur_from < amount) {
+        return { "ok": false, "tx_hash": "", "seq": 0, "replayed": false, "error": "insufficient funds" };
+    }
+
+    // Atomic debit + credit
+    bals[from_acc] = cur_from - amount;
+    bals[to_acc] = to_int(bals[to_acc]) + amount;
+
+    int next_seq = to_int(led["seq"]) + 1;
+    string prev_h = to_string(led["head_hash"]);
+    string cur_c = to_string(led["currency"]);
+    string tx_h = _led_tx_hash(next_seq, prev_h, idem_key, from_acc, to_acc, amount, cur_c, ts_ms);
+
+    led["seq"] = next_seq;
+    led["head_hash"] = tx_h;
+
+    any[] entries = led["entries"];
+    entries.push({
+        "seq": next_seq,
+        "prev_hash": prev_h,
+        "tx_hash": tx_h,
+        "idem_key": idem_key,
+        "from": from_acc,
+        "to": to_acc,
+        "amount": amount,
+        "currency": cur_c,
+        "ts_ms": ts_ms,
+        "memo": memo
+    });
+    led["entries"] = entries;
+
+    idem[idem_key] = { "sig": sig, "tx_hash": tx_h, "seq": next_seq };
+    return { "ok": true, "tx_hash": tx_h, "seq": next_seq, "replayed": false, "error": "" };
+}
+
+// ── 3. Escrow / Payment Authorization Hold Lifecycle ─────────
+
+/// Reserves `amount` from `payer_acc` into an escrow hold account until captured or released.
+pub fn ledger_hold(map<string, any> led, string hold_id, string payer_acc, int amount, int ts_ms) -> map<string, any> ={
+    string esc_acc = "__escrow__";
+    ledger_create_account(led, esc_acc, false);
+    map<string, any> holds = led["holds"];
+    if (has(holds, hold_id)) {
+        return { "ok": false, "error": "duplicate hold_id" };
+    }
+    map<string, any> res = ledger_transfer(led, "hold:" + hold_id, payer_acc, esc_acc, amount, ts_ms, "escrow hold " + hold_id);
+    if (res["ok"] != true) { return res; }
+    holds[hold_id] = { "payer": payer_acc, "amount": amount, "status": "OPEN" };
+    return { "ok": true, "hold_id": hold_id, "tx_hash": res["tx_hash"], "error": "" };
+}
+
+/// Captures an open escrow hold into `merchant_acc` (supports partial capture, refunding remainder!).
+pub fn ledger_capture(map<string, any> led, string hold_id, string merchant_acc, int capture_amount, int ts_ms) -> map<string, any> ={
+    map<string, any> holds = led["holds"];
+    if (!has(holds, hold_id)) { return { "ok": false, "error": "unknown hold_id" }; }
+    map<string, any> h = holds[hold_id];
+    if (to_string(h["status"]) != "OPEN") { return { "ok": false, "error": "hold is not OPEN" }; }
+    int held = to_int(h["amount"]);
+    if (capture_amount <= 0 || capture_amount > held) {
+        return { "ok": false, "error": "invalid capture amount" };
+    }
+    map<string, any> r1 = ledger_transfer(led, "cap:" + hold_id, "__escrow__", merchant_acc, capture_amount, ts_ms, "capture " + hold_id);
+    if (r1["ok"] != true) { return r1; }
+    int refund = held - capture_amount;
+    if (refund > 0) {
+        ledger_transfer(led, "cap_ref:" + hold_id, "__escrow__", to_string(h["payer"]), refund, ts_ms, "partial hold release " + hold_id);
+    }
+    h["status"] = "CAPTURED";
+    return { "ok": true, "captured": capture_amount, "released": refund, "tx_hash": r1["tx_hash"], "error": "" };
+}
+
+/// Releases an open escrow hold back to the original payer in full.
+pub fn ledger_release(map<string, any> led, string hold_id, int ts_ms) -> map<string, any> ={
+    map<string, any> holds = led["holds"];
+    if (!has(holds, hold_id)) { return { "ok": false, "error": "unknown hold_id" }; }
+    map<string, any> h = holds[hold_id];
+    if (to_string(h["status"]) != "OPEN") { return { "ok": false, "error": "hold is not OPEN" }; }
+    int held = to_int(h["amount"]);
+    map<string, any> r1 = ledger_transfer(led, "rel:" + hold_id, "__escrow__", to_string(h["payer"]), held, ts_ms, "release " + hold_id);
+    if (r1["ok"] != true) { return r1; }
+    h["status"] = "RELEASED";
+    return { "ok": true, "released": held, "tx_hash": r1["tx_hash"], "error": "" };
+}
+
+// ── 4. Zero-Sum Accounting & Cryptographic Chain Verification ─
+
+/// Verifies BOTH the double-entry zero-sum invariant (`sum(balances) == 0`) AND
+/// every single SHA-256 link in the audit log from genesis to head.
+pub fn ledger_audit(map<string, any> led) -> map<string, any> ={
+    map<string, int> bals = led["balances"];
+    string[] accs = keys(bals);
+    int total_sum = 0;
+    int i = 0;
+    while (i < len(accs)) {
+        total_sum = total_sum + to_int(bals[accs[i]]);
+        i = i + 1;
+    }
+    bool zero_sum_ok = (total_sum == 0);
+
+    any[] entries = led["entries"];
+    string expected_prev = to_string(led["genesis_hash"]);
+    bool chain_ok = true;
+    int broken_seq = 0;
+    i = 0;
+    while (i < len(entries)) {
+        map<string, any> e = entries[i];
+        int seq = to_int(e["seq"]);
+        if (seq != i + 1 || to_string(e["prev_hash"]) != expected_prev) {
+            chain_ok = false;
+            broken_seq = seq;
+            break;
+        }
+        string calc = _led_tx_hash(
+            seq,
+            to_string(e["prev_hash"]),
+            to_string(e["idem_key"]),
+            to_string(e["from"]),
+            to_string(e["to"]),
+            to_int(e["amount"]),
+            to_string(e["currency"]),
+            to_int(e["ts_ms"])
+        );
+        if (!constant_time_eq(calc, to_string(e["tx_hash"]))) {
+            chain_ok = false;
+            broken_seq = seq;
+            break;
+        }
+        expected_prev = calc;
+        i = i + 1;
+    }
+    if (chain_ok && !constant_time_eq(expected_prev, to_string(led["head_hash"]))) {
+        chain_ok = false;
+    }
+
+    return {
+        "ok": zero_sum_ok && chain_ok,
+        "zero_sum_ok": zero_sum_ok,
+        "net_sum": total_sum,
+        "chain_ok": chain_ok,
+        "broken_seq": broken_seq,
+        "tx_count": len(entries),
+        "head_hash": to_string(led["head_hash"])
+    };
+}
