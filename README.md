@@ -38,6 +38,8 @@
 | 📄 [`modules.py`](modules.py) | **Module Resolver** | Resolves `import "file.cryo"` and namespaced `import "x" as ns` (`ns::fn`), with dedup, cycle detection and `pub` visibility. |
 | 📄 [`generics.py`](generics.py) | **Monomorphizer** | Expands `fn f<T>` and `struct Pair<A,B>` into concrete declarations at compile time, so all six backends get generics unchanged. |
 | 📄 [`traits.py`](traits.py) | **Trait Lowering** | Turns `trait`/`impl` into mangled functions with static dispatch (`Person__to_str`), including generic bounds `<T: Printable>`. |
+| 📄 [`typecheck.py`](typecheck.py) | **Type Checker** | Refuses mismatched values, possible `null`s, unknown fields and missing returns, and writes out what the types imply (`int` → `number`, defaults, named arguments, `...base`, reflection), so the backends do not each decide. |
+| 📄 [`typesys.py`](typesys.py) | **Type Notation** | Parses and prints type strings (`map<string,int[]>`, `fn(int)->T?`) for the passes that need their parts. |
 | 📄 [`foreign.py`](foreign.py) | **Foreign Verifier** | Enforces `import >Lang<` before a `>Lang( ... )` block, and resolves the `<k = v>` structure parameters that wire a block to the rest of the program. |
 | 📄 [`frontend.py`](frontend.py) | **Front-End Pages** | Composes `>html(`/`>javascript(`/`>CSS(` blocks into a document — a pure AST→text pass behind `--backend frontend`. |
 | 📄 [`backends.py`](backends.py) | **Backend Selection** | Analyzes the AST to pick the lightest backend covering the features a program uses (`--backend auto`). |

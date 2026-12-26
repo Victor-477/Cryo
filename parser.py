@@ -8,7 +8,7 @@ from lexer import Token, TokenType, TYPE_TOKENS
 from ast_nodes import (
     Node, Program,
     StructField, StructDecl, EnumMember, EnumDecl, SkillDecl,
-    TraitMethodSig, TraitDecl, ImplDecl,
+    TraitMethodSig, TraitDecl, ImplDecl, TypeAliasDecl, NamedArg,
     FunctionDecl, VarDecl, ConstDecl, Assignment,
     CompoundAssignment, Increment,
     Return, If, While, For, DoWhile, ForEach, TryCatch, Block,
@@ -58,53 +58,49 @@ _BUILTIN_NAMES = {
 }
 
 
-def _extract_identifiers(node, found):
-    if node is None:
+def _extract_identifiers(node, found, calls=None):
+    """The free names `node` reads, into `found`; the names it CALLS into `calls`.
+
+    Used to work out what a comprehension captures. Written over the node's
+    fields rather than class by class: the hand-written version knew nothing of
+    a ternary, a cast or a lambda, so `[x > 0 ? a : b for x in xs]` reported
+    `a` as undeclared, and it crashed on `x!`.
+    """
+    if isinstance(node, (list, tuple)):
+        for x in node:
+            _extract_identifiers(x, found, calls)
+        return
+    if not isinstance(node, Node):
         return
     if isinstance(node, Identifier):
         found.add(node.name)
-    elif isinstance(node, Literal):
-        pass
-    elif isinstance(node, BinaryExpr):
-        _extract_identifiers(node.left, found)
-        _extract_identifiers(node.right, found)
-    elif isinstance(node, UnaryExpr):
-        # `operand`, not `expr` — UnaryExpr's field is `operand` (ast_nodes
-        # 347); the neighbouring Spawn/Await/Unwrap/Try branch below really
-        # does use `expr`, which is how the wrong name looked right here.
-        #
-        # This walker finds the identifiers a comprehension CAPTURES, so the
-        # mistake meant any comprehension containing a unary operator —
-        # `[-x for x in xs]`, `[x for x in xs if !flag]` — aborted the
-        # compiler with "[Internal Error] 'UnaryExpr' object has no attribute
-        # 'expr'", on input the analyser accepts.
-        _extract_identifiers(node.operand, found)
-    elif isinstance(node, (SpawnExpr, AwaitExpr, UnwrapExpr, TryExpr)):
-        _extract_identifiers(node.expr, found)
-    elif isinstance(node, CallExpr):
-        if hasattr(node, 'callee') and isinstance(node.callee, Node):
-            _extract_identifiers(node.callee, found)
-        for a in node.args:
-            _extract_identifiers(a, found)
-    elif isinstance(node, MethodCallExpr):
-        _extract_identifiers(node.obj, found)
-        for a in node.args:
-            _extract_identifiers(a, found)
-    elif isinstance(node, FieldAccess):
-        _extract_identifiers(node.obj, found)
-    elif isinstance(node, IndexAccess):
-        _extract_identifiers(node.obj, found)
-        _extract_identifiers(node.index, found)
-    elif isinstance(node, ArrayLiteral):
-        for e in node.elements:
-            _extract_identifiers(e, found)
-    elif isinstance(node, MapLiteral):
-        for k, v in node.pairs:
-            _extract_identifiers(k, found)
-            _extract_identifiers(v, found)
-    elif isinstance(node, StructInit):
-        for fname, fval in node.fields:
-            _extract_identifiers(fval, found)
+        return
+    if isinstance(node, CallExpr) and calls is not None:
+        calls.add(node.callee)
+    if isinstance(node, Lambda):
+        inner, inner_calls = set(), set()
+        _extract_identifiers(node.body, inner, inner_calls)
+        bound = {pn for _pt, pn in node.params} | _declared_in(node.body)
+        found |= inner - bound
+        if calls is not None:
+            calls |= inner_calls - bound
+        return
+    for f in node.__dataclass_fields__:
+        _extract_identifiers(getattr(node, f), found, calls)
+
+
+def _declared_in(node):
+    """Names declared anywhere inside `node`."""
+    if isinstance(node, (list, tuple)):
+        return set().union(*map(_declared_in, node)) if node else set()
+    if not isinstance(node, Node):
+        return set()
+    out = {node.name} if isinstance(node, (VarDecl, ConstDecl)) else set()
+    if isinstance(node, ForEach):
+        out.add(node.var_name)
+    for f in node.__dataclass_fields__:
+        out |= _declared_in(getattr(node, f))
+    return out
 
 
 class _DeferMarker(Node):
@@ -190,6 +186,8 @@ class Parser:
         self._comp_helpers = {}
         # fn_name -> list[Optional[Node]] of default parameter values (Phase 17).
         self._fn_defaults = {}
+        self._labels = []         # labels of the loops around the cursor
+        self._angle_splits = []   # (pos, token) of each '>>' split in two
 
     def _gen_id(self):
         self._gen_id_count += 1
@@ -375,6 +373,23 @@ class Parser:
         if self._match(TokenType.SEMICOLON):
             self._advance()
 
+    def _close_angle(self):
+        """The '>' that ends a type's arguments. `map<string,Box<int>>` lexes
+        its end as one '>>', so half of that token is taken and half left."""
+        if self._match(TokenType.SHR):
+            t = self._cur()
+            self.tokens[self.pos] = Token(TokenType.GT, '>', t.line, t.col + 1)
+            self._angle_splits.append((self.pos, t))
+            return t
+        return self._expect(TokenType.GT)
+
+    def _undo_splits(self, mark):
+        """Put back the '>>' tokens a lookahead split: read as an expression,
+        `a < b >> c` is a shift."""
+        while len(self._angle_splits) > mark:
+            pos, tok = self._angle_splits.pop()
+            self.tokens[pos] = tok
+
     def _parse_type(self):
         # map<K, V>
         if self._match(TokenType.MAP):
@@ -383,14 +398,14 @@ class Parser:
             k = self._parse_type()
             self._expect(TokenType.COMMA)
             v = self._parse_type()
-            self._expect(TokenType.GT)
+            self._close_angle()
             base = f"map<{k},{v}>"
         # future<T>
         elif self._match(TokenType.FUTURE):
             self._advance()
             self._expect(TokenType.LT)
             t = self._parse_type()
-            self._expect(TokenType.GT)
+            self._close_angle()
             base = f"future<{t}>"
         # function type: fn(T1, T2, ...) -> R   (R optional -> void)
         elif self._match(TokenType.FN):
@@ -430,11 +445,11 @@ class Parser:
             if self._match(TokenType.LT):
                 self._advance()
                 targs = []
-                while not self._match(TokenType.GT, TokenType.EOF):
+                while not self._match(TokenType.GT, TokenType.SHR, TokenType.EOF):
                     targs.append(self._parse_type())
                     if self._match(TokenType.COMMA):
                         self._advance()
-                self._expect(TokenType.GT)
+                self._close_angle()
                 base = f"{base}<{','.join(targs)}>"
         # array suffix [] (applies to any base: primitive, map, future)
         while self._match(TokenType.LBRACKET) and self._peek().type == TokenType.RBRACKET:
@@ -741,7 +756,8 @@ class Parser:
             return
         if not isinstance(node, Node):
             return
-        if isinstance(node, CallExpr) and node.callee in self._fn_defaults:
+        if (isinstance(node, CallExpr) and node.callee in self._fn_defaults
+                and not any(isinstance(a, NamedArg) for a in node.args)):
             defs = self._fn_defaults[node.callee]
             n_total = len(defs)
             n_req = sum(1 for d in defs if d is None)
@@ -809,9 +825,9 @@ class Parser:
         if tok.type == TokenType.ASSERT:  return self._assert()
         if tok.type in (TokenType.SAFE, TokenType.UNSAFE): return self._safety()
         if tok.type == TokenType.BREAK:
-            self._advance(); self._opt_semi(); return Break()
+            return self._jump(Break)
         if tok.type == TokenType.CONTINUE:
-            self._advance(); self._opt_semi(); return Continue()
+            return self._jump(Continue)
         if tok.type == TokenType.PERMISSIONS: return self._permissions()
         if tok.type == TokenType.LANG_BLOCK: return self._foreign()
 
@@ -821,6 +837,13 @@ class Parser:
 
         # identifier -> multiple possibilities
         if tok.type == TokenType.IDENT:
+            # Both contextual: `type` and a label are ordinary names elsewhere.
+            if (tok.value == 'type' and self._peek().type == TokenType.IDENT
+                    and self._peek(2).type == TokenType.ASSIGN):
+                return self._type_alias(is_pub=is_pub)
+            if (self._peek().type == TokenType.COLON and self._peek(2).type
+                    in (TokenType.FOR, TokenType.WHILE, TokenType.DO)):
+                return self._labelled_loop()
             if self._is_generic_var_decl_ahead():
                 return self._var_decl()
             nt = self._peek()
@@ -901,6 +924,129 @@ class Parser:
 
     # ── struct ──────────────────────────────────────────────
 
+    def _type_alias(self, is_pub=False):
+        """`type Preco = number;` — another spelling of a type, not a new one."""
+        line = self._advance().line
+        name = self._expect(TokenType.IDENT).value
+        self._expect(TokenType.ASSIGN)
+        target = self._parse_type()
+        self._opt_semi()
+        return TypeAliasDecl(name, target, line=line, is_pub=is_pub)
+
+    # ── labelled loops ──────────────────────────────────────
+    #
+    #   fora: for (Op o in ops) { for (Item i in o.itens) {
+    #       if (i.falta) { continue fora; }  } }
+    #
+    # Lowered here to a flag and plain jumps, so no code generator learns
+    # anything: `break fora` sets the flag and breaks the loop it is in, and
+    # each enclosing loop checks the flag right after the inner one ends.
+    # A `switch` counts as a level, because `break` leaves a switch too.
+
+    def _jump(self, node_cls):
+        tok = self._advance()
+        nxt = self._cur()
+        label = None
+        # Semicolons are optional, so a name on the NEXT line is the next
+        # statement, not a label.
+        if nxt.type == TokenType.IDENT and nxt.line == tok.line:
+            label = self._advance().value
+            if label not in self._labels:
+                raise ParseError(
+                    f"[Syntax Error] Line {tok.line}: no enclosing loop is labelled "
+                    f"'{label}'")
+        self._opt_semi()
+        return node_cls(label)
+
+    def _labelled_loop(self):
+        label = self._advance().value
+        line = self._advance().line
+        if label in self._labels:
+            raise ParseError(
+                f"[Syntax Error] Line {line}: label '{label}' is already used by an "
+                f"enclosing loop")
+        self._labels.append(label)
+        try:
+            node = self._stmt()
+        finally:
+            self._labels.pop()
+        items = node if isinstance(node, list) else [node]
+        n = self._gen_id()
+        brk, cnt = f"__brk_{label}_{n}", f"__cnt_{label}_{n}"
+
+        def flagged(name, jump):
+            return If(Identifier(name), [jump], None)
+
+        def walk(stmts, depth):
+            """(statements, breaks to `label` inside?, continues to it?)"""
+            out, ub, uc = [], False, False
+
+            def sub(owner, field, d):
+                nonlocal ub, uc
+                body = getattr(owner, field)
+                if body:
+                    new, b, c = walk(body, d)
+                    setattr(owner, field, new)
+                    if d == depth:            # not a level of its own
+                        ub, uc = ub or b, uc or c
+                    return b, c
+                return False, False
+
+            for s in stmts:
+                if isinstance(s, (Break, Continue)) and s.label == label:
+                    is_brk = isinstance(s, Break)
+                    if depth:
+                        out.append(Assignment(brk if is_brk else cnt, Literal('bool', True)))
+                        ub, uc = ub or is_brk, uc or not is_brk
+                    out.append(type(s)() if depth == 0 else Break())
+                    continue
+                out.append(s)
+                hits = []
+                if isinstance(s, (For, While, DoWhile, ForEach)):
+                    hits = [sub(s, 'body', depth + 1)]
+                elif isinstance(s, Switch):
+                    hits = [sub(c, 'body', depth + 1) for c in s.cases]
+                    hits.append(sub(s, 'default_body', depth + 1))
+                elif isinstance(s, If):
+                    sub(s, 'then_body', depth)
+                    sub(s, 'else_body', depth)
+                elif isinstance(s, (Block, SafetyBlock)):
+                    sub(s, 'body', depth)
+                elif isinstance(s, TryCatch):
+                    for f in ('try_body', 'catch_body', 'finally_body'):
+                        sub(s, f, depth)
+                elif isinstance(s, MatchStatement):
+                    for c in s.cases:
+                        sub(c, 'body', depth)
+                if any(b for b, _c in hits):
+                    out.append(flagged(brk, Break()))
+                    ub = True
+                if any(c for _b, c in hits):
+                    out.append(flagged(cnt, Continue() if depth == 0 else Break()))
+                    uc = True
+            return out, ub, uc
+
+        def find(stmts):
+            """(list holding the loop, its index): a `for` over pairs or a
+            stream is lowered to a block with the loop inside."""
+            for i in reversed(range(len(stmts))):
+                if isinstance(stmts[i], (For, While, DoWhile, ForEach)):
+                    return stmts, i
+                if isinstance(stmts[i], Block):
+                    hit = find(stmts[i].body)
+                    if hit:
+                        return hit
+            return None
+
+        owner, i = find(items)
+        loop = owner[i]
+        loop.body, ub, uc = walk(loop.body, 0)
+        if uc:
+            loop.body.insert(0, VarDecl('bool', cnt, Literal('bool', False)))
+        if ub:
+            owner.insert(i, VarDecl('bool', brk, Literal('bool', False)))
+        return items if len(items) > 1 else items[0]
+
     def _struct(self, is_pub=False):
         sline = self._cur().line
         self._expect(TokenType.STRUCT, TokenType.SCHEMA)   # 'schema' = struct
@@ -923,9 +1069,13 @@ class Parser:
         fields = []
         while not self._match(TokenType.RBRACE, TokenType.EOF):
             ftype = self._parse_type()
-            fname = self._expect(TokenType.IDENT).value
+            fname = self._expect(TokenType.IDENT)
+            default = None
+            if self._match(TokenType.ASSIGN):
+                self._advance()
+                default = self._expr()
             self._opt_semi()
-            fields.append(StructField(ftype, fname))
+            fields.append(StructField(ftype, fname.value, default, fname.line))
         self._expect(TokenType.RBRACE)
         return StructDecl(name, fields, line=sline, type_params=type_params, type_bounds=type_bounds, is_pub=is_pub)
 
@@ -962,6 +1112,9 @@ class Parser:
         iline = self._cur().line
         self._expect(TokenType.IMPL)
         first_ident = self._expect(TokenType.IDENT).value
+        if self._match(TokenType.COLON_COLON):          # `impl geo::Shape for …`
+            self._advance()
+            first_ident += '::' + self._expect(TokenType.IDENT).value
         if self._match(TokenType.FOR):
             self._advance()
             trait_name = first_ident
@@ -1093,8 +1246,11 @@ class Parser:
         else:
             self._expect(TokenType.ASSIGN)
             self._expect(TokenType.LBRACE)
+        labels, self._labels = self._labels, []
         body = self._lower_defers(self._body(), ret_type=ret)
-        return FunctionDecl(name, params, ret, body, is_tool=is_tool, is_test=is_test, line=fn_line, type_params=type_params, type_bounds=type_bounds, is_pub=is_pub)
+        self._labels = labels
+        return FunctionDecl(name, params, ret, body, is_tool=is_tool, is_test=is_test, line=fn_line, type_params=type_params, type_bounds=type_bounds, is_pub=is_pub,
+                            defaults=defaults if seen_default else [])
 
     def _body(self):
         # 13.6 — a bad statement is contained HERE, at the boundary the author
@@ -1939,7 +2095,8 @@ class Parser:
 
         init = None
         if not self._match(TokenType.SEMICOLON):
-            if self._match(*TYPE_TOKENS):
+            if self._match(*TYPE_TOKENS) or (self._match(TokenType.IDENT)
+                                             and self._peek().type == TokenType.IDENT):
                 init = self._var_decl(semi=False)
             elif self._match(TokenType.IDENT) and self._peek().type in COMPOUND_OPS:
                 init = self._compound(semi=False)
@@ -2271,6 +2428,9 @@ class Parser:
                 else:
                     pat_tok = self._expect(TokenType.IDENT)
                     pname = pat_tok.value
+                    if self._match(TokenType.COLON_COLON):      # `geo::Ok(v) =>`
+                        self._advance()
+                        pname += '::' + self._expect(TokenType.IDENT).value
                     if pname == '_':
                         pats.append(('wild',))
                     elif self._match(TokenType.LPAREN):
@@ -2743,7 +2903,16 @@ class Parser:
         `f(1 2)` as `f(1, 2)` — wrong code with no diagnostic."""
         args = []
         while not self._match(TokenType.RPAREN):
-            args.append(self._expr())
+            if self._match(TokenType.IDENT) and self._peek().type == TokenType.COLON:
+                nm = self._advance()
+                self._advance()
+                args.append(NamedArg(nm.value, self._expr(), nm.line))
+            elif args and isinstance(args[-1], NamedArg):
+                raise ParseError(
+                    f"[Syntax Error] Line {self._cur().line}: a positional argument cannot "
+                    f"follow a named one")
+            else:
+                args.append(self._expr())
             if self._match(TokenType.COMMA):
                 self._advance()
             elif not self._match(TokenType.RPAREN):
@@ -2875,7 +3044,7 @@ class Parser:
         return tok.type in self._EXPR_START
 
     def _is_generic_var_decl_ahead(self):
-        saved = self.pos
+        saved, mark = self.pos, len(self._angle_splits)
         try:
             if self._cur().type != TokenType.IDENT:
                 return False
@@ -2883,13 +3052,11 @@ class Parser:
             if not self._match(TokenType.LT):
                 return False
             self._advance()
-            while not self._match(TokenType.GT, TokenType.EOF):
+            while not self._match(TokenType.GT, TokenType.SHR, TokenType.EOF):
                 self._parse_type()
                 if self._match(TokenType.COMMA):
                     self._advance()
-            if not self._match(TokenType.GT):
-                return False
-            self._advance()
+            self._close_angle()
             while self._match(TokenType.LBRACKET) and self._peek().type == TokenType.RBRACKET:
                 self._advance()
                 self._advance()
@@ -2900,25 +3067,97 @@ class Parser:
             return False
         finally:
             self.pos = saved
+            self._undo_splits(mark)
 
     def _type_args_ahead(self):
-        saved = self.pos
+        saved, mark = self.pos, len(self._angle_splits)
         try:
             if not self._match(TokenType.LT):
                 return False
             self._advance()
-            while not self._match(TokenType.GT, TokenType.EOF):
+            while not self._match(TokenType.GT, TokenType.SHR, TokenType.EOF):
                 self._parse_type()
                 if self._match(TokenType.COMMA):
                     self._advance()
-            if not self._match(TokenType.GT):
-                return False
-            self._advance()
+            self._close_angle()
             return self._match(TokenType.LPAREN) or self._match(TokenType.LBRACE)
         except Exception:
             return False
         finally:
             self.pos = saved
+            self._undo_splits(mark)
+
+    def _type_args(self):
+        """`<int, string>` after a generic's name, or [] when there is none."""
+        out = []
+        if self._match(TokenType.LT):
+            self._advance()
+            while not self._match(TokenType.GT, TokenType.SHR, TokenType.EOF):
+                out.append(self._parse_type())
+                if self._match(TokenType.COMMA):
+                    self._advance()
+            self._close_angle()
+        return out
+
+    def _struct_lit_ahead(self) -> bool:
+        """At a '{' after a name: does it open `T { }`, `T { f: … }` or
+        `T { ...base }`, rather than a block?"""
+        a, b = self._peek(1).type, self._peek(2).type
+        return (a == TokenType.RBRACE
+                or (a == TokenType.IDENT and b == TokenType.COLON)
+                or (a == TokenType.RANGE and b == TokenType.DOT))
+
+    def _struct_lit(self, name, type_args, line):
+        """`{ f: v, … }`, optionally starting from another value of the same
+        struct: `{ ...base, f: v }` is `base` with `f` replaced."""
+        self._expect(TokenType.LBRACE)
+        fields, base = [], None
+        while not self._match(TokenType.RBRACE):
+            if self._match(TokenType.RANGE) and self._peek().type == TokenType.DOT:
+                dots = self._advance()
+                self._advance()
+                if base is not None or fields:
+                    raise ParseError(
+                        f"[Syntax Error] Line {dots.line}: '...' comes first in a struct "
+                        f"literal, and once: {name} {{ ...base, field: value }}")
+                base = self._expr()
+            else:
+                fname = self._expect(TokenType.IDENT).value
+                self._expect(TokenType.COLON)
+                fields.append((fname, self._expr()))
+            if self._match(TokenType.COMMA):
+                self._advance()
+        self._expect(TokenType.RBRACE)
+        return StructInit(name, fields, type_args=type_args, base=base, line=line)
+
+    def _if_expr(self):
+        """`if (c) { a } else { b }` where a value is expected — a ternary by
+        another spelling, so every backend already has it. One expression per
+        branch: a branch that has to DO something belongs in a statement."""
+        tok = self._expect(TokenType.IF)
+        self._expect(TokenType.LPAREN)
+        cond = self._expr()
+        self._expect(TokenType.RPAREN)
+        then = self._if_expr_branch()
+        if not self._match(TokenType.ELSE):
+            raise ParseError(
+                f"[Syntax Error] Line {tok.line}: an `if` used as a value needs an "
+                f"`else`, or it has no value when the condition is false")
+        self._advance()
+        other = self._if_expr() if self._match(TokenType.IF) else self._if_expr_branch()
+        return TernaryExpr(cond, then, other)
+
+    def _if_expr_branch(self):
+        self._expect(TokenType.LBRACE)
+        value = self._expr()
+        self._opt_semi()
+        if not self._match(TokenType.RBRACE):
+            tok = self._cur()
+            raise ParseError(
+                f"[Syntax Error] Line {tok.line}: a branch of an `if` used as a value is "
+                f"a single expression, got {tok.type.name} ({tok.value!r})")
+        self._advance()
+        return value
 
     def _primary(self):
         tok = self._cur()
@@ -3032,25 +3271,11 @@ class Parser:
         if tok.type == TokenType.NEW:
             self._advance()
             sname = self._expect(TokenType.IDENT).value
-            type_args = []
-            if self._match(TokenType.LT):
-                self._advance()
-                while not self._match(TokenType.GT, TokenType.EOF):
-                    type_args.append(self._parse_type())
-                    if self._match(TokenType.COMMA):
-                        self._advance()
-                self._expect(TokenType.GT)
-            self._expect(TokenType.LBRACE)
-            fields = []
-            while not self._match(TokenType.RBRACE):
-                fname = self._expect(TokenType.IDENT).value
-                self._expect(TokenType.COLON)
-                fval  = self._expr()
-                fields.append((fname, fval))
-                if self._match(TokenType.COMMA):
-                    self._advance()
-            self._expect(TokenType.RBRACE)
-            return StructInit(sname, fields, type_args=type_args)
+            return self._struct_lit(sname, self._type_args(), tok.line)
+
+        # `if (c) { a } else { b }` as a value
+        if tok.type == TokenType.IF:
+            return self._if_expr()
 
         # identifier or function call or map builtin
         if tok.type in (TokenType.IDENT, TokenType.MAP):
@@ -3062,36 +3287,11 @@ class Parser:
                 name = f"{name}::{member}"
             type_args = []
             if self._type_args_ahead():
-                self._expect(TokenType.LT)
-                while not self._match(TokenType.GT, TokenType.EOF):
-                    type_args.append(self._parse_type())
-                    if self._match(TokenType.COMMA):
-                        self._advance()
-                self._expect(TokenType.GT)
+                type_args = self._type_args()
                 if self._match(TokenType.LBRACE):
-                    self._advance()
-                    fields = []
-                    while not self._match(TokenType.RBRACE):
-                        fname = self._expect(TokenType.IDENT).value
-                        self._expect(TokenType.COLON)
-                        fval  = self._expr()
-                        fields.append((fname, fval))
-                        if self._match(TokenType.COMMA):
-                            self._advance()
-                    self._expect(TokenType.RBRACE)
-                    return StructInit(name, fields, type_args=type_args)
-            if self._match(TokenType.LBRACE) and (self._peek().type == TokenType.RBRACE or (self._peek().type == TokenType.IDENT and self._peek(2).type == TokenType.COLON)):
-                self._advance()
-                fields = []
-                while not self._match(TokenType.RBRACE):
-                    fname = self._expect(TokenType.IDENT).value
-                    self._expect(TokenType.COLON)
-                    fval  = self._expr()
-                    fields.append((fname, fval))
-                    if self._match(TokenType.COMMA):
-                        self._advance()
-                self._expect(TokenType.RBRACE)
-                return StructInit(name, fields)
+                    return self._struct_lit(name, type_args, id_line)
+            if self._match(TokenType.LBRACE) and self._struct_lit_ahead():
+                return self._struct_lit(name, [], id_line)
             if self._match(TokenType.LPAREN):
                 self._advance()
                 args = self._call_args()
@@ -3169,16 +3369,19 @@ class Parser:
         else:
             for_loop = self._desugar_for_vars(vars_list, iterable, body)
 
-        found = set()
-        _extract_identifiers(elem_expr, found)
-        _extract_identifiers(src_iterable, found)
+        found, calls = set(), set()
+        _extract_identifiers(elem_expr, found, calls)
+        _extract_identifiers(src_iterable, found, calls)
         if range_end:
-            _extract_identifiers(range_end, found)
+            _extract_identifiers(range_end, found, calls)
         if cond:
-            _extract_identifiers(cond, found)
+            _extract_identifiers(cond, found, calls)
 
         loop_vars = {vn for _vt, vn in vars_list}
         locals_ = {d.name for d in pre}
+        # A function held in a variable is a capture too, and only a declared
+        # `fn(…)` type tells it apart from a call to a named function.
+        found |= {c for c in calls if (self._declared_type(c) or '').startswith('fn(')}
         captured = sorted(found - loop_vars - locals_ - _BUILTIN_NAMES)
 
         fn_name = f"__list_comp_{self._gen_id()}"
@@ -3255,17 +3458,20 @@ class Parser:
         else:
             for_loop = self._desugar_for_vars(vars_list, iterable, body)
 
-        found = set()
-        _extract_identifiers(k_expr, found)
-        _extract_identifiers(v_expr, found)
-        _extract_identifiers(src_iterable, found)
+        found, calls = set(), set()
+        _extract_identifiers(k_expr, found, calls)
+        _extract_identifiers(v_expr, found, calls)
+        _extract_identifiers(src_iterable, found, calls)
         if range_end:
-            _extract_identifiers(range_end, found)
+            _extract_identifiers(range_end, found, calls)
         if cond:
-            _extract_identifiers(cond, found)
+            _extract_identifiers(cond, found, calls)
 
         loop_vars = {vn for _vt, vn in vars_list}
         locals_ = {d.name for d in pre}
+        # A function held in a variable is a capture too, and only a declared
+        # `fn(…)` type tells it apart from a call to a named function.
+        found |= {c for c in calls if (self._declared_type(c) or '').startswith('fn(')}
         captured = sorted(found - loop_vars - locals_ - _BUILTIN_NAMES)
 
         fn_name = f"__map_comp_{self._gen_id()}"
@@ -3324,15 +3530,19 @@ class Parser:
                 self._advance()
         self._expect(TokenType.RPAREN)
         self._expect(TokenType.FAT_ARROW)
+        labels, self._labels = self._labels, []
         # body: `=> { stmts }` (block) or `=> expr` (implicit return)
         if self._match(TokenType.LBRACE):
             body = self._block()
         else:
             body = [Return(self._expr())]
+        self._labels = labels
         body = self._lower_defers(body, ret_type=None)
         return Lambda(params, None, body, line=line)
 
     def _maybe_desugar_call(self, name, args, id_line):
+        if any(isinstance(a, NamedArg) for a in args):
+            return CallExpr(name, args, line=id_line)    # typecheck.resolve orders them
         if name not in self.user_defined_fns:
             # A bare `throw()` gets an explicit null argument here, in the ONE
             # place all six backends read from, rather than each inventing a

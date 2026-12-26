@@ -5,13 +5,13 @@ their instantiations (CallExpr / StructInit / VarDecl with type_args)
 into concrete, non-generic AST nodes before codegen.
 """
 from typing import Dict, List, Set, Tuple
+import copy
+
+import typesys
 from ast_nodes import (
-    Program, Node, FunctionDecl, StructDecl, StructField,
-    VarDecl, ConstDecl, Assignment, IndexAssignment, FieldAssignment, CompoundAssignment,
-    Increment, Return, If, While, For, DoWhile, ForEach, Block,
-    BinaryExpr, TernaryExpr, UnaryExpr,
-    CallExpr, MethodCallExpr, FieldAccess, IndexAccess,
-    ArrayLiteral, MapLiteral, StructInit, Lambda, carry_meta
+    Program, Node, FunctionDecl, StructDecl, StructField, EnumDecl, EnumMember,
+    TraitMethodSig, VarDecl, ConstDecl, ForEach, TryCatch, CastExpr,
+    CallExpr, StructInit, Lambda, TypeAliasDecl, carry_meta, map_children
 )
 
 
@@ -33,44 +33,73 @@ def _mangle_name(base: str, targs: List[str]) -> str:
     return f"{base}__{mangled_args}"
 
 
-class _TypeSubst:
-    def __init__(self, mapping: Dict[str, str]):
-        self.mapping = mapping
+def expand_aliases(program: Program) -> Program:
+    """Replace every `type Id = …;` name by what it stands for.
 
-    def subst_type(self, t: str) -> str:
-        if not t:
-            return t
-        if t in self.mapping:
-            return self.mapping[t]
-        if t.endswith('[]'):
-            base = self.subst_type(t[:-2])
-            return f"{base}[]"
-        if t.endswith('?'):
-            base = self.subst_type(t[:-1])
-            return f"{base}?"
-        if t.startswith('future<') and t.endswith('>'):
-            inner = t[7:-1]
-            sub = self.subst_type(inner)
-            return f"future<{sub}>"
-        if t.startswith('map<') and t.endswith('>'):
-            inner = t[4:-1]
-            parts = [p.strip() for p in inner.split(',')]
-            if len(parts) == 2:
-                k = self.subst_type(parts[0])
-                v = self.subst_type(parts[1])
-                return f"map<{k},{v}>"
-        if '<' in t and t.endswith('>'):
-            idx = t.index('<')
-            base_name = t[:idx]
-            if base_name in ('future', 'map'):
-                return t
-            inner = t[idx+1:-1]
-            parts = [self.subst_type(p.strip()) for p in inner.split(',')]
-            return _mangle_name(base_name, parts)
-        return t
+    Before anything else looks at a type: from here on an alias does not
+    exist, so no later pass and no code generator has to know about them.
+    """
+    decls = {s.name: s for s in program.statements if isinstance(s, TypeAliasDecl)}
+    if not decls:
+        return program
+    full: Dict[str, tuple] = {}
+
+    def target(name, trail):
+        if name in trail:
+            line = decls[name].line
+            raise RuntimeError(
+                f"[Semantic Error] Line {line}: type alias '{name}' is defined in terms "
+                f"of itself: {' -> '.join(trail + [name])}")
+        if name not in full:
+            full[name] = typesys.parse(typesys.rewrite(
+                decls[name].target_type, lambda x: swap(x, trail + [name])))
+        return full[name]
+
+    def swap(x, trail=()):
+        if x[0] == 'name' and x[1] in decls:
+            return target(x[1], list(trail)) or x
+        return x
+
+    def ty(t):
+        return typesys.rewrite(t, swap) if isinstance(t, str) else t
+
+    def go(node):
+        out = map_children(node, go)
+        kw = {}
+        for f in _TYPE_FIELDS:
+            v = getattr(out, f, None)
+            if isinstance(v, str):
+                kw[f] = ty(v)
+        if isinstance(out, (FunctionDecl, Lambda, TraitMethodSig)):
+            kw['params'] = [(ty(pt), pn) for pt, pn in out.params]
+        if getattr(out, 'type_args', None):
+            kw['type_args'] = [ty(t) for t in out.type_args]
+        if isinstance(out, EnumDecl):
+            kw['members'] = [EnumMember(m.name, [ty(f) for f in m.fields], m.line)
+                             for m in out.members]
+        if isinstance(out, StructInit) and out.struct_name in decls:
+            t = target(out.struct_name, [])       # `type P = Ponto; P { x: 1 }`
+            if t[0] == 'gen':
+                kw['type_args'] = [typesys.show(a) for a in t[2]]
+            if t[0] in ('name', 'gen'):
+                kw['struct_name'] = t[1]
+        kw = {k: v for k, v in kw.items() if v != getattr(out, k)}
+        if not kw:
+            return out
+        if out is node:
+            out = copy.copy(node)
+        for k, v in kw.items():
+            setattr(out, k, v)
+        return out
+
+    return Program([go(s) for s in program.statements if not isinstance(s, TypeAliasDecl)])
+
+
+_TYPE_FIELDS = ('var_type', 'return_type', 'field_type', 'target_type', 'catch_type')
 
 
 def monomorphize(program: Program) -> Program:
+    program = expand_aliases(program)
     fn_templates: Dict[str, FunctionDecl] = {}
     struct_templates: Dict[str, StructDecl] = {}
     
@@ -117,139 +146,59 @@ def monomorphize(program: Program) -> Program:
             return mangled
         return instantiated_structs[(name, targs)]
 
-    def transform_type_str(t: str, subst: _TypeSubst) -> str:
-        t_sub = subst.subst_type(t)
-        if '<' in t_sub and t_sub.endswith('>'):
-            idx = t_sub.index('<')
-            sname = t_sub[:idx]
-            inner = t_sub[idx+1:-1]
-            targs = tuple(p.strip() for p in inner.split(','))
-            if sname in struct_templates:
-                return request_struct_instantiation(sname, targs)
-        return t_sub
+    def transform_type_str(t: str, subst: Dict[str, str]) -> str:
+        """Substitute type parameters and instantiate every generic mentioned,
+        at any depth: `Box<T>[]`, `map<string,Box<int>>`, `fn(Box<T>)->T`."""
+        def part(x):
+            if x[0] == 'name' and x[1] in subst:
+                return typesys.parse(subst[x[1]]) or x
+            if x[0] == 'gen' and x[1] in struct_templates:
+                targs = tuple(typesys.show(a) for a in x[2])
+                return ('name', request_struct_instantiation(x[1], targs))
+            return x
+        return typesys.rewrite(t, part) if t else t
 
-    def transform_node(node: Node, subst: _TypeSubst) -> Node:
-        """_transform_raw, with the source position carried across.
+    def transform_params(params, subst):
+        return [(transform_type_str(pt, subst), pn) for pt, pn in params]
 
-        The substitution below rebuilds nodes and passes `line=` on only a few
-        of them, so every statement in a function body reached the code
-        generator with no line and the .pyro debug section came out nearly
-        empty. See ast_nodes.carry_meta. Doing it in one wrapper rather than at
-        each of the ~25 constructor calls means a node type added later cannot
-        reintroduce it.
-        """
-        out = _transform_raw(node, subst)
-        if out is not node and isinstance(node, Node) and isinstance(out, Node):
-            carry_meta(node, out)
-        return out
-
-    def _transform_raw(node: Node, subst: _TypeSubst) -> Node:
+    def transform_node(node: Node, subst: Dict[str, str]) -> Node:
+        """Only the nodes that NAME a type are listed. Everything else goes
+        through map_children, so a node class added later is covered."""
         if node is None:
             return None
+        out = map_children(node, lambda c: transform_node(c, subst))
+        # `out` may still be the original node; copy before writing to it.
+        def edit(**kw):
+            n = copy.copy(out)
+            for k, v in kw.items():
+                setattr(n, k, v)
+            return n
 
-        if isinstance(node, VarDecl):
-            new_type = transform_type_str(node.var_type, subst)
-            new_val = transform_node(node.value, subst)
-            return VarDecl(new_type, node.name, new_val)
-            
-        if isinstance(node, ConstDecl):
-            new_type = transform_type_str(node.var_type, subst)
-            new_val = transform_node(node.value, subst)
-            return ConstDecl(new_type, node.name, new_val)
+        if isinstance(node, (VarDecl, ConstDecl, ForEach)):
+            return edit(var_type=transform_type_str(node.var_type, subst))
+        if isinstance(node, (FunctionDecl, Lambda, TraitMethodSig)):
+            return edit(params=transform_params(node.params, subst),
+                        return_type=transform_type_str(node.return_type, subst))
+        if isinstance(node, StructField):
+            return edit(field_type=transform_type_str(node.field_type, subst))
+        if isinstance(node, EnumDecl):
+            return edit(members=[
+                EnumMember(m.name, [transform_type_str(f, subst) for f in m.fields], m.line)
+                for m in node.members])
+        if isinstance(node, CastExpr):
+            return edit(target_type=transform_type_str(node.target_type, subst))
+        if isinstance(node, TryCatch):
+            return edit(catch_type=transform_type_str(node.catch_type, subst))
+        if isinstance(node, CallExpr) and node.type_args:
+            targs = tuple(transform_type_str(ta, subst) for ta in node.type_args)
+            return edit(callee=request_fn_instantiation(node.callee, targs), type_args=[])
+        if isinstance(node, StructInit) and node.type_args:
+            targs = tuple(transform_type_str(ta, subst) for ta in node.type_args)
+            return edit(struct_name=request_struct_instantiation(node.struct_name, targs),
+                        type_args=[])
+        return out
 
-        if isinstance(node, FunctionDecl):
-            new_params = [(transform_type_str(pt, subst), pn) for pt, pn in node.params]
-            new_ret = transform_type_str(node.return_type, subst) if node.return_type else None
-            new_body = [transform_node(s, subst) for s in node.body]
-            return FunctionDecl(node.name, new_params, new_ret, new_body, is_tool=node.is_tool, line=node.line, type_params=[])
-
-        if isinstance(node, CallExpr):
-            new_args = [transform_node(a, subst) for a in node.args]
-            callee_name = node.callee
-            if node.type_args:
-                subst_targs = tuple(transform_type_str(ta, subst) for ta in node.type_args)
-                callee_name = request_fn_instantiation(node.callee, subst_targs)
-            return CallExpr(callee_name, new_args, line=node.line, type_args=[])
-
-        if isinstance(node, StructInit):
-            new_fields = [(fn, transform_node(fv, subst)) for fn, fv in node.fields]
-            sname = node.struct_name
-            if node.type_args:
-                subst_targs = tuple(transform_type_str(ta, subst) for ta in node.type_args)
-                sname = request_struct_instantiation(node.struct_name, subst_targs)
-            return StructInit(sname, new_fields, type_args=[])
-
-        if isinstance(node, Assignment):
-            return Assignment(node.name, transform_node(node.value, subst))
-
-        if isinstance(node, CompoundAssignment):
-            return CompoundAssignment(node.op, node.name, transform_node(node.value, subst))
-
-        if isinstance(node, Increment):
-            return Increment(node.op, node.name)
-
-        if isinstance(node, IndexAssignment):
-            return IndexAssignment(transform_node(node.obj, subst), transform_node(node.index, subst), transform_node(node.value, subst))
-
-        if isinstance(node, FieldAssignment):
-            return FieldAssignment(transform_node(node.obj, subst), node.field, transform_node(node.value, subst), line=node.line)
-
-        if isinstance(node, Return):
-            return Return(transform_node(node.value, subst))
-
-        if isinstance(node, If):
-            return If(transform_node(node.condition, subst),
-                      [transform_node(s, subst) for s in node.then_body],
-                      [transform_node(s, subst) for s in node.else_body] if node.else_body else None)
-
-        if isinstance(node, While):
-            return While(transform_node(node.condition, subst), [transform_node(s, subst) for s in node.body])
-
-        if isinstance(node, For):
-            return For(transform_node(node.init, subst), transform_node(node.condition, subst), transform_node(node.update, subst), [transform_node(s, subst) for s in node.body])
-
-        if isinstance(node, DoWhile):
-            return DoWhile([transform_node(s, subst) for s in node.body], transform_node(node.condition, subst))
-
-        if isinstance(node, ForEach):
-            new_vt = transform_type_str(node.var_type, subst)
-            return ForEach(new_vt, node.var_name, transform_node(node.iterable, subst), [transform_node(s, subst) for s in node.body])
-
-        if isinstance(node, Block):
-            return Block([transform_node(s, subst) for s in node.body])
-
-        if isinstance(node, BinaryExpr):
-            return BinaryExpr(node.op, transform_node(node.left, subst), transform_node(node.right, subst))
-
-        if isinstance(node, TernaryExpr):
-            return TernaryExpr(transform_node(node.condition, subst), transform_node(node.then_value, subst), transform_node(node.else_value, subst))
-
-        if isinstance(node, UnaryExpr):
-            return UnaryExpr(node.op, transform_node(node.operand, subst))
-
-        if isinstance(node, MethodCallExpr):
-            return MethodCallExpr(transform_node(node.obj, subst), node.method, [transform_node(a, subst) for a in node.args])
-
-        if isinstance(node, FieldAccess):
-            return FieldAccess(transform_node(node.obj, subst), node.field)
-
-        if isinstance(node, IndexAccess):
-            return IndexAccess(transform_node(node.obj, subst), transform_node(node.index, subst))
-
-        if isinstance(node, ArrayLiteral):
-            return ArrayLiteral([transform_node(e, subst) for e in node.elements])
-
-        if isinstance(node, MapLiteral):
-            return MapLiteral([(transform_node(k, subst), transform_node(v, subst)) for k, v in node.pairs])
-
-        if isinstance(node, Lambda):
-            new_params = [(transform_type_str(pt, subst), pn) for pt, pn in node.params]
-            new_ret = transform_type_str(node.return_type, subst) if node.return_type else None
-            return Lambda(new_params, new_ret, [transform_node(s, subst) for s in node.body], line=node.line)
-
-        return node
-
-    empty_subst = _TypeSubst({})
+    empty_subst = {}
     transformed_stmts = [transform_node(stmt, empty_subst) for stmt in non_generic_stmts]
     
     depth = 0
@@ -262,23 +211,28 @@ def monomorphize(program: Program) -> Program:
         worklist_structs.clear()
         for sname, targs in curr_structs:
             tmpl = struct_templates[sname]
-            mapping = dict(zip(tmpl.type_params, targs))
-            subst = _TypeSubst(mapping)
+            subst = dict(zip(tmpl.type_params, targs))
             mangled_name = instantiated_structs[(sname, targs)]
-            new_fields = [StructField(transform_type_str(f.field_type, subst), f.name) for f in tmpl.fields]
-            generated_struct_decls.append(StructDecl(mangled_name, new_fields, line=tmpl.line, type_params=[]))
+            new_fields = [transform_node(f, subst) for f in tmpl.fields]
+            st = StructDecl(mangled_name, new_fields, line=tmpl.line, type_params=[])
+            carry_meta(tmpl, st)
+            generated_struct_decls.append(st)
             
         curr_fns = list(worklist_fns)
         worklist_fns.clear()
         for fname, targs in curr_fns:
             tmpl = fn_templates[fname]
-            mapping = dict(zip(tmpl.type_params, targs))
-            subst = _TypeSubst(mapping)
+            subst = dict(zip(tmpl.type_params, targs))
             mangled_name = instantiated_fns[(fname, targs)]
             new_params = [(transform_type_str(pt, subst), pn) for pt, pn in tmpl.params]
             new_ret = transform_type_str(tmpl.return_type, subst) if tmpl.return_type else None
-            new_body = [transform_node(s, subst) for s in tmpl.body]
-            generated_fn_decls.append(FunctionDecl(mangled_name, new_params, new_ret, new_body, is_tool=tmpl.is_tool, line=tmpl.line, type_params=[]))
+            # A copy per instance: later passes write into the tree, and
+            # `half<int>` must not see what they did to `half<number>`.
+            new_body = [transform_node(s, subst) for s in copy.deepcopy(tmpl.body)]
+            fn = FunctionDecl(mangled_name, new_params, new_ret, new_body, is_tool=tmpl.is_tool, line=tmpl.line, type_params=[],
+                              defaults=[transform_node(d, subst) for d in copy.deepcopy(tmpl.defaults)])
+            carry_meta(tmpl, fn)
+            generated_fn_decls.append(fn)
             
     final_statements = generated_struct_decls + generated_fn_decls + transformed_stmts
     return Program(final_statements)

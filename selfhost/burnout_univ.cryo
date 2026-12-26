@@ -505,6 +505,7 @@ fn univMakePortable(string[] a) -> void ={
     int[] meBytes = read_bytes(self_exe());
     if (len(meBytes) == 0) { throw("[burnout portable] failed to read self executable"); }
     if (!write_bytes(dstExe, meBytes)) { throw("[burnout portable] failed to write " + dstExe); }
+    markExecutable(dstExe);
 
     // Copy stdlib files if available next to exe or in Cryo/lib
     string[] stdNames = ["math.cryo", "threads.cryo", "gfx.cryo", "pyro_ai.cryo", "store.cryo"];

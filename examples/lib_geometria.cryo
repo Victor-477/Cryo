@@ -23,8 +23,8 @@ fn perimetroCircle(number radius) -> number ={
 
 fn descreve(Shape f) -> string ={
     switch (f) {
-        case Forma_CIRCULO:  return "circle";
-        case Forma_SQUARE: return "quadrado";
+        case Shape_CIRCULO:  return "circle";
+        case Shape_SQUARE: return "quadrado";
         default:             return "triangulo";
     }
 }
