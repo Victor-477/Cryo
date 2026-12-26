@@ -1,0 +1,143 @@
+// ============================================================
+//  Cryo Standard Library — Collections (`@std/collections.cryo`)
+//
+//  Generic map/filter/reduce, stable sorting, grouping and set
+//  operations over arrays. No function changes its input.
+//
+//  Type arguments are written out: Cryo generics are not inferred.
+//  Needs function values: pyro, go, node and python.
+//
+//  Usage:
+//      import "@std/collections.cryo"
+//      struct Item { string name; string kind; number price; }
+//
+//      string[] names = arr_map<Item,string>(items, (Item i) => i.name);
+//      Item[] cheap   = arr_filter<Item>(items, (Item i) => i.price < 10.0);
+//      Item[] sorted  = arr_sort_by<Item>(items, (Item a, Item b) => a.price < b.price);
+//      map<string,Item[]> g = arr_group_by<Item>(items, (Item i) => i.kind);
+// ============================================================
+
+pub fn arr_map<T,U>(T[] xs, fn(T)->U f) -> U[] ={
+    U[] out = [];
+    for (T x in xs) { out.push(f(x)); }
+    return out;
+}
+
+pub fn arr_filter<T>(T[] xs, fn(T)->bool keep) -> T[] ={
+    T[] out = [];
+    for (T x in xs) { if (keep(x)) { out.push(x); } }
+    return out;
+}
+
+/// f(f(f(start, xs[0]), xs[1]), ...)
+pub fn arr_reduce<T,A>(T[] xs, A start, fn(A,T)->A f) -> A ={
+    A acc = start;
+    for (T x in xs) { acc = f(acc, x); }
+    return acc;
+}
+
+/// The index of the first element that passes, or -1.
+pub fn arr_find<T>(T[] xs, fn(T)->bool test_fn) -> int ={
+    for (int i = 0; i < len(xs); i++) { if (test_fn(xs[i])) { return i; } }
+    return -1;
+}
+
+/// False for an empty array.
+pub fn arr_any<T>(T[] xs, fn(T)->bool test_fn) -> bool ={
+    for (T x in xs) { if (test_fn(x)) { return true; } }
+    return false;
+}
+
+/// True for an empty array.
+pub fn arr_all<T>(T[] xs, fn(T)->bool test_fn) -> bool ={
+    for (T x in xs) { if (!test_fn(x)) { return false; } }
+    return true;
+}
+
+/// Merge sort. `less(a, b)` says whether a goes strictly before b; elements
+/// that are equal keep their original order.
+pub fn arr_sort_by<T>(T[] xs, fn(T,T)->bool less) -> T[] ={
+    int n = len(xs);
+    T[] a = [];
+    for (T x in xs) { a.push(x); }
+    int width = 1;
+    while (width < n) {
+        T[] b = [];
+        for (int lo = 0; lo < n; lo += width * 2) {
+            int mid = lo + width;
+            if (mid > n) { mid = n; }
+            int hi = lo + width * 2;
+            if (hi > n) { hi = n; }
+            int i = lo;
+            int j = mid;
+            while (i < mid || j < hi) {
+                // take the right side only when it is strictly smaller
+                if (i >= mid) { b.push(a[j]); j++; }
+                else if (j < hi && less(a[j], a[i])) { b.push(a[j]); j++; }
+                else { b.push(a[i]); i++; }
+            }
+        }
+        a = b;
+        width = width * 2;
+    }
+    return a;
+}
+
+/// key -> the elements with that key, in their original order.
+pub fn arr_group_by<T>(T[] xs, fn(T)->string key) -> map<string,T[]> ={
+    map<string,T[]> out = {};
+    for (T x in xs) {
+        string k = key(x);
+        T[] bucket = [];
+        if (has(out, k)) { bucket = out[k]; }
+        bucket.push(x);
+        out[k] = bucket;
+    }
+    return out;
+}
+
+/// key -> how many elements have it.
+pub fn arr_count_by<T>(T[] xs, fn(T)->string key) -> map<string,int> ={
+    map<string,int> out = {};
+    for (T x in xs) {
+        string k = key(x);
+        if (has(out, k)) { out[k] = out[k] + 1; } else { out[k] = 1; }
+    }
+    return out;
+}
+
+pub fn arr_sum_by<T>(T[] xs, fn(T)->number value) -> number ={
+    number total = 0.0;
+    for (T x in xs) { total = total + value(x); }
+    return total;
+}
+
+/// key -> element. When a key repeats, the last element wins.
+pub fn arr_index_by<T>(T[] xs, fn(T)->string key) -> map<string,T> ={
+    map<string,T> out = {};
+    for (T x in xs) { out[key(x)] = x; }
+    return out;
+}
+
+// ── Set operations, by value ─────────────────────────────────
+// Meant for int, number, string and bool, which `==` compares by value. Order
+// follows the first array and repeats are dropped.
+
+pub fn arr_union<T>(T[] a, T[] b) -> T[] ={
+    T[] out = [];
+    for (T x in a) { if (index_of(out, x) < 0) { out.push(x); } }
+    for (T x in b) { if (index_of(out, x) < 0) { out.push(x); } }
+    return out;
+}
+
+pub fn arr_intersect<T>(T[] a, T[] b) -> T[] ={
+    T[] out = [];
+    for (T x in a) { if (index_of(b, x) >= 0 && index_of(out, x) < 0) { out.push(x); } }
+    return out;
+}
+
+pub fn arr_difference<T>(T[] a, T[] b) -> T[] ={
+    T[] out = [];
+    for (T x in a) { if (index_of(b, x) < 0 && index_of(out, x) < 0) { out.push(x); } }
+    return out;
+}

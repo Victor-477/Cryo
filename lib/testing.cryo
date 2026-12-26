@@ -1,0 +1,79 @@
+// ============================================================
+//  Cryo Standard Library — Test assertions (`@std/testing.cryo`)
+//
+//  Assertions that say what they GOT, for use inside `test fn`.
+//  A bare `assert(a == b, "msg")` reports only the message, so a
+//  failing test sends you back to add a print. Arrays and maps
+//  compare by CONTENT here, while `==` on them compares identity.
+//
+//  Usage:
+//      import "@std/testing.cryo"
+//
+//      test fn adds() ={
+//          assert_eq(2 + 2, 4, "2+2");
+//          assert_eq([1, 2], [1, 2], "same contents");
+//          assert_throws(() => { throw("boom"); }, "boom", "it throws");
+//      }
+// ============================================================
+
+// One text per value, so that 1 and "1" stay different.
+fn _t_repr(any v) -> string ={
+    return json_encode(v);
+}
+
+/// Fails unless `got` and `want` have the same content.
+pub fn assert_eq(any got, any want, string label) ={
+    string g = _t_repr(got);
+    string w = _t_repr(want);
+    if (g != w) { throw(label + ": expected " + w + ", got " + g); }
+}
+
+/// Fails when `got` and `unwanted` have the same content.
+pub fn assert_ne(any got, any unwanted, string label) ={
+    string g = _t_repr(got);
+    if (g == _t_repr(unwanted)) { throw(label + ": both are " + g); }
+}
+
+pub fn assert_true(bool cond, string label) ={
+    if (!cond) { throw(label + ": expected true, got false"); }
+}
+
+pub fn assert_false(bool cond, string label) ={
+    if (cond) { throw(label + ": expected false, got true"); }
+}
+
+/// Fails unless |got - want| <= tolerance.
+pub fn assert_close(number got, number want, number tolerance, string label) ={
+    number d = got - want;
+    if (d < 0.0) { d = 0.0 - d; }
+    // `!(d <= t)` rather than `d > t`: NaN must fail, not slip through
+    if (!(d <= tolerance)) {
+        throw(label + ": expected " + to_string(want) + " +/- " + to_string(tolerance)
+              + ", got " + to_string(got));
+    }
+}
+
+/// Fails unless `needle` occurs in `text`.
+pub fn assert_contains(string text, string needle, string label) ={
+    if (!contains(text, needle)) {
+        throw(label + ": " + json_encode(needle) + " not found in " + json_encode(text));
+    }
+}
+
+/// Fails unless `f` throws a message containing `needle` ("" accepts any).
+/// Needs function values: pyro, go, node and python.
+pub fn assert_throws(fn()->void f, string needle, string label) ={
+    bool threw = false;
+    string msg = "";
+    try {
+        f();
+    } catch (string e) {
+        threw = true;
+        msg = e;
+    }
+    if (!threw) { throw(label + ": expected a throw, nothing was thrown"); }
+    if (needle != "" && !contains(msg, needle)) {
+        throw(label + ": expected a throw containing " + json_encode(needle)
+              + ", got " + json_encode(msg));
+    }
+}

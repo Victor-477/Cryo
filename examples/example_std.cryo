@@ -1,0 +1,42 @@
+// ============================================================
+//  The standard library working together (`@std/...`)
+//
+//  Reads a CSV of sales, checks it, groups it and prints a table.
+//
+//  Run:  python Burnout/cryoc.py Cryo/examples/example_std.cryo --backend pyro --run
+//  Also on --backend go, node and python.
+// ============================================================
+import "@std/csv.cryo"
+import "@std/cli.cryo"
+import "@std/collections.cryo"
+import "@std/table.cryo"
+import "@std/validate.cryo"
+
+const string SALES = "cliente;cnpj;valor\nPadaria São João;11.222.333/0001-81;120.50\nOficina Dois;12.ABC.345/01DE-35;80\nPadaria São João;11.222.333/0001-81;30\nLoja X;11.222.333/0001-99;15\n"
+
+struct Sale { string customer; number amount; }
+
+fn report(string format) ={
+    map<string,string>[] rows = csv_records(SALES, ";");
+    map<string,string>[] good = arr_filter<map<string,string>>(rows, (map<string,string> r) => is_cnpj(r["cnpj"]));
+    print("${len(rows)} linhas, ${len(rows) - len(good)} com CNPJ inválido");
+
+    Sale[] sales = arr_map<map<string,string>,Sale>(good, (map<string,string> r) =>
+        Sale { customer: r["cliente"], amount: parse_number(r["valor"]) ?? 0.0 });
+    map<string,Sale[]> by_customer = arr_group_by<Sale>(sales, (Sale s) => s.customer);
+
+    string[][] out = [];
+    for (string c in keys(by_customer)) {
+        number total = arr_sum_by<Sale>(by_customer[c], (Sale s) => s.amount);
+        out.push([c, to_string(len(by_customer[c])), "${total:.2f}"]);
+    }
+    if (format == "md") { print(table_markdown(["cliente", "vendas", "total"], out)); }
+    else { print(table_text(["cliente", "vendas", "total"], out)); }
+}
+
+CliSpec spec = cli_new("vendas", "Resumo de vendas por cliente");
+cli_option(spec, "format", "f", "text", "text ou md");
+CliArgs a = cli_parse(spec, args());
+if (a.help) { print(cli_help(spec)); }
+else if (a.error != "") { print(a.error); }
+else { report(a.values["format"]); }

@@ -1,0 +1,163 @@
+// ============================================================
+//  Cryo Standard Library — CSV (`@std/csv.cryo`)
+//
+//  RFC 4180: quoted fields, "" inside quotes, separators and line
+//  breaks inside a field, CRLF or LF. The separator is a parameter
+//  because spreadsheets in pt-BR locales write ';'.
+//
+//  Usage:
+//      import "@std/csv.cryo"
+//      string[][] rows = csv_parse(read_file("a.csv"), ",");
+//      for (map<string,string> r in csv_records(text, ";")) { print(r["nome"]); }
+// ============================================================
+
+// U+FEFF, written literally (and so invisible here): Cryo has no \u escape.
+const string _CSV_BOM = "﻿"
+
+fn _csv_check_sep(string sep) ={
+    if (len(sep) != 1 || sep == "\"" || sep == "\n" || sep == "\r") {
+        throw("[csv] the separator must be one character, and not a quote or a line break");
+    }
+}
+
+/// Parses text into rows of fields. A blank line is skipped, a leading UTF-8
+/// BOM is dropped. Throws on a quote that is never closed or on text glued to
+/// a closing quote, naming the line.
+pub fn csv_parse(string text, string sep) -> string[][] ={
+    _csv_check_sep(sep);
+    string[] cs = chars(strip_prefix(text, _CSV_BOM));
+    int n = len(cs);
+    string[][] rows = [];
+    string[] row = [];
+    string[] field = [];
+    bool quoted = false;       // this field began with a quote
+    int line = 1;
+    int i = 0;
+    while (i < n) {
+        string c = cs[i];
+        if (c == "\"" && len(field) == 0 && !quoted) {
+            int opened = line;
+            quoted = true;
+            i++;
+            bool closed = false;
+            while (i < n && !closed) {
+                if (cs[i] == "\"") {
+                    if (i + 1 < n && cs[i + 1] == "\"") {
+                        field.push("\"");
+                        i = i + 2;
+                    } else {
+                        closed = true;
+                        i++;
+                    }
+                } else {
+                    if (cs[i] == "\n") { line++; }
+                    field.push(cs[i]);
+                    i++;
+                }
+            }
+            if (!closed) { throw("[csv] line " + to_string(opened) + ": quote never closed"); }
+            continue;
+        }
+        if (c == sep) {
+            row.push(join(field, ""));
+            string[] f1 = [];
+            field = f1;
+            quoted = false;
+            i++;
+            continue;
+        }
+        if (c == "\n" || (c == "\r" && i + 1 < n && cs[i + 1] == "\n")) {
+            if (len(row) > 0 || len(field) > 0 || quoted) {
+                row.push(join(field, ""));
+                rows.push(row);
+            }
+            string[] r2 = [];
+            row = r2;
+            string[] f2 = [];
+            field = f2;
+            quoted = false;
+            line++;
+            if (c == "\r") { i = i + 2; } else { i++; }
+            continue;
+        }
+        if (quoted) {
+            throw("[csv] line " + to_string(line) + ": unexpected text after a closing quote");
+        }
+        field.push(c);
+        i++;
+    }
+    if (len(row) > 0 || len(field) > 0 || quoted) {
+        row.push(join(field, ""));
+        rows.push(row);
+    }
+    return rows;
+}
+
+fn _csv_field(string s, string sep) -> string ={
+    if (contains(s, sep) || contains(s, "\"") || contains(s, "\n") || contains(s, "\r")) {
+        return "\"" + replace(s, "\"", "\"\"") + "\"";
+    }
+    return s;
+}
+
+/// Rows back to text, quoting only where needed, each line ending in "\n".
+/// csv_parse(csv_format(rows, s), s) gives `rows` back.
+pub fn csv_format(string[][] rows, string sep) -> string ={
+    _csv_check_sep(sep);
+    string[] out = [];
+    for (string[] row in rows) {
+        string[] fs = [];
+        for (string f in row) { fs.push(_csv_field(f, sep)); }
+        string line = join(fs, sep);
+        // a row of one empty field would otherwise read back as a blank line
+        if (line == "" && len(row) == 1) { line = "\"\""; }
+        out.push(line + "\n");
+    }
+    return join(out, "");
+}
+
+/// The first row names the columns; every other row becomes a map. A row whose
+/// length differs from the header throws, rather than shifting every value.
+pub fn csv_records(string text, string sep) -> map<string,string>[] ={
+    string[][] rows = csv_parse(text, sep);
+    map<string,string>[] out = [];
+    if (len(rows) == 0) { return out; }
+    string[] head = rows[0];
+    for (int i = 1; i < len(rows); i++) {
+        string[] row = rows[i];
+        if (len(row) != len(head)) {
+            throw("[csv] record " + to_string(i) + ": " + to_string(len(row))
+                  + " field(s), the header has " + to_string(len(head)));
+        }
+        map<string,string> rec = {};
+        for (int j = 0; j < len(head); j++) { rec[head[j]] = row[j]; }
+        out.push(rec);
+    }
+    return out;
+}
+
+/// Records to text, with `columns` giving the header and its order. A column a
+/// record does not have is written empty.
+pub fn csv_from_records(map<string,string>[] records, string[] columns, string sep) -> string ={
+    string[][] rows = [];
+    rows.push(columns);
+    for (map<string,string> rec in records) {
+        string[] row = [];
+        for (string c in columns) {
+            if (has(rec, c)) { row.push(rec[c]); } else { row.push(""); }
+        }
+        rows.push(row);
+    }
+    return csv_format(rows, sep);
+}
+
+/// Neutralises a cell a spreadsheet would run as a formula (a value starting
+/// with = + - @ or a tab) by prefixing an apostrophe. Apply it to text that
+/// came from users before exporting; leave real negative numbers out of it.
+pub fn csv_safe_cell(string s) -> string ={
+    string c = substr(s, 0, 1);
+    if (c == "=" || c == "+" || c == "-" || c == "@" || c == "\t" || c == "\r") {
+        return "'" + s;
+    }
+    return s;
+}
