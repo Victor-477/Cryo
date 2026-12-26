@@ -2,6 +2,7 @@
 #  Cryo Compiler - Lexer  (v0.2)
 # ============================================================
 
+import os
 from enum import Enum, auto
 from dataclasses import dataclass
 from typing import Optional, List
@@ -319,46 +320,93 @@ class Lexer:
                 is_float = True
         return Token(TokenType.FLOAT_LIT if is_float else TokenType.INT_LIT, num, sl, sc)
 
+    def _read_block_string(self, sl, sc):
+        """`\"\"\"` … `\"\"\"`: text over several lines, written at the indentation of
+        the code around it.
+
+        The line break after the opening quotes and the one before the closing
+        quotes are not part of the text, and the indentation every line shares
+        (the closing quotes' line included) is removed. Escapes and `${…}` work
+        as in any other string.
+        """
+        start = self.pos + 3
+        end = start
+        while True:
+            end = self.source.find('"""', end)
+            if end < 0:
+                self._error("Unterminated string")
+            back = end
+            while back > start and self.source[back - 1] == '\\':
+                back -= 1
+            if (end - back) % 2 == 0:
+                break
+            end += 1
+        while self.pos < end + 3:
+            self._advance()
+        text = self.source[start:end].replace('\r\n', '\n')
+        lines = text.split('\n')
+        if len(lines) > 1:
+            if not lines[0].strip():
+                lines = lines[1:]
+            closing = not lines[-1].strip()
+            shared = [l[:len(l) - len(l.lstrip())] for i, l in enumerate(lines)
+                      if l.strip() or (closing and i == len(lines) - 1)]
+            cut = len(os.path.commonprefix(shared)) if shared else 0
+            if closing:
+                lines = lines[:-1]
+            text = '\n'.join(l[cut:] for l in lines)
+        inner = Lexer('')
+        inner.source, inner.line, inner.col = text, sl, sc
+        out = ''
+        while inner.pos < len(text):
+            out += inner._string_char()
+        return Token(TokenType.STR_LIT, out, sl, sc)
+
+    def _string_char(self):
+        """The next character of a string's text, with an escape resolved."""
+        if self._peek() == '\\':
+            self._advance()
+            esc = self._advance()
+            # 11.39 — `\$` has to survive as an ESCAPE rather than collapse
+            # to a bare '$'. The parser re-scans this value for `${…}` and
+            # interpolates whatever it finds, so unescaping here left it no
+            # way to tell `\${x}` from `${x}` — and there was then no way to
+            # write a literal `${…}` in a Cryo string at all. Neither pass
+            # was wrong on its own; the information was simply dropped
+            # between them.
+            #
+            # The marker is NUL, not a backslash. A backslash cannot work:
+            # `\\${x}` (an escaped backslash, then a REAL interpolation)
+            # unescapes to a backslash followed by `${`, which is
+            # byte-identical to what `\${x}` would leave — the two cases
+            # become indistinguishable and one of them silently gets the
+            # wrong answer. NUL cannot appear in Cryo source, so it cannot
+            # collide with anything. Consumed in parser._string_literal.
+            if esc == '$':
+                return ESC_DOLLAR
+            else:
+                # `r` was missing, and the fallback below turns an unknown
+                # escape into the character itself — so `"\r"` lexed as the
+                # LETTER r, silently. No literal could contain a carriage
+                # return, which is what every line of CRLF text ends with.
+                # Found by 13.5's trim_start/trim_end tests, where
+                # trim(s) and trim_start(trim_end(s)) disagreed on a string
+                # whose "\r" was not one.
+                #
+                # `\0` is deliberately NOT here: NUL is the ESC_DOLLAR
+                # marker above, and a literal one would be indistinguishable
+                # from an escaped `${`.
+                return {'n': '\n', 't': '\t', 'r': '\r', '\\': '\\',
+                      '"': '"', "'": "'"}.get(esc, esc)
+        return self._advance()
+
     def _read_string(self, sl, sc):
+        if self.source.startswith('"""', self.pos):
+            return self._read_block_string(sl, sc)
         quote = self._advance()
         s = ''
         while self.pos < len(self.source) and self._peek() != quote:
-            if self._peek() == '\\':
-                self._advance()
-                esc = self._advance()
-                # 11.39 — `\$` has to survive as an ESCAPE rather than collapse
-                # to a bare '$'. The parser re-scans this value for `${…}` and
-                # interpolates whatever it finds, so unescaping here left it no
-                # way to tell `\${x}` from `${x}` — and there was then no way to
-                # write a literal `${…}` in a Cryo string at all. Neither pass
-                # was wrong on its own; the information was simply dropped
-                # between them.
-                #
-                # The marker is NUL, not a backslash. A backslash cannot work:
-                # `\\${x}` (an escaped backslash, then a REAL interpolation)
-                # unescapes to a backslash followed by `${`, which is
-                # byte-identical to what `\${x}` would leave — the two cases
-                # become indistinguishable and one of them silently gets the
-                # wrong answer. NUL cannot appear in Cryo source, so it cannot
-                # collide with anything. Consumed in parser._string_literal.
-                if esc == '$':
-                    s += ESC_DOLLAR
-                else:
-                    # `r` was missing, and the fallback below turns an unknown
-                    # escape into the character itself — so `"\r"` lexed as the
-                    # LETTER r, silently. No literal could contain a carriage
-                    # return, which is what every line of CRLF text ends with.
-                    # Found by 13.5's trim_start/trim_end tests, where
-                    # trim(s) and trim_start(trim_end(s)) disagreed on a string
-                    # whose "\r" was not one.
-                    #
-                    # `\0` is deliberately NOT here: NUL is the ESC_DOLLAR
-                    # marker above, and a literal one would be indistinguishable
-                    # from an escaped `${`.
-                    s += {'n': '\n', 't': '\t', 'r': '\r', '\\': '\\',
-                          '"': '"', "'": "'"}.get(esc, esc)
-            else:
-                s += self._advance()
+            s += self._string_char()
         if self.pos >= len(self.source):
             self._error("Unterminated string")
         self._advance()

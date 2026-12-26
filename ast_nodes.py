@@ -1,6 +1,7 @@
 # ============================================================
 #  Cryo Compiler - AST Nodes  (v0.2)
 # ============================================================
+import copy
 from dataclasses import dataclass, field, fields
 from typing import Optional, List, Any, Tuple, Dict
 
@@ -39,6 +40,40 @@ def carry_meta(src, dst):
     if ln and not getattr(dst, 'line', 0):
         setattr(dst, 'line', ln)
 
+def map_children(node, fn):
+    """`node` with `fn` applied to every child node, wherever it is held.
+
+    Children live in plain fields, in lists, and in lists of tuples (a map
+    literal's pairs, a struct literal's fields). A pass that spells those out
+    class by class silently skips whatever class it forgot — generic code
+    inside a `match` or a `try` was never monomorphized for exactly that
+    reason — so a pass handles the classes it has something to say about and
+    hands the rest to this.
+
+    Returns `node` itself when nothing changed; otherwise a copy, carrying the
+    source position and any other attribute along.
+    """
+    def go(v):
+        if isinstance(v, (Node, EnumMember)):
+            return fn(v) if isinstance(v, Node) else v
+        if isinstance(v, (list, tuple)):
+            new = [go(x) for x in v]
+            if all(a is b for a, b in zip(new, v)):
+                return v
+            return type(v)(new)
+        return v
+
+    out = node
+    for f in fields(node):
+        old = getattr(node, f.name)
+        new = go(old)
+        if new is not old:
+            if out is node:
+                out = copy.copy(node)
+            setattr(out, f.name, new)
+    return out
+
+
 @dataclass
 class Program(Node):
     statements: List[Node]
@@ -49,6 +84,16 @@ class Program(Node):
 class StructField(Node):
     field_type: str
     name:       str
+    default:    Optional[Node] = None   # `int qtd = 1;` — filled in by typecheck.resolve
+    line:       int = 0
+
+@dataclass
+class TypeAliasDecl(Node):
+    """`type Id = int;` — expanded away before generics (generics.expand_aliases)."""
+    name:        str
+    target_type: str
+    line:        int = 0
+    is_pub:      bool = False
 
 @dataclass
 class StructDecl(Node):
@@ -178,6 +223,10 @@ class FunctionDecl(Node):
     type_params: List[str] = field(default_factory=list)
     type_bounds: Dict[str, str] = field(default_factory=dict)
     is_pub:      bool = False
+    # Default value of each parameter (None = required); [] when there are none.
+    # Carried on the node, not in a parser table, so a caller in ANOTHER module
+    # gets them too.
+    defaults:    List[Optional[Node]] = field(default_factory=list)
 
 @dataclass
 class Block(Node):
@@ -227,11 +276,11 @@ class TryCatch(Node):
 
 @dataclass
 class Break(Node):
-    pass
+    label: Optional[str] = None   # `break outer;` — lowered by the parser
 
 @dataclass
 class Continue(Node):
-    pass
+    label: Optional[str] = None
 
 @dataclass
 class SwitchCase(Node):
@@ -397,6 +446,15 @@ class StructInit(Node):
     struct_name: str
     fields:      List[Tuple[str, Node]]
     type_args:   List[str] = field(default_factory=list)
+    base:        Optional[Node] = None   # `T { ...base, f: v }`
+    line:        int = 0
+
+@dataclass
+class NamedArg(Node):
+    """`f(qtd: 3)` — put in its parameter's position by typecheck.resolve."""
+    name:  str
+    value: Node
+    line:  int = 0
 
 @dataclass
 class Lambda(Node):
@@ -414,3 +472,14 @@ class Identifier(Node):
 class Literal(Node):
     kind:  str
     value: Any
+
+
+def variant_tag(spelled: str, enum: Optional[str]) -> str:
+    """The variant a pattern names: `Ok` and `Result_Ok` are both `Ok`.
+
+    Only the enum's own name comes off. The code generators used to keep what
+    followed the LAST underscore, so a variant called `Not_Found` was compared
+    with `Found` and its arm never ran.
+    """
+    prefix = f"{enum}_" if enum else None
+    return spelled[len(prefix):] if prefix and spelled.startswith(prefix) else spelled

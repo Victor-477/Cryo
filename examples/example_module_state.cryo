@@ -13,7 +13,7 @@
 //  node emits it at module scope, so all engines agree.
 // ============================================================
 
-int[] tasks   = ["write", "test"];
+string[] tasks = ["write", "test"];
 int  completed = 0;
 string title  = "sprint";
 

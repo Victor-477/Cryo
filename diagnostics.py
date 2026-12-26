@@ -152,8 +152,17 @@ def render_all(source: Optional[str], items: Sequence, path: Optional[str] = Non
     """
     blocks = []
     for it in items[:limit]:
-        line, message, needle, note = (list(it) + [None, None, ''])[:4]
-        blocks.append(render(source, line, message, path, needle, note or ''))
+        line, message, needle, note, file = (list(it) + [None, None, '', None])[:5]
+        src, where = source, path
+        if file:
+            # A finding inside an imported module carries that module's line
+            # numbers; quoting the importer's text at them shows a stranger.
+            try:
+                with open(file, encoding='utf-8') as f:
+                    src, where = f.read(), file
+            except OSError:
+                src = None
+        blocks.append(render(src, line, message, where, needle, note or ''))
     out = '\n\n'.join(blocks)
     if len(items) > limit:
         out += f"\n\n  … and {len(items) - limit} more"
@@ -293,6 +302,38 @@ ERROR_CATALOG = {
         "explanation": "Strings in Cryo are immutable (`s[i] = ...` is forbidden) and `const` bindings cannot be reassigned.",
         "bad_example": 'string s = "abc";\ns[0] = "z";',
         "good_example": 'string s = "abc";\ns = "z" + substr(s, 1, 2);',
+    },
+    "CRY-E0210": {
+        "category": "semantic",
+        "severity": "error",
+        "title": 'Type mismatch',
+        "explanation": 'A value of one type was put where another is declared: an initialiser, an assignment, an argument, a returned value, an element or a field. An `int` is accepted where a `number` is expected; every other conversion is written out.',
+        "bad_example": 'int total = "12";',
+        "good_example": 'int total = to_int("12");',
+    },
+    "CRY-E0211": {
+        "category": "semantic",
+        "severity": "error",
+        "title": 'Value may be null',
+        "explanation": 'An optional (`T?`) was used where a value that is always there is needed. Test it first, give a default with `??`, or assert it with `!`.',
+        "bad_example": 'fn find(int id) -> int? ={ return null; }\nint x = find(1);',
+        "good_example": 'fn find(int id) -> int? ={ return null; }\nint x = find(1) ?? 0;',
+    },
+    "CRY-E0212": {
+        "category": "semantic",
+        "severity": "error",
+        "title": 'Unknown type',
+        "explanation": 'A declaration names a type that is neither built in nor declared or imported in this program.',
+        "bad_example": 'struct Order { int id; }\nOrdr o = null;',
+        "good_example": 'struct Order { int id; }\nOrder o = Order { id: 1 };',
+    },
+    "CRY-E0213": {
+        "category": "semantic",
+        "severity": "error",
+        "title": 'Missing return',
+        "explanation": 'A function that declares a return type can reach its end without returning.',
+        "bad_example": 'fn sign(int x) -> int ={\n    if (x > 0) { return 1; }\n}',
+        "good_example": 'fn sign(int x) -> int ={\n    if (x > 0) { return 1; }\n    return -1;\n}',
     },
     # Traits & Generics (CRY-E0300..E0399)
     "CRY-E0300": {
@@ -529,6 +570,17 @@ def classify_error(category: str, message: str, rule: Optional[str] = None) -> s
     if cat == "codegen":
         return "CRY-E0600"
 
+    if "[type error]" in low:
+        if "unknown type" in low or "unknown struct" in low:
+            return "CRY-E0212"
+        if "may be null" in low or " null" in low:
+            return "CRY-E0211"
+        if "can reach its end" in low:
+            return "CRY-E0213"
+        if "no field" in low or "given twice in" in low:
+            return "CRY-E0206"
+        return "CRY-E0210"
+
     # Semantic (default)
     if "undeclared" in low or "not declared" in low:
         return "CRY-E0201"
@@ -744,9 +796,16 @@ def collect_diagnostics(source: str, path: Optional[str] = None,
 
     # 5. Semantic
     for item in semantic.detailed_findings(resolved):
-        line, msg, needle, note = (list(item) + [None, None, ''])[:4]
-        out.append(make_diagnostic(path, line or 1, msg, category="semantic",
-                                   source=source, needle=needle,
+        line, msg, needle, note, file = (list(item) + [None, None, '', None])[:5]
+        esrc = source
+        if file:
+            try:
+                with open(file, encoding='utf-8') as f:
+                    esrc = f.read()
+            except OSError:
+                esrc = None
+        out.append(make_diagnostic(file or path, line or 1, msg, category="semantic",
+                                   source=esrc, needle=needle,
                                    suggestion=note or ''))
 
     # 6. Foreign blocks

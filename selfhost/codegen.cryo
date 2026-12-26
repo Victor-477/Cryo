@@ -984,6 +984,121 @@ fn cgFieldAssign(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, s
 }
 
 // block '{ ... }' -> statements (consumes '{' and '}')
+// ── jumps out of `try` ────────────────────────────────────
+//
+// `brk` and `cont` hold the jumps a loop still has to patch. They also carry
+// what a jump has to undo on its way out: while a `try` is open, `brk` holds a
+// NEGATIVE entry for it, which no code position can be.
+//
+//   brk = [n, <n entries of the tries outside this loop>, jumps and tries…]
+//
+//   -1          a try with only a handler to drop
+//   -(10 + p)   the same, and its `finally` block starts at token p
+//
+// A `break` undoes the tries after the header; a `return` undoes those in the
+// header too. Without this the handler stayed installed after the jump, and
+// the next `throw` landed in a `catch` the program had already left.
+// What a try's entry becomes once it is closed: not a try, not a jump.
+fn noTry() -> int ={ return 1099511627776; }
+
+fn loopCtx(int[] outer) -> int[] ={
+    int[] ctx = [0];
+    int i = 1;
+    while (i < len(outer)) {
+        if (outer[i] < 0) { ctx.push(outer[i]); ctx[0] = ctx[0] + 1; }
+        i = i + 1;
+    }
+    return ctx;
+}
+
+// Everything up to `n` entries, as the context a `finally` run early has:
+// it is outside the try it belongs to.
+fn ctxUpTo(int[] ctx, int n) -> int[] ={
+    int[] out = [0];
+    int i = 1;
+    while (i < n) {
+        if (ctx[i] < 0) { out.push(ctx[i]); out[0] = out[0] + 1; }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ctxHasFinally(int[] ctx) -> bool ={
+    int i = 1;
+    while (i < len(ctx)) { if (ctx[i] <= -10) { return true; } i = i + 1; }
+    return false;
+}
+
+// Undo the open tries, innermost first, down to entry `from` of the context.
+fn leaveTries(string[] tt, string[] tv, int[] code, string[] cp, string[] sl, string[] fns, int[] ctx, int from) -> void ={
+    int i = len(ctx) - 1;
+    while (i >= from) {
+        int e = ctx[i];
+        if (e < 0) { code.push(114); }                       // TRYPOP
+        if (e <= -10) {
+            int[] at = [0 - e - 10];
+            int[] fb = ctxUpTo(ctx, i);
+            int[] fc = [];
+            cgBlock(tt, tv, at, code, cp, sl, fns, fb, fc);
+        }
+        i = i - 1;
+    }
+}
+
+// Index of the first try entry of `ctx` that is not among the `n` outermost.
+fn triesFrom(int[] ctx, int n) -> int ={
+    int seen = 0;
+    int i = 1;
+    while (i < len(ctx)) {
+        if (ctx[i] < 0) { seen = seen + 1; if (seen > n) { return i; } }
+        i = i + 1;
+    }
+    return i;
+}
+
+// RET with the value on top of the stack.
+fn cgRet(string[] tt, string[] tv, int[] code, string[] cp, string[] sl, string[] fns, int[] ctx) -> void ={
+    if (ctxHasFinally(ctx)) {
+        int tmp = slotOf(sl, "__ret" + to_string(len(code)));
+        emStore(code, tmp);
+        leaveTries(tt, tv, code, cp, sl, fns, ctx, 1);
+        emLoad(code, tmp);
+    } else {
+        leaveTries(tt, tv, code, cp, sl, fns, ctx, 1);
+    }
+    code.push(65);
+}
+
+// Point every jump of `ctx` recorded so far at `target`.
+fn patchCtx(int[] code, int[] ctx, int target) -> void ={
+    int i = ctx[0] + 1;
+    while (i < len(ctx)) {
+        if (ctx[i] >= 0 && ctx[i] != noTry()) { patchI32(code, ctx[i], target - (ctx[i] + 4)); }
+        i = i + 1;
+    }
+}
+
+// The same for a `continue` list, whose header is one count.
+fn patchCont(int[] code, int[] ctx, int target) -> void ={
+    int i = 1;
+    while (i < len(ctx)) {
+        patchI32(code, ctx[i], target - (ctx[i] + 4));
+        i = i + 1;
+    }
+}
+
+// Token position of the block after the one that starts at `p` (a `{`).
+fn skipBlock(string[] tt, int p) -> int ={
+    int d = 0;
+    int i = p;
+    while (i < len(tt)) {
+        if (tt[i] == "LBRACE") { d = d + 1; }
+        if (tt[i] == "RBRACE") { d = d - 1; if (d == 0) { return i + 1; } }
+        i = i + 1;
+    }
+    return i;
+}
+
 fn cgBlock(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[] sl, string[] fns, int[] brk, int[] cont) -> void ={
     if (cpt(tt, pos) == "LBRACE") { cadv(pos); }
     while (cpt(tt, pos) != "RBRACE" && cpt(tt, pos) != "EOF") {
@@ -999,12 +1114,16 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
     if (t == "BREAK") {
         cadv(pos);
         if (cpt(tt, pos) == "SEMICOLON") { cadv(pos); }
+        if (len(brk) > 0) { leaveTries(tt, tv, code, cp, sl, fns, brk, brk[0] + 1); }
         int jb = emJmp(code, 48); brk.push(jb);
         return;
     }
     if (t == "CONTINUE") {
         cadv(pos);
         if (cpt(tt, pos) == "SEMICOLON") { cadv(pos); }
+        // `cont` is [tries open outside the loop, jumps…], unless a switch sits
+        // in between: it passes the loop's own list through.
+        if (len(cont) > 0) { leaveTries(tt, tv, code, cp, sl, fns, brk, triesFrom(brk, cont[0])); }
         int jc = emJmp(code, 48); cont.push(jc);
         return;
     }
@@ -1013,10 +1132,11 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
         cadv(pos);
         if (cpt(tt, pos) == "SEMICOLON" || cpt(tt, pos) == "RBRACE") {
             if (cpt(tt, pos) == "SEMICOLON") { cadv(pos); }
-            code.push(4); code.push(65);   // NULL; RET
+            code.push(4);                  // NULL
+            cgRet(tt, tv, code, cp, sl, fns, brk);
         } else {
             cgExpr(tt, tv, pos, code, cp, sl, fns);
-            code.push(65);                 // RET
+            cgRet(tt, tv, code, cp, sl, fns, brk);
             if (cpt(tt, pos) == "SEMICOLON") { cadv(pos); }
         }
         return;
@@ -1052,16 +1172,14 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
         cgExpr(tt, tv, pos, code, cp, sl, fns);
         if (cpt(tt, pos) == "RPAREN") { cadv(pos); }
         int jExit = emJmp(code, 49);       // JMPF
-        int[] wbrk = [];
-        int[] wcont = [];
+        int[] wbrk = loopCtx(brk);
+        int[] wcont = [wbrk[0]];
         cgBlock(tt, tv, pos, code, cp, sl, fns, wbrk, wcont);
         int jBack = emJmp(code, 48);       // JMP
         patchI32(code, jBack, loopStart - (jBack + 4));
         patchI32(code, jExit, len(code) - (jExit + 4));
-        int wi = 0;                                        // continue -> loopStart (re-test)
-        while (wi < len(wcont)) { patchI32(code, wcont[wi], loopStart - (wcont[wi] + 4)); wi = wi + 1; }
-        wi = 0;                                            // break -> here (loop end)
-        while (wi < len(wbrk)) { patchI32(code, wbrk[wi], len(code) - (wbrk[wi] + 4)); wi = wi + 1; }
+        patchCont(code, wcont, loopStart);   // continue -> loopStart (re-test)
+        patchCtx(code, wbrk, len(code));   // break -> here (loop end)
         return;
     }
     // for (init; cond; upd) { ... }   OR   for (T x in coll) { ... }
@@ -1114,8 +1232,8 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
                 // `..` stops before the end, `..=` includes it.
                 if (rangeTok == "RANGE_INCL") { code.push(36); } else { code.push(34); }
                 int rExit = emJmp(code, 49);               // JMPF exit
-                int[] rbrk = [];
-                int[] rcont = [];
+                int[] rbrk = loopCtx(brk);
+                int[] rcont = [rbrk[0]];
                 cgBlock(tt, tv, pos, code, cp, sl, fns, rbrk, rcont);
                 int rCont = len(code);                     // continue lands on the step
                 emLoad(code, xSlot); emConst(code, addInt(cp, 1)); code.push(16);
@@ -1123,10 +1241,8 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
                 int rBack = emJmp(code, 48);               // JMP rStart
                 patchI32(code, rBack, rStart - (rBack + 4));
                 patchI32(code, rExit, len(code) - (rExit + 4));
-                int rq = 0;
-                while (rq < len(rcont)) { patchI32(code, rcont[rq], rCont - (rcont[rq] + 4)); rq = rq + 1; }
-                rq = 0;
-                while (rq < len(rbrk)) { patchI32(code, rbrk[rq], len(code) - (rbrk[rq] + 4)); rq = rq + 1; }
+                patchCont(code, rcont, rCont);
+                patchCtx(code, rbrk, len(code));
                 return;
             }
             emStore(code, itSlot);                         // __it = coll
@@ -1139,8 +1255,8 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
             int jExit = emJmp(code, 49);                   // JMPF exit
             emLoad(code, itSlot); emLoad(code, ixSlot); code.push(98);   // INDEX
             emStore(code, xSlot);                          // x = __it[__i]
-            int[] fbrk = [];
-            int[] fcont = [];
+            int[] fbrk = loopCtx(brk);
+            int[] fcont = [fbrk[0]];
             cgBlock(tt, tv, pos, code, cp, sl, fns, fbrk, fcont);       // body
             int contTarget = len(code);                    // increment = continue target
             emLoad(code, ixSlot); emConst(code, addInt(cp, 1)); code.push(16);   // __i + 1
@@ -1148,10 +1264,8 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
             int jBack = emJmp(code, 48);                   // JMP loopStart
             patchI32(code, jBack, loopStart - (jBack + 4));
             patchI32(code, jExit, len(code) - (jExit + 4));
-            int fq = 0;
-            while (fq < len(fcont)) { patchI32(code, fcont[fq], contTarget - (fcont[fq] + 4)); fq = fq + 1; }
-            fq = 0;
-            while (fq < len(fbrk)) { patchI32(code, fbrk[fq], len(code) - (fbrk[fq] + 4)); fq = fq + 1; }
+            patchCont(code, fcont, contTarget);
+            patchCtx(code, fbrk, len(code));
             return;
         }
         // C-style: for (init; cond; upd) { body }
@@ -1169,8 +1283,8 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
             cgStmt(tt, tv, pos, upd, cp, sl, fns, brk, cont);         // e.g. i = i + 1  (no ';')
         }
         if (cpt(tt, pos) == "RPAREN") { cadv(pos); }
-        int[] cbrk = [];
-        int[] ccont = [];
+        int[] cbrk = loopCtx(brk);
+        int[] ccont = [cbrk[0]];
         cgBlock(tt, tv, pos, code, cp, sl, fns, cbrk, ccont);         // body
         int contTarget = len(code);                        // update runs here = continue target
         int u = 0;
@@ -1178,10 +1292,8 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
         int jBack = emJmp(code, 48);                       // JMP loopStart
         patchI32(code, jBack, loopStart - (jBack + 4));
         patchI32(code, jExit, len(code) - (jExit + 4));
-        int cq = 0;
-        while (cq < len(ccont)) { patchI32(code, ccont[cq], contTarget - (ccont[cq] + 4)); cq = cq + 1; }
-        cq = 0;
-        while (cq < len(cbrk)) { patchI32(code, cbrk[cq], len(code) - (cbrk[cq] + 4)); cq = cq + 1; }
+        patchCont(code, ccont, contTarget);
+        patchCtx(code, cbrk, len(code));
         return;
     }
     // switch (subj) { case v: ...  case a: case b: ...  default: ... }
@@ -1194,6 +1306,8 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
         int subjSlot = slotOf(sl, "__sw" + to_string(len(code)));
         emStore(code, subjSlot);
         if (cpt(tt, pos) == "LBRACE") { cadv(pos); }
+        // `break` leaves the switch; `continue` goes on to the loop around it.
+        int[] sbrk = loopCtx(brk);
         int[] endJumps = [];                        // body ends -> l_end
         while (cpt(tt, pos) != "RBRACE" && cpt(tt, pos) != "EOF") {
             if (cpt(tt, pos) == "CASE") {
@@ -1216,7 +1330,7 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
                 }
                 while (cpt(tt, pos) != "CASE" && cpt(tt, pos) != "DEFAULT"
                     && cpt(tt, pos) != "RBRACE" && cpt(tt, pos) != "EOF") {
-                    cgStmt(tt, tv, pos, code, cp, sl, fns, brk, cont);
+                    cgStmt(tt, tv, pos, code, cp, sl, fns, sbrk, cont);
                 }
                 int je = emJmp(code, 48);           // JMP -> l_end (break)
                 endJumps.push(je);
@@ -1226,7 +1340,7 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
                 if (cpt(tt, pos) == "COLON") { cadv(pos); }
                 while (cpt(tt, pos) != "CASE" && cpt(tt, pos) != "DEFAULT"
                     && cpt(tt, pos) != "RBRACE" && cpt(tt, pos) != "EOF") {
-                    cgStmt(tt, tv, pos, code, cp, sl, fns, brk, cont);   // reached by fall-through
+                    cgStmt(tt, tv, pos, code, cp, sl, fns, sbrk, cont);   // reached by fall-through
                 }
             } else {
                 cadv(pos);                          // safety
@@ -1238,6 +1352,7 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
             patchI32(code, endJumps[ei], len(code) - (endJumps[ei] + 4));
             ei = ei + 1;
         }
+        patchCtx(code, sbrk, len(code));
         return;
     }
     // match subj { Pattern(vars) => body   ...   _ => body }
@@ -1305,12 +1420,35 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
     // TRYPUSH(catch, slot); <try>; TRYPOP; JMP finally; catch:<catch>; finally:<finally>
     if (t == "TRY") {
         cadv(pos);                                  // 'try'
+        int finAt = skipBlock(tt, pos[0]);          // is there a `finally`, and where
+        if (finAt < len(tt) && tt[finAt] == "CATCH") {
+            while (finAt < len(tt) && tt[finAt] != "LBRACE") { finAt = finAt + 1; }
+            finAt = skipBlock(tt, finAt);
+        }
+        bool hasFin = finAt < len(tt) && tt[finAt] == "FINALLY";
+        int outerAt = len(brk);
+        int excSlot = 0;
+        int relX = 0;
+        if (hasFin) {
+            // A handler around the whole: a throw from the catch runs the
+            // block and is thrown again.
+            excSlot = slotOf(sl, "__exc" + to_string(len(code)));
+            code.push(113);
+            relX = len(code);
+            code.push(0); code.push(0); code.push(0); code.push(0);
+            code.push(0); code.push(0);
+            patchU16(code, relX + 4, excSlot);
+            brk.push(0 - 10 - (finAt + 1));
+        }
+        int tryAt = len(brk);
+        brk.push(-1);
         code.push(113);                             // OP_TRYPUSH
         int relAt = len(code);
         code.push(0); code.push(0); code.push(0); code.push(0);   // i32 rel (to catch)
         int slotAt = len(code);
         code.push(255); code.push(255);             // u16 catch slot (0xFFFF placeholder)
         cgBlock(tt, tv, pos, code, cp, sl, fns, brk, cont);    // try body
+        brk[tryAt] = noTry();
         code.push(114);                             // OP_TRYPOP
         int jFin = emJmp(code, 48);                 // JMP -> finally (normal path)
         patchI32(code, relAt, len(code) - (relAt + 6));   // catch target (after 6-byte operand)
@@ -1324,9 +1462,18 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
         }
         cgBlock(tt, tv, pos, code, cp, sl, fns, brk, cont);    // catch body
         patchI32(code, jFin, len(code) - (jFin + 4));    // finally target
-        if (cpt(tt, pos) == "FINALLY") {
-            cadv(pos);
+        if (hasFin) {
+            brk[outerAt] = noTry();
+            code.push(114);
+            cadv(pos);                              // 'finally'
+            int[] again = [pos[0]];
             cgBlock(tt, tv, pos, code, cp, sl, fns, brk, cont);
+            int jDone = emJmp(code, 48);
+            patchI32(code, relX, len(code) - (relX + 6));
+            cgBlock(tt, tv, again, code, cp, sl, fns, brk, cont);
+            emLoad(code, excSlot);
+            code.push(115);                         // OP_THROW
+            patchI32(code, jDone, len(code) - (jDone + 4));
         }
         return;
     }
@@ -1482,8 +1629,8 @@ fn compileFunction(string[] tt, string[] tv, int[] pos, int[] fcode, string[] cp
     if (cpt(tt, pos) == "BODY_ASSIGN") { cadv(pos); }
     if (cpt(tt, pos) == "ASSIGN") { cadv(pos); }
     if (cpt(tt, pos) == "LBRACE") { cadv(pos); }
-    int[] fnBrk = [];                       // function top level: no enclosing loop
-    int[] fnCont = [];
+    int[] fnBrk = [0];                       // function top level: no enclosing loop
+    int[] fnCont = [0];
     while (cpt(tt, pos) != "RBRACE" && cpt(tt, pos) != "EOF") {
         cgStmt(tt, tv, pos, fcode, cp, sl, fns, fnBrk, fnCont);
     }
@@ -1549,8 +1696,8 @@ fn compile(string src, string outPath) -> bool ={
     int[] fNameIdx = [];
     string[] mainSl = [];
 
-    int[] mBrk = [];                        // top level: no enclosing loop
-    int[] mCont = [];
+    int[] mBrk = [0];                        // top level: no enclosing loop
+    int[] mCont = [0];
     int[] pos = [0];
     while (cpt(tt, pos) != "EOF") {
         // `fn name(` declares a function; `fn(` is a function TYPE starting a

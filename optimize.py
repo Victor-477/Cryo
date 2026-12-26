@@ -370,7 +370,7 @@ class _Rewriter:
         if isinstance(node, StructInit):
             return StructInit(node.struct_name,
                               [(f, self.expr(v)) for f, v in node.fields],
-                              type_args=node.type_args)
+                              type_args=node.type_args, line=node.line)
         if isinstance(node, CastExpr):
             return CastExpr(self.expr(node.expr), node.target_type)
         if isinstance(node, UnwrapExpr):
@@ -915,6 +915,11 @@ def _optimize_body(body: List[Node], module_names: Set[str],
             new_body = _licm_block(new_body, module_names, report=report, hits=round_hits)
 
         reads = _read_counts(new_body)
+        # A local that is written and never read still needs its declaration:
+        # `int i = 0; …; i = 0;` lost the first half and kept the second, and
+        # the backend then met an assignment to nothing.
+        for name in _assigned_names(new_body):
+            reads[name] = reads.get(name, 0) + 1
         pruned = _prune_dead(new_body, reads, module_names, report=report, hits=round_hits)
 
         if total_hits is not None:

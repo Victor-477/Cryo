@@ -168,6 +168,13 @@ fn readBeU64(int[] b, int off) -> int ={
     return v;
 }
 
+// write_bytes creates an ordinary file, and on Linux and macOS an ordinary file
+// is not a program: the bundle was complete and would not start.
+fn markExecutable(string path) -> void ={
+    if (env("OS") == "Windows_NT") { return; }
+    exec("/bin/chmod 755 '" + replace(path, "'", "'\\''") + "'");
+}
+
 fn bundleExecutable(string pyroPath, string outExe) -> bool ={
     string me = self_exe();
     if (me == "") {
@@ -207,8 +214,8 @@ fn bundleExecutable(string pyroPath, string outExe) -> bool ={
     out.push(80); out.push(89); out.push(82); out.push(79);
     out.push(66); out.push(78); out.push(68); out.push(49);
     bool ok = write_bytes(outExe, out);
+    if (ok) { markExecutable(outExe); }
     if (ok) {
-        univMarkExecutable(outExe);
         print("[cryoc_native] bundled standalone executable -> " + outExe + " (" + to_string(len(out)) + " bytes)");
     } else {
         print("[cryoc_native] error: could not write " + outExe);
