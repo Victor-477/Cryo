@@ -1,6 +1,7 @@
 # ============================================================
 #  Cryo — Module resolution (import "file.cryo" [as alias])
 # ============================================================
+import copy
 import os
 import re
 from typing import Dict, List, Optional, Set, Tuple
@@ -8,7 +9,8 @@ from typing import Dict, List, Optional, Set, Tuple
 from dataclasses import fields
 from ast_nodes import (
     Program, Node, ModuleImport, Import, Library, QualifiedIdentifier,
-    FunctionDecl, StructDecl, EnumDecl, ConstDecl, SkillDecl, VarDecl, Assignment,
+    FunctionDecl, StructDecl, EnumDecl, ConstDecl, SkillDecl, TypeAliasDecl, VarDecl, Assignment,
+    TraitDecl, TraitMethodSig, ImplDecl,
     CompoundAssignment, IndexAssignment, FieldAssignment, Increment, Return, If, While, For, DoWhile,
     ForEach, TryCatch, Block, Break, Continue, Switch, SwitchCase, Assert, SafetyBlock,
     BinaryExpr, TernaryExpr, UnaryExpr, CallExpr, CallValueExpr, MethodCallExpr,
@@ -24,15 +26,20 @@ class ModuleError(Exception):
 
 
 # declarations that a module exports
-_DECLS = (FunctionDecl, StructDecl, EnumDecl, ConstDecl, SkillDecl,
+_DECLS = (TraitDecl, ImplDecl, FunctionDecl, StructDecl, EnumDecl, ConstDecl, SkillDecl, TypeAliasDecl,
           VarDecl,            # module state (11.1) is part of a module too
           Import, Library)
 
 
+def _came_from(node: Node, path: str):
+    """Remember the file a declaration was read from, for error messages."""
+    setattr(node, 'src_file', path)
+
+
 def _decl_name(n: Node) -> Optional[str]:
     return getattr(n, 'name', None) if isinstance(
-        n, (FunctionDecl, StructDecl, EnumDecl, ConstDecl, SkillDecl,
-            VarDecl)) else None
+        n, (TraitDecl, FunctionDecl, StructDecl, EnumDecl, ConstDecl, SkillDecl,
+            TypeAliasDecl, VarDecl)) else None
 
 
 # ── renaming a module's own references (ISSUES/19) ─────────
@@ -50,6 +57,7 @@ _NAME_FIELDS = {
     'CompoundAssignment': ('name',),
     'Increment': ('name',),
     'StructInit': ('struct_name',),
+    'ImplDecl': ('trait_name',),
 }
 _TYPE_FIELDS = {
     'VarDecl': ('var_type',),
@@ -60,6 +68,9 @@ _TYPE_FIELDS = {
     'StructField': ('field_type',),
     'Lambda': ('return_type',),
     'TryCatch': ('catch_type',),
+    'TypeAliasDecl': ('target_type',),
+    'TraitMethodSig': ('return_type',),
+    'ImplDecl': ('target_type',),
 }
 
 # a bare name inside a type string, not part of `ns::Name` on either side
@@ -144,7 +155,8 @@ def _rename_refs(node, mapping: Dict[str, str], types: Optional[Dict[str, str]] 
             _rename_refs(node.body, inner, types),
             is_tool=node.is_tool, is_test=node.is_test, line=node.line,
             type_params=node.type_params, type_bounds=node.type_bounds,
-            is_pub=node.is_pub)
+            is_pub=node.is_pub,
+            defaults=_rename_refs(node.defaults, mapping, types))
         carry_meta(node, fn)
         return fn
 
@@ -156,7 +168,7 @@ def _rename_refs(node, mapping: Dict[str, str], types: Optional[Dict[str, str]] 
             kwargs[f.name] = mapping.get(val, val)
         elif kind in _TYPE_FIELDS and f.name in _TYPE_FIELDS[kind] and isinstance(val, str):
             kwargs[f.name] = _rename_type(val, mapping, types)
-        elif f.name == 'params' and isinstance(node, Lambda):
+        elif f.name == 'params' and isinstance(node, (Lambda, TraitMethodSig)):
             kwargs[f.name] = [(_rename_type(pt, mapping, types), pn) for pt, pn in val]
         elif f.name == 'type_args' and isinstance(val, list):
             kwargs[f.name] = [_rename_type(t, mapping, types) for t in val]
@@ -273,15 +285,29 @@ def resolve_modules(program: Program, base_dir: str) -> Program:
                 nm = _decl_name(n) if isinstance(n, _DECLS) else None
                 if nm and not (isinstance(n, FunctionDecl) and nm.startswith('__cryo_')):
                     local_rename[nm] = f"{alias}__{nm}"
-                    if isinstance(n, (StructDecl, EnumDecl)):
+                    if isinstance(n, (StructDecl, EnumDecl, TraitDecl, TypeAliasDecl)):
                         local_types[nm] = local_rename[nm]
+                if isinstance(n, EnumDecl):
+                    # By their full name, or two modules with an `ATIVO` each
+                    # would both mean whichever enum was declared last.
+                    for m in n.members:
+                        full_name = f"{alias}__{nm}_{m.name}"
+                        local_rename.setdefault(m.name, full_name)
+                        local_rename.setdefault(f"{nm}_{m.name}", full_name)
 
         for n in mod.statements:
             if isinstance(n, ModuleImport):
                 load(n.path, mod_dir, n.alias)
             elif isinstance(n, _DECLS):
                 name = _decl_name(n)
-                if name:
+                if isinstance(n, ImplDecl):
+                    # An impl has no name of its own to export: its methods come
+                    # along with the type they belong to. It used to be dropped
+                    # here, and a type's methods stopped at the file it was in.
+                    n = _rename_refs(n, local_rename, local_types) if alias else n
+                    _came_from(n, full)
+                    decls.append(n)
+                elif name:
                     if isinstance(n, FunctionDecl) and name.startswith('__cryo_'):
                         if name not in origem:
                             origem[name] = full
@@ -291,23 +317,20 @@ def resolve_modules(program: Program, base_dir: str) -> Program:
                         mangled = f"{alias}__{name}"
                         is_pub = getattr(n, 'is_pub', False)
                         aliased_exports[(alias, name)] = (mangled, is_pub)
+                        if isinstance(n, EnumDecl):       # `geo::NORTE`, `geo::Ok(1)`
+                            for m in n.members:
+                                for nm in (m.name, f"{name}_{m.name}"):
+                                    aliased_exports.setdefault(
+                                        (alias, nm), (f"{mangled}_{m.name}", is_pub))
                         # rewrite this declaration's own references first, so a
                         # call to a sibling follows the mangling
                         n = _rename_refs(n, local_rename, local_types)
-                        if isinstance(n, FunctionDecl):
-                            mangled_node = FunctionDecl(mangled, n.params, n.return_type, n.body, is_tool=n.is_tool, line=n.line, type_params=n.type_params, type_bounds=n.type_bounds, is_pub=n.is_pub)
-                        elif isinstance(n, StructDecl):
-                            mangled_node = StructDecl(mangled, n.fields, line=n.line, type_params=n.type_params, type_bounds=n.type_bounds, is_pub=n.is_pub)
-                        elif isinstance(n, EnumDecl):
-                            mangled_node = EnumDecl(mangled, n.members, line=n.line, is_pub=n.is_pub)
-                        elif isinstance(n, ConstDecl):
-                            mangled_node = ConstDecl(n.var_type, mangled, n.value, is_pub=n.is_pub)
-                        elif isinstance(n, VarDecl):
-                            mangled_node = VarDecl(n.var_type, mangled, n.value)
-                        elif isinstance(n, SkillDecl):
-                            mangled_node = SkillDecl(mangled, n.fields)
-                        else:
-                            mangled_node = n
+                        # A copy with the new name keeps every other field,
+                        # including the ones added after this was written.
+                        mangled_node = copy.copy(n)
+                        if not isinstance(n, (Import, Library)):
+                            mangled_node.name = mangled
+                        _came_from(mangled_node, full)
                         decls.append(mangled_node)
                     else:
                         if name in origem and origem[name] != full:
@@ -315,6 +338,7 @@ def resolve_modules(program: Program, base_dir: str) -> Program:
                                 f"[Module Error] duplicate declaration '{name}': defined in "
                                 f"{origem[name]} and in {full}")
                         origem.setdefault(name, full)
+                        _came_from(n, full)
                         decls.append(n)
                 elif isinstance(n, (Import, Library)):
                     # Preserve foreign imports and libraries declared within imported modules
@@ -421,7 +445,8 @@ def resolve_modules(program: Program, base_dir: str) -> Program:
                 if not is_pub:
                     raise ModuleError(f"[Module Error] '{sname}' is not pub in module '{ns}'")
                 new_fields = [(fn, transform_node(fv)) for fn, fv in n.fields]
-                return StructInit(mangled, new_fields, type_args=[_qual_type(t) for t in n.type_args])
+                return StructInit(mangled, new_fields, type_args=[_qual_type(t) for t in n.type_args],
+                                  base=transform_node(n.base), line=n.line)
             raise ModuleError(f"[Module Error] unknown struct '{sname}' in module '{ns}'")
 
         if isinstance(n, VarDecl):
@@ -432,7 +457,7 @@ def resolve_modules(program: Program, base_dir: str) -> Program:
 
         if isinstance(n, FunctionDecl):
             new_body = [transform_node(s) for s in n.body]
-            return FunctionDecl(n.name, _qual_params(n.params), _qual_type(n.return_type), new_body, is_tool=n.is_tool, is_test=n.is_test, line=n.line, type_params=n.type_params, type_bounds=n.type_bounds, is_pub=n.is_pub)
+            return FunctionDecl(n.name, _qual_params(n.params), _qual_type(n.return_type), new_body, is_tool=n.is_tool, is_test=n.is_test, line=n.line, type_params=n.type_params, type_bounds=n.type_bounds, is_pub=n.is_pub, defaults=_transform_value(n.defaults))
 
         if isinstance(n, Assignment):
             return Assignment(n.name, transform_node(n.value))
@@ -490,7 +515,7 @@ def resolve_modules(program: Program, base_dir: str) -> Program:
             return MatchStatement(transform_node(n.subject), [transform_node(c) for c in n.cases], line=n.line)
 
         if isinstance(n, MatchCase):
-            return MatchCase(n.pattern_name, n.pattern_vars, [transform_node(s) for s in n.body],
+            return MatchCase(_qual_type(n.pattern_name), n.pattern_vars, [transform_node(s) for s in n.body],
                              line=n.line, guard=transform_node(n.guard))
 
         if isinstance(n, CastExpr):
@@ -532,7 +557,8 @@ def resolve_modules(program: Program, base_dir: str) -> Program:
 
         if isinstance(n, StructInit):
             new_fields = [(fn, transform_node(fv)) for fn, fv in n.fields]
-            return StructInit(n.struct_name, new_fields, type_args=[_qual_type(t) for t in n.type_args])
+            return StructInit(n.struct_name, new_fields, type_args=[_qual_type(t) for t in n.type_args],
+                              base=transform_node(n.base), line=n.line)
 
         if isinstance(n, Lambda):
             return Lambda(_qual_params(n.params), _qual_type(n.return_type), [transform_node(s) for s in n.body], line=n.line)
@@ -560,7 +586,7 @@ def resolve_modules(program: Program, base_dir: str) -> Program:
         # trait signatures, `impl ... for T`. ForeignBlock params are wiring
         # names, not types.
         for k, v in kwargs.items():
-            if k in _TYPE_STR_FIELDS and isinstance(v, str):
+            if (k in _TYPE_STR_FIELDS or k == 'trait_name') and isinstance(v, str):
                 kwargs[k] = _qual_type(v)
             elif k == 'params' and isinstance(v, list) and not isinstance(n, ForeignBlock):
                 kwargs[k] = _qual_params(v)

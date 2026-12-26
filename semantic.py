@@ -17,11 +17,12 @@
 # ============================================================
 from typing import Dict, List, Set, Tuple
 
+import typecheck
 import diagnostics as _dx          # 11.24 — suggestions and carets
 from ast_nodes import (
     Program, Node, FunctionDecl, StructDecl, ImplDecl, EnumMember, EnumDecl, ConstDecl, SkillDecl,
     VarDecl, Assignment, IndexAssignment, FieldAssignment, CompoundAssignment, Increment,
-    PermissionsDecl,
+    PermissionsDecl, NamedArg, TypeAliasDecl,
     Return, If, While, For, DoWhile, ForEach, Switch, TryCatch, Break,
     Continue, Assert, SafetyBlock, Block, ForeignBlock, Import, ModuleImport, Library,
     BinaryExpr, TernaryExpr, CastExpr, UnwrapExpr, TryExpr, SpawnExpr, AwaitExpr,
@@ -73,6 +74,7 @@ BUILTINS: Set[str] = {
     'base64url_encode', 'base64url_decode',
     'json_encode', 'json_decode',
     'http_get', 'http_post', 'sleep', 'write_bytes', 'read_file', 'args', 'http_serve',
+    'fields_of', 'members_of', 'name_of', 'parse_enum',       # compile-time reflection
     'schema_of', 'llm', 'tools', 'tools_json', 'tool_get', 'agent',
     'skills', 'skill_get', 'skill_has', 'skills_json',
     'pyro_exec', 'pyro_env', 'pyro_args', 'pyro_time', 'pyro_read',
@@ -123,6 +125,7 @@ GATED_BUILTINS = {
     'read_file': 'read', 'read_bytes': 'read', 'run_pyro': 'read',
     'pyro_run_capture': 'read', 'pyro_call': 'read',
     'write_bytes': 'write', 'write_file': 'write',
+    'append_file': 'write',
     'write_file_atomic': 'write', 'make_dir': 'write', 'delete_file': 'write',
     'surf_save_bmp': 'write',
     'http_get': 'net', 'http_post': 'net',
@@ -157,12 +160,14 @@ class _Checker:
         self.declared_perms = None
         self.type_names: Set[str] = set()        # struct/enum/schema (usable in schema_of etc.)
         self.loop_depth = 0
+        # The module the declaration being checked came from; None = the entry.
+        self.file: str = None
 
     def err(self, line: int, msg: str, needle: str = None, note: str = ''):
         # 11.24 — `needle` is the text to underline on that line, and `note`
         # the suggestion. Both are optional so the dozens of existing call
         # sites keep working unchanged.
-        self.errors.append((int(line or 0), msg, needle, note))
+        self.errors.append((int(line or 0), msg, needle, note, self.file))
 
     # ── top-level declaration collection ───────────────────────
     def collect(self):
@@ -190,6 +195,9 @@ class _Checker:
                     if m.fields:
                         self.fn_arity[m.name] = len(m.fields)
                         self.fn_arity[f"{n.name}_{m.name}"] = len(m.fields)
+            elif isinstance(n, TypeAliasDecl):
+                name, kind = n.name, 'type alias'
+                self.type_names.add(n.name)
             elif isinstance(n, ConstDecl):
                 self.global_consts.add(n.name)
                 if getattr(n, 'var_type', None):
@@ -216,8 +224,12 @@ class _Checker:
         self.collect()
         scope = _Scope()
         for n in self.program.statements:
+            self.file = getattr(n, 'src_file', None)
             if isinstance(n, FunctionDecl):
                 self.check_function(n)
+            elif isinstance(n, StructDecl):
+                for f in n.fields:
+                    self.check_expr(f.default, _Scope())
             elif isinstance(n, ImplDecl):
                 for m in n.methods:
                     m_scope = _Scope()
@@ -227,6 +239,10 @@ class _Checker:
                     self.check_block(m.body, m_scope)
             else:
                 self.check_stmt(n, scope)
+        # Types only once every name resolves: an undeclared name is one
+        # mistake, not that plus everything its missing type would confuse.
+        if not self.errors:
+            self.errors.extend(typecheck.analyze(self.program))
         return self.errors
 
     def run(self):
@@ -386,11 +402,12 @@ class _Checker:
                 if enum_def:
                     all_variants = {m.name for m in enum_def.members}
                     matched_short_names = set()
+                    prefix = enum_name + '_'
                     for v in matched_variants:
-                        if '_' in v:
-                            matched_short_names.add(v.split('_')[-1])
-                        else:
-                            matched_short_names.add(v)
+                        # `R_Ok` is `Ok`. Cutting at the last `_` instead made
+                        # a variant named `Nao_Achou` impossible to match.
+                        matched_short_names.add(
+                            v[len(prefix):] if v not in all_variants and v.startswith(prefix) else v)
                     missing = all_variants - matched_short_names
                     if missing:
                         self.err(n.line, f"[Semantic Error] non-exhaustive match for enum '{enum_name}'. Missing variants: {', '.join(missing)}")
@@ -602,7 +619,9 @@ class _Checker:
                          needle=n.callee,
                          note=_dx.hint(n.callee,
                                        list(self.fn_arity) + sorted(BUILTINS)))
-            elif len(n.args) != self.fn_arity[n.callee]:
+            elif (len(n.args) != self.fn_arity[n.callee]
+                  # by name, a gap may be a default: typecheck.resolve decides
+                  and not any(isinstance(a, NamedArg) for a in n.args)):
                 self.err(n.line,
                          f"[Semantic Error] function '{n.callee}' expects "
                          f"{self.fn_arity[n.callee]} argument(s), "
@@ -647,8 +666,11 @@ class _Checker:
             for k, v in n.pairs:
                 self.check_expr(k, scope); self.check_expr(v, scope)
         elif isinstance(n, StructInit):
+            self.check_expr(n.base, scope)
             for _f, v in n.fields:
                 self.check_expr(v, scope)
+        elif isinstance(n, NamedArg):
+            self.check_expr(n.value, scope)
         # Literal and others: nothing to check
 
 
@@ -659,6 +681,7 @@ def check(program: Program, source: str = None, path: str = None) -> None:
     they are given, each error is rendered against the line it is about.
     """
     _Checker(program, source, path).run()
+    typecheck.elaborate(program)
 
 
 def detailed_findings(program: Program):

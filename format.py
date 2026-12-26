@@ -44,6 +44,12 @@ def _scan(line, in_comment):
             in_comment = True
             i += 2
             continue
+        if line.startswith('"""', i):
+            end = _block_string_end(line, i + 3)
+            if end < 0:
+                return net, starts_closer, False, -1      # text goes on below
+            i = end
+            continue
         if c in ('"', "'"):
             q = c
             i += 1
@@ -73,6 +79,18 @@ def _scan(line, in_comment):
     return net, starts_closer, in_comment, foreign_open
 
 
+def _block_string_end(line, i):
+    """Index just past the closing \"\"\" at or after `i`, or -1."""
+    while i < len(line):
+        if line[i] == '\\':
+            i += 2
+        elif line.startswith('"""', i):
+            return i + 3
+        else:
+            i += 1
+    return -1
+
+
 def format_source(text: str) -> str:
     lines = text.replace('\r\n', '\n').split('\n')
     out = []
@@ -80,8 +98,22 @@ def format_source(text: str) -> str:
     in_comment = False
     in_foreign = 0          # depth of parentheses inside >Lang( ... )
     prev_blank = False
+    in_text = False         # inside a """ string
 
     for raw in lines:
+        # inside a """ string: every character of it is the program's
+        if in_text:
+            end = _block_string_end(raw, 0)
+            if end < 0:
+                out.append(raw)
+                continue
+            net, _, in_comment, foreign = _scan(raw[end:], False)
+            out.append(raw.rstrip())
+            depth = max(0, depth + net)
+            in_text, in_foreign = foreign < 0, max(foreign, 0)
+            prev_blank = False
+            continue
+
         line = raw.rstrip()
         s = line.strip()
 
@@ -119,6 +151,7 @@ def format_source(text: str) -> str:
         out.append(_INDENT * this_depth + s if s else '')
         depth = max(0, depth + net)
         in_comment = next_comment
+        in_text = foreign < 0
         if foreign > 0:
             in_foreign = foreign   # opened a multi-line foreign block
 
