@@ -55,6 +55,7 @@ _CALL_TAG = {
     # SQLite, PKCS#12 and mutual TLS: only the Go VM carries them
     'db_open': 'db', 'db_exec': 'db', 'db_query': 'db', 'db_close': 'db',
     'digest_b64': 'cert', 'pfx_info': 'cert', 'pfx_sign': 'cert', 'http_request': 'cert',
+    'http_start': 'cert', 'http_poll': 'cert',
     'append_file': 'fs', 'read_file': 'fs', 'write_file': 'fs',
     'write_file_atomic': 'fs', 'read_bytes': 'fs', 'write_bytes': 'fs',
     'file_exists': 'fs', 'is_dir': 'fs', 'list_dir': 'fs', 'make_dir': 'fs',

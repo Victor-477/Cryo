@@ -73,7 +73,7 @@ BUILTINS: Set[str] = {
     'sha512', 'pbkdf2_sha256', 'aes_gcm_encrypt', 'aes_gcm_decrypt',
     'base64url_encode', 'base64url_decode',
     'db_open', 'db_exec', 'db_query', 'db_close',             # SQLite
-    'digest_b64', 'pfx_info', 'pfx_sign', 'http_request',     # client certificates
+    'digest_b64', 'pfx_info', 'pfx_sign', 'http_request', 'http_start', 'http_poll',     # client certificates
     'json_encode', 'json_decode',
     'http_get', 'http_post', 'sleep', 'write_bytes', 'read_file', 'args', 'http_serve',
     'fields_of', 'members_of', 'name_of', 'parse_enum',       # compile-time reflection
@@ -130,7 +130,7 @@ GATED_BUILTINS = {
     'append_file': 'write',
     'write_file_atomic': 'write', 'make_dir': 'write', 'delete_file': 'write',
     'surf_save_bmp': 'write',
-    'http_get': 'net', 'http_post': 'net', 'http_request': 'net',
+    'http_get': 'net', 'http_post': 'net', 'http_request': 'net', 'http_start': 'net',
     'db_open': 'write', 'pfx_info': 'read', 'pfx_sign': 'read',
     'http_serve': 'net', 'http_listen': 'net',
     'exec': 'exec', 'polyglot_exec': 'exec',
