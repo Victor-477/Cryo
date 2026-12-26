@@ -47,6 +47,8 @@ _SENSITIVE = {
                   "comes from untrusted input."),
     'http_post': ('MEDIUM', 'net-egress',
                   "http_post() sends data over the network — confirm destination and content."),
+    'http_request': ('MEDIUM', 'net-egress',
+                  "http_request() sends data over the network — confirm destination and content."),
     'llm':   ('LOW', 'llm-egress',
               "llm() sends the prompt to an external endpoint (CRYO_LLM_URL)."),
     'agent': ('LOW', 'llm-egress',
@@ -66,7 +68,7 @@ _TAINT_SOURCES = {
     'input', 'input_int', 'input_num', 'pyro_read',
     'pyro_args', 'pyro_env',
     'http_get', 'http_post',
-    'llm', 'agent',
+    'llm', 'agent', 'http_request',
     # 11.15 — the natives added in 11.6-11.8 are untrusted sources too. Their
     # absence meant a program built entirely on the newer I/O audited clean.
     'read_file', 'exec',
@@ -120,6 +122,20 @@ _TAINT_SINKS = {
     'delete_file':     (0, 'HIGH', 'tainted-path',
                         "deletion path coming from untrusted input — a "
                         "traversal here destroys data rather than leaking it."),
+    'db_open':         (0, 'HIGH', 'tainted-path',
+                        "database path coming from untrusted input — "
+                        "normalize and confine it."),
+    'db_exec':         (1, 'HIGH', 'tainted-sql',
+                        "SQL text built from untrusted input — SQL injection "
+                        "(write `?` in the SQL and pass the value in the "
+                        "parameters array)."),
+    'db_query':        (1, 'HIGH', 'tainted-sql',
+                        "SQL text built from untrusted input — SQL injection "
+                        "(write `?` in the SQL and pass the value in the "
+                        "parameters array)."),
+    'http_request':    (1, 'HIGH', 'tainted-ssrf',
+                        "URL coming from untrusted input — SSRF risk "
+                        "(validate the host against an allowlist)."),
     'make_dir':        (0, 'MEDIUM', 'tainted-path',
                         "directory path coming from untrusted input — "
                         "normalize and confine it."),

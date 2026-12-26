@@ -349,6 +349,14 @@ fn nativeId(string name) -> int ={
     if (name == "aes_gcm_decrypt"){ return 123; }
     if (name == "base64url_encode"){ return 124; }
     if (name == "base64url_decode"){ return 125; }
+    if (name == "db_open")     { return 126; }
+    if (name == "db_exec")     { return 127; }
+    if (name == "db_query")    { return 128; }
+    if (name == "db_close")    { return 129; }
+    if (name == "digest_b64")  { return 130; }
+    if (name == "pfx_info")    { return 131; }
+    if (name == "pfx_sign")    { return 132; }
+    if (name == "http_request"){ return 133; }
     return -1;
 }
 // consumes a type annotation at the cursor: primitive/custom IDENT, map<...> /
