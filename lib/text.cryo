@@ -1,0 +1,211 @@
+// ============================================================
+//  Cryo Standard Library — Text (`@std/text.cryo`)
+//
+//  Slugs, identifier cases, wrapping, truncation, templates and
+//  edit distance. Everything counts Unicode characters, not bytes.
+//
+//  Usage:
+//      import "@std/text.cryo"
+//      print(text_slug("Ação & Reação"));          // acao-reacao
+//      print(text_render("Olá, {{nome}}!", {"nome": "Ana"}));
+// ============================================================
+
+const string _TXT_ACCENTED = "áàâãäåéèêëíìîïóòôõöúùûüçñýÿÁÀÂÃÄÅÉÈÊËÍÌÎÏÓÒÔÕÖÚÙÛÜÇÑÝ"
+const string _TXT_PLAIN    = "aaaaaaeeeeiiiiooooouuuucnyyAAAAAAEEEEIIIIOOOOOUUUUCNY"
+
+fn _txt_is_lower(string c) -> bool ={ return c >= "a" && c <= "z"; }
+fn _txt_is_upper(string c) -> bool ={ return c >= "A" && c <= "Z"; }
+fn _txt_is_digit(string c) -> bool ={ return c >= "0" && c <= "9"; }
+
+/// "São João" -> "Sao Joao". Characters outside the Latin table are kept.
+pub fn text_unaccent(string s) -> string ={
+    string[] out = [];
+    for (string c in chars(s)) {
+        int i = find(_TXT_ACCENTED, c);
+        if (i >= 0) { out.push(substr(_TXT_PLAIN, i, 1)); } else { out.push(c); }
+    }
+    return join(out, "");
+}
+
+/// Splits an identifier or a phrase into lower-case ASCII words:
+/// "parseHTTPResponse v2" -> ["parse", "http", "response", "v2"].
+pub fn text_words(string s) -> string[] ={
+    string[] cs = chars(text_unaccent(s));
+    string[] words = [];
+    string cur = "";
+    int n = len(cs);
+    for (int i = 0; i < n; i++) {
+        string c = cs[i];
+        bool up = _txt_is_upper(c);
+        if (!up && !_txt_is_lower(c) && !_txt_is_digit(c)) {
+            if (cur != "") { words.push(cur); cur = ""; }
+            continue;
+        }
+        if (up && cur != "") {
+            string prev = cs[i - 1];
+            // fooBar | HTTPResponse: a new word starts at B, and at the R that
+            // is followed by a lower-case letter
+            bool next_lower = i + 1 < n && _txt_is_lower(cs[i + 1]);
+            if (!_txt_is_upper(prev) || next_lower) { words.push(cur); cur = ""; }
+        }
+        cur = cur + lower(c);
+    }
+    if (cur != "") { words.push(cur); }
+    return words;
+}
+
+/// URL slug: "Olá, Mundo!" -> "ola-mundo".
+pub fn text_slug(string s) -> string ={
+    string[] cs = chars(lower(text_unaccent(s)));
+    string out = "";
+    bool gap = false;
+    for (string c in cs) {
+        if (_txt_is_lower(c) || _txt_is_digit(c)) {
+            if (gap && out != "") { out = out + "-"; }
+            out = out + c;
+            gap = false;
+        } else {
+            gap = true;
+        }
+    }
+    return out;
+}
+
+fn _txt_cap(string w) -> string ={
+    return upper(substr(w, 0, 1)) + substr(w, 1, len(w));
+}
+
+pub fn text_snake(string s) -> string ={ return join(text_words(s), "_"); }
+pub fn text_kebab(string s) -> string ={ return join(text_words(s), "-"); }
+
+pub fn text_pascal(string s) -> string ={
+    string out = "";
+    for (string w in text_words(s)) { out = out + _txt_cap(w); }
+    return out;
+}
+
+pub fn text_camel(string s) -> string ={
+    string[] ws = text_words(s);
+    string out = "";
+    for (int i = 0; i < len(ws); i++) {
+        if (i == 0) { out = ws[i]; } else { out = out + _txt_cap(ws[i]); }
+    }
+    return out;
+}
+
+/// At most `max` characters, `tail` included: ("abcdef", 4, "…") -> "abc…".
+pub fn text_truncate(string s, int max, string tail) -> string ={
+    if (max <= 0) { return ""; }
+    if (len(s) <= max) { return s; }
+    if (len(tail) >= max) { return substr(tail, 0, max); }
+    return substr(s, 0, max - len(tail)) + tail;
+}
+
+/// Word-wraps to `width` columns, keeping existing line breaks. A word longer
+/// than the width is cut, so no line is ever wider than asked.
+pub fn text_wrap(string s, int width) -> string ={
+    if (width < 1) { throw("[text] wrap: width must be at least 1"); }
+    string[] out = [];
+    for (string line in split(s, "\n")) {
+        string cur = "";
+        for (string word in split(line, " ")) {
+            if (word == "") { continue; }
+            string w = word;
+            if (cur != "" && len(cur) + 1 + len(w) > width) { out.push(cur); cur = ""; }
+            while (len(w) > width) {
+                out.push(substr(w, 0, width));
+                w = substr(w, width, len(w));
+            }
+            if (cur == "") { cur = w; } else if (w != "") { cur = cur + " " + w; }
+        }
+        out.push(cur);
+    }
+    return join(out, "\n");
+}
+
+/// Prefixes every non-empty line.
+pub fn text_indent(string s, string prefix) -> string ={
+    string[] out = [];
+    for (string line in split(s, "\n")) {
+        if (line == "") { out.push(line); } else { out.push(prefix + line); }
+    }
+    return join(out, "\n");
+}
+
+/// Replaces each {{name}} with vars["name"]. A name that is not in the map
+/// throws: a template that silently prints nothing is found by the customer.
+/// Values are inserted verbatim and never re-expanded; for HTML use
+/// text_render_html.
+pub fn text_render(string template, map<string,string> vars) -> string ={
+    return _txt_render(template, vars, false);
+}
+
+/// text_render with every value HTML-escaped.
+pub fn text_render_html(string template, map<string,string> vars) -> string ={
+    return _txt_render(template, vars, true);
+}
+
+fn _txt_render(string template, map<string,string> vars, bool html) -> string ={
+    string out = "";
+    string rest = template;
+    while (true) {
+        int a = find(rest, "{{");
+        if (a < 0) { return out + rest; }
+        string after = substr(rest, a + 2, len(rest));
+        int b = find(after, "}}");
+        if (b < 0) { throw("[text] render: '{{' without '}}'"); }
+        string name = trim(substr(after, 0, b));
+        if (!has(vars, name)) { throw("[text] render: no value for '" + name + "'"); }
+        string v = vars[name];
+        if (html) { v = text_escape_html(v); }
+        out = out + substr(rest, 0, a) + v;
+        rest = substr(after, b + 2, len(after));
+    }
+    return out;
+}
+
+/// Escapes & < > " ' for HTML text and quoted attributes.
+pub fn text_escape_html(string s) -> string ={
+    string r = replace(s, "&", "&amp;");
+    r = replace(r, "<", "&lt;");
+    r = replace(r, ">", "&gt;");
+    r = replace(r, "\"", "&quot;");
+    return replace(r, "'", "&#39;");
+}
+
+fn _txt_min(int a, int b) -> int ={ if (a < b) { return a; } return b; }
+
+/// Levenshtein edit distance.
+pub fn text_distance(string a, string b) -> int ={
+    string[] x = chars(a);
+    string[] y = chars(b);
+    int m = len(y);
+    int[] prev = [];
+    for (int j = 0; j <= m; j++) { prev.push(j); }
+    for (int i = 1; i <= len(x); i++) {
+        int[] cur = [];
+        cur.push(i);
+        for (int j = 1; j <= m; j++) {
+            int cost = 1;
+            if (x[i - 1] == y[j - 1]) { cost = 0; }
+            cur.push(_txt_min(_txt_min(prev[j] + 1, cur[j - 1] + 1), prev[j - 1] + cost));
+        }
+        prev = cur;
+    }
+    return prev[m];
+}
+
+/// The option closest to `word`, or "" when none is close enough to suggest —
+/// for "did you mean ...?" messages.
+pub fn text_closest(string word, string[] options) -> string ={
+    string best = "";
+    int best_d = 0;
+    for (string o in options) {
+        int d = text_distance(lower(word), lower(o));
+        if (best == "" || d < best_d) { best = o; best_d = d; }
+    }
+    int limit = len(word) / 3;
+    if (limit < 1) { limit = 1; }
+    if (best != "" && best_d <= limit) { return best; }
+    return "";
+}

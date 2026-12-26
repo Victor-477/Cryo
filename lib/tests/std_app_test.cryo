@@ -1,0 +1,168 @@
+// python burnout/cryoc.py test cryo/lib/tests/ --backend pyro|go|node|python
+import "@std/testing.cryo"
+import "@std/cli.cryo"
+import "@std/collections.cryo"
+import "@std/config.cryo"
+import "@std/log.cryo"
+import "@std/validate.cryo"
+
+test fn brazilian_documents() ={
+    assert_true(is_cpf("529.982.247-25") && is_cpf("52998224725"), "cpf");
+    assert_false(is_cpf("529.982.247-26"), "wrong digit");
+    assert_false(is_cpf("111.111.111-11"), "repeated digits pass the sum but are invalid");
+    assert_false(is_cpf("") || is_cpf("abc") || is_cpf("5299822472a"), "junk");
+    assert_true(is_cnpj("11.222.333/0001-81"), "numeric cnpj");
+    assert_true(is_cnpj("12.ABC.345/01DE-35"), "Receita's alphanumeric example");
+    assert_true(is_cnpj("12abc34501de35"), "lower case, no punctuation");
+    assert_false(is_cnpj("12.ABC.345/01DE-36") || is_cnpj("11.222.333/0001-82"), "wrong digits");
+    assert_false(is_cnpj("00000000000000") || is_cnpj("12ABC34501DEAB"), "zeros, letters as digits");
+    assert_true(is_cep("01310-100") && !is_cep("1310-100"), "cep");
+    assert_eq(format_cpf("52998224725"), "529.982.247-25", "format cpf");
+    assert_eq(format_cnpj("12abc34501de35"), "12.ABC.345/01DE-35", "format cnpj");
+    assert_eq(format_cep("01310100"), "01310-100", "format cep");
+    assert_eq(format_cpf("123"), "123", "left alone");
+}
+
+test fn general_formats() ={
+    assert_true(is_email("ana.silva+x@mail.exemplo.com.br"), "email");
+    for (string bad in ["a@b", "@x.com", "a@x..com", "a b@x.com", "a..b@x.com", "a@-x.com", "a@x.com\n", "a@b@c.com"]) {
+        assert_false(is_email(bad), "bad email " + bad);
+    }
+    assert_true(is_url("https://exemplo.com.br/a?b=c#d") && is_url("http://localhost:8080"), "url");
+    for (string bad in ["ftp://x.com", "https://", "javascript:alert(1)", "http://x.com:99999", "http://a b.com", "http://x:y:1/"]) {
+        assert_false(is_url(bad), "bad url " + bad);
+    }
+    assert_true(is_ipv4("192.168.0.1") && !is_ipv4("256.1.1.1") && !is_ipv4("1.2.3") && !is_ipv4("010.0.0.1"), "ipv4");
+    assert_true(is_uuid("123e4567-e89b-12d3-a456-426614174000") && !is_uuid("123e4567e89b12d3a456426614174000"), "uuid");
+    assert_true(is_iso_date("2024-02-29") && is_iso_date("2000-02-29"), "leap days");
+    assert_false(is_iso_date("2023-02-29") || is_iso_date("1900-02-29") || is_iso_date("2024-13-01") || is_iso_date("2024-1-01"), "bad dates");
+    assert_true(is_card_number("4111 1111 1111 1111") && !is_card_number("4111 1111 1111 1112"), "luhn");
+}
+
+test fn dotenv() ={
+    map<string,string> c = dotenv_parse("# c\nexport A=1\r\nB = \"x\\ny # z\" # note\nC='a\\n'\nD=#fff\nE=u # note\nF=\nA=2\n");
+    assert_eq(c["A"], "2", "last wins, export, crlf");
+    assert_eq(c["B"], "x\ny # z", "double quotes");
+    assert_eq(c["C"], "a\\n", "single quotes are verbatim");
+    assert_eq(c["D"], "#fff", "# without a space");
+    assert_eq(c["E"], "u", "trailing comment");
+    assert_eq(c["F"], "", "empty");
+    assert_throws(() => { print(len(dotenv_parse("A=1\nxx"))); }, "line 2", "not an assignment");
+    assert_throws(() => { print(len(dotenv_parse("A=\"x"))); }, "never closed", "open quote");
+}
+
+test fn ini_and_types() ={
+    map<string,string> c = ini_parse("raiz=1\n[server]\nport = 8080\ndebug=Yes\nrate=1.5\n; c\ntags = a, b,,c\nbad=80a0\n");
+    assert_eq(c["raiz"], "1", "no section");
+    assert_eq(config_int(c, "server.port", 1), 8080, "int");
+    assert_eq(config_int(c, "server.nope", 7), 7, "default");
+    assert_true(config_bool(c, "server.debug", false), "bool");
+    assert_close(config_number(c, "server.rate", 0.0), 1.5, 0.0, "number");
+    assert_eq(config_list(c, "server.tags"), ["a", "b", "c"], "list");
+    assert_eq(config_str(c, "x", "y"), "y", "str default");
+    assert_throws(() => { print(config_int(ini_parse("p=80a0"), "p", 1)); }, "'p' is not an integer", "malformed int");
+    assert_throws(() => { print(config_bool(ini_parse("p=talvez"), "p", true)); }, "not a boolean", "malformed bool");
+    assert_throws(() => { print(config_require(ini_parse("p=1"), "KEY")); }, "'KEY'", "required");
+    assert_throws(() => { print(len(ini_parse("[x\na=1"))); }, "section", "open header");
+}
+
+fn demo_spec() -> CliSpec ={
+    CliSpec s = cli_new("copia", "Copia arquivos");
+    cli_flag(s, "verbose", "v", "mostra cada arquivo");
+    cli_flag(s, "force", "f", "sobrescreve");
+    cli_option(s, "out", "o", "saida", "destino");
+    cli_positional(s, "arquivo", "o que copiar", true);
+    return s;
+}
+
+test fn command_line() ={
+    CliArgs a = cli_parse(demo_spec(), ["-vf", "a.txt", "--out=x=y", "b", "--", "--c"]);
+    assert_eq(a.error, "", "valid");
+    assert_true(a.flags["verbose"] && a.flags["force"], "grouped flags");
+    assert_eq(a.values["out"], "x=y", "= inside a value");
+    assert_eq(a.values["arquivo"], "a.txt", "positional");
+    assert_eq(a.rest, ["b", "--c"], "the rest, and --");
+    assert_eq(cli_parse(demo_spec(), ["-ox", "a"]).values["out"], "x", "-ox");
+    assert_eq(cli_parse(demo_spec(), ["-o", "-1", "a"]).values["out"], "-1", "a value may start with a dash");
+    CliArgs d = cli_parse(demo_spec(), ["a"]);
+    assert_eq(d.values["out"], "saida", "default");
+    assert_false(d.flags["verbose"], "flag off");
+}
+
+test fn command_line_errors() ={
+    assert_eq(cli_parse(demo_spec(), ["--verbos", "a"]).error, "unknown option --verbos (did you mean --verbose?)", "suggestion");
+    assert_eq(cli_parse(demo_spec(), ["-x"]).error, "unknown option -x", "unknown short");
+    assert_eq(cli_parse(demo_spec(), ["a", "--out"]).error, "--out needs a value", "no value");
+    assert_eq(cli_parse(demo_spec(), ["--force=1", "a"]).error, "--force does not take a value", "flag with value");
+    assert_eq(cli_parse(demo_spec(), ["-v"]).error, "missing <arquivo>", "missing positional");
+    assert_true(cli_parse(demo_spec(), ["-vh"]).help, "help wins");
+    string h = cli_help(demo_spec());
+    assert_contains(h, "Usage: copia [options] <arquivo>", "usage");
+    assert_contains(h, "  -o, --out <value>  destino [default: saida]", "option line");
+    assert_throws(() => { CliSpec s = demo_spec(); cli_flag(s, "out", "", ""); }, "declared twice", "duplicate");
+}
+
+struct Item { string name; string kind; int qty; }
+
+fn stock() -> Item[] ={
+    return [Item { name: "b", kind: "x", qty: 2 }, Item { name: "a", kind: "y", qty: 1 },
+            Item { name: "d", kind: "x", qty: 1 }, Item { name: "c", kind: "x", qty: 2 }];
+}
+
+test fn collections_functional() ={
+    Item[] xs = stock();
+    assert_eq(arr_map<Item,string>(xs, (Item i) => i.name), ["b", "a", "d", "c"], "map");
+    assert_eq(len(arr_filter<Item>(xs, (Item i) => i.qty == 1)), 2, "filter");
+    assert_eq(arr_reduce<int,string>([1, 2, 3], ">", (string a, int b) => a + to_string(b)), ">123", "reduce changes type");
+    assert_eq(arr_find<int>([5, 6], (int v) => v == 6), 1, "find");
+    assert_eq(arr_find<int>([5, 6], (int v) => v == 9), -1, "find nothing");
+    int[] none = [];
+    assert_true(arr_all<int>(none, (int v) => v > 9) && !arr_any<int>(none, (int v) => v > 9), "empty all/any");
+    assert_close(arr_sum_by<Item>(xs, (Item i) => to_number(i.qty)), 6.0, 0.0, "sum_by");
+}
+
+test fn collections_order_and_groups() ={
+    Item[] s = arr_sort_by<Item>(stock(), (Item a, Item b) => a.qty < b.qty);
+    assert_eq(arr_map<Item,string>(s, (Item i) => i.name), ["a", "d", "b", "c"], "stable sort");
+    int[] big = [];
+    for (int i in 0..100) { big.push((i * 37) % 101); }
+    assert_eq(arr_sort_by<int>(big, (int a, int b) => a < b), sort(big), "agrees with sort()");
+    assert_eq(big[1], 37, "the input is untouched");
+    map<string,Item[]> g = arr_group_by<Item>(stock(), (Item i) => i.kind);
+    assert_eq(len(g["x"]), 3, "group size");
+    assert_eq(g["x"][2].name, "c", "group order");
+    assert_eq(arr_count_by<Item>(stock(), (Item i) => i.kind), {"x": 3, "y": 1}, "count_by");
+    assert_eq(arr_index_by<Item>(stock(), (Item i) => i.name)["d"].qty, 1, "index_by");
+    assert_eq(arr_union<int>([1, 2, 2], [3, 1]), [1, 2, 3], "union");
+    assert_eq(arr_intersect<string>(["a", "b", "b"], ["b", "c"]), ["b"], "intersect");
+    assert_eq(arr_difference<int>([1, 2, 3, 1], [2]), [1, 3], "difference");
+}
+
+test fn logging() ={
+    int ms = 1766757787000;
+    map<string,string> f = {"porta": "8080", "msg": "a b\nERROR forged"};
+    assert_eq(log_format(ms, "info", "no ar\nx", f),
+              "2025-12-26T14:03:07Z INFO  no ar\\nx msg=\"a b\\nERROR forged\" porta=8080", "text line");
+    log_set_json(true);
+    assert_eq(log_format(ms, "warn", "m", f),
+              "{\"level\":\"warn\",\"msg\":\"m\",\"msg_\":\"a b\\nERROR forged\",\"porta\":\"8080\",\"ts\":\"2025-12-26T14:03:07Z\"}", "json line");
+    log_set_json(false);
+    assert_true(!log_enabled("debug") && log_enabled("info"), "default level");
+    log_set_level("ERROR");
+    assert_true(!log_enabled("warn") && log_enabled("error"), "raised level");
+    log_set_level("info");
+    assert_throws(() => { log_set_level("loud"); }, "unknown level", "bad level");
+}
+
+test fn the_assertions_fail_when_they_should() ={
+    assert_throws(() => { assert_eq(1, 2, "n"); }, "n: expected 2, got 1", "eq");
+    assert_throws(() => { assert_eq("1", 1, "n"); }, "got \"1\"", "text is not a number");
+    assert_throws(() => { assert_ne([1], [1], "n"); }, "both are [1]", "ne");
+    assert_throws(() => { assert_true(false, "n"); }, "expected true", "true");
+    assert_throws(() => { assert_false(true, "n"); }, "expected false", "false");
+    assert_throws(() => { assert_close(1.0, 2.0, 0.5, "n"); }, "+/-", "close");
+    assert_throws(() => { assert_contains("abc", "z", "n"); }, "not found", "contains");
+    bool caught = false;
+    try { assert_throws(() => { int x = 1; }, "", "quiet"); } catch (string e) { caught = contains(e, "nothing was thrown"); }
+    assert_true(caught, "assert_throws notices silence");
+}

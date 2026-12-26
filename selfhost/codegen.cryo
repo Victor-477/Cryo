@@ -86,13 +86,40 @@ fn emStore(int[] code, int slot) -> void ={
     code.push(7);              // OP_STORE
     emU16(code, slot);
 }
-// writes a string const to the output buffer: TAG_STR + u16 len + bytes
+// The UTF-8 bytes of a string. charCode() knows ASCII only and answers '?' for
+// the rest, so `print("Olá")` compiled to "Ol?" — silently, in this compiler
+// and in the documentation playground that runs it. url_encode is the one
+// native here that exposes bytes: "á" is "%C3%A1".
+fn utf8Bytes(string s) -> int[] ={
+    int[] out = [];
+    string hex = "0123456789ABCDEF";
+    int i = 0;
+    int n = len(s);
+    bool ascii = byte_len(s) == n;
+    while (i < n) {
+        string c = s[i];
+        if (ascii || byte_len(c) == 1) {
+            out.push(charCode(c));
+        } else {
+            string enc = upper(url_encode(c));
+            int k = 0;
+            while (k + 2 < len(enc)) {
+                out.push(find(hex, enc[k + 1]) * 16 + find(hex, enc[k + 2]));
+                k = k + 3;
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// writes a string const to the output buffer: TAG_STR + u32 len + bytes
 fn emStrConst(int[] out, string s) -> void ={
     out.push(3);
-    emU32(out, len(s));                 // v3: u32 length (v2 used u16)
+    int[] raw = utf8Bytes(s);
+    emU32(out, len(raw));               // v3: u32 length (v2 used u16), in BYTES
     int i = 0;
-    while (i < len(s)) {
-        out.push(charCode(s[i]));
+    while (i < len(raw)) {
+        out.push(raw[i]);
         i = i + 1;
     }
 }

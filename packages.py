@@ -25,6 +25,7 @@
 #  IMPORT SYNTAX
 #
 #      import "@geometry/shapes.cryo"      // from the dependency `geometry`
+#      import "@std/csv.cryo"              // the standard library, no manifest
 #      import "./local.cryo"               // as always, relative to this file
 #
 #  The `@` is deliberate. Without a sigil, `import "geometry/shapes.cryo"`
@@ -38,6 +39,13 @@ import os
 MANIFEST = 'cryo.toml'
 LOCKFILE = 'cryo.lock'
 SIGIL = '@'
+
+# `@std/...` is the standard library that ships with the front end: Cryo/lib.
+# It needs no cryo.toml, so a single-file script can use it, and the name is
+# reserved — a project cannot declare a dependency called `std` and quietly
+# replace it. selfhost/pyroc.cryo resolves the same prefix the same way.
+STD = 'std'
+STD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib')
 
 
 class PackageError(Exception):
@@ -157,6 +165,10 @@ def load(start_dir):
         raise PackageError(f"{path}: [package] has no `name`")
     deps = {}
     for dname, spec in (data.get('dependencies') or {}).items():
+        if dname == STD:
+            raise PackageError(
+                f"{path}: '{STD}' is reserved for the standard library "
+                f"(`import \"@std/...\"`) — give the dependency another name")
         if isinstance(spec, str):
             # `geometry = "../geometry"` — the short form for the only kind of
             # dependency there is.
@@ -186,6 +198,18 @@ def resolve_import(spec, importer_dir, manifest):
     if not dep or not rest:
         raise PackageError(
             f'import "{spec}": expected "@package/file.cryo"')
+    if dep == STD:
+        full = os.path.abspath(os.path.join(STD_DIR, rest))
+        if os.path.commonpath([full, STD_DIR]) != STD_DIR:
+            raise PackageError(
+                f'import "{spec}": path escapes the standard library')
+        if not os.path.isfile(full):
+            have = ', '.join(f for f in sorted(os.listdir(STD_DIR))
+                             if f.endswith('.cryo')) if os.path.isdir(STD_DIR) else '(none)'
+            raise PackageError(
+                f'import "{spec}": no such module in the standard library. '
+                f"Available: {have}")
+        return full
     if manifest is None:
         raise PackageError(
             f'import "{spec}": there is no {MANIFEST} for this project, so '

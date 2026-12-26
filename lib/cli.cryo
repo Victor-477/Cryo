@@ -1,0 +1,201 @@
+// ============================================================
+//  Cryo Standard Library — Command line (`@std/cli.cryo`)
+//
+//  Declare flags, options and positionals; get parsing, --help
+//  and errors that suggest the option you meant.
+//
+//  Usage:
+//      import "@std/cli.cryo"
+//
+//      CliSpec spec = cli_new("copia", "Copia arquivos");
+//      cli_flag(spec, "verbose", "v", "mostra cada arquivo");
+//      cli_option(spec, "out", "o", "saida", "pasta de destino");
+//      cli_positional(spec, "arquivo", "o que copiar", true);
+//
+//      CliArgs a = cli_parse(spec, args());
+//      if (a.help) { print(cli_help(spec)); }
+//      else if (a.error != "") { print(a.error); }
+//      else { print(a.values["arquivo"] + " -> " + a.values["out"]); }
+// ============================================================
+
+import "text.cryo"
+
+pub struct CliSpec {
+    string name;
+    string about;
+    string[] opt_names;
+    string[] opt_shorts;      // "" when there is no short form
+    string[] opt_helps;
+    bool[] opt_takes_value;
+    string[] opt_defaults;
+    string[] pos_names;
+    string[] pos_helps;
+    bool[] pos_required;
+}
+
+pub struct CliArgs {
+    map<string,string> values;   // options and positionals, defaults filled in
+    map<string,bool> flags;      // every declared flag, true when given
+    string[] rest;               // positionals beyond the declared ones
+    bool help;                   // --help or -h was given
+    string error;                // "" when the command line is valid
+}
+
+pub fn cli_new(string name, string about) -> CliSpec ={
+    return CliSpec {
+        name: name, about: about,
+        opt_names: [], opt_shorts: [], opt_helps: [], opt_takes_value: [], opt_defaults: [],
+        pos_names: [], pos_helps: [], pos_required: []
+    };
+}
+
+fn _cli_add(CliSpec spec, string name, string short_name, bool takes_value, string def, string help) ={
+    if (name == "" || starts_with(name, "-")) { throw("[cli] an option name comes without dashes"); }
+    if (len(short_name) > 1) { throw("[cli] --" + name + ": the short form is one character"); }
+    if (index_of(spec.opt_names, name) >= 0 || name == "help") {
+        throw("[cli] --" + name + " is declared twice");
+    }
+    if (short_name != "" && (index_of(spec.opt_shorts, short_name) >= 0 || short_name == "h")) {
+        throw("[cli] -" + short_name + " is declared twice");
+    }
+    spec.opt_names.push(name);
+    spec.opt_shorts.push(short_name);
+    spec.opt_takes_value.push(takes_value);
+    spec.opt_defaults.push(def);
+    spec.opt_helps.push(help);
+}
+
+/// A switch: --name or -short. Read it with args.flags["name"].
+pub fn cli_flag(CliSpec spec, string name, string short_name, string help) ={
+    _cli_add(spec, name, short_name, false, "", help);
+}
+
+/// An option with a value: --name v, --name=v, -s v or -sv.
+pub fn cli_option(CliSpec spec, string name, string short_name, string def, string help) ={
+    _cli_add(spec, name, short_name, true, def, help);
+}
+
+pub fn cli_positional(CliSpec spec, string name, string help, bool required) ={
+    spec.pos_names.push(name);
+    spec.pos_helps.push(help);
+    spec.pos_required.push(required);
+}
+
+/// Parses `argv` (usually args()). It never throws for what the user typed: the
+/// problem comes back in `error`. "--" ends the options.
+pub fn cli_parse(CliSpec spec, string[] argv) -> CliArgs ={
+    CliArgs out = CliArgs { values: {}, flags: {}, rest: [], help: false, error: "" };
+    for (int i = 0; i < len(spec.opt_names); i++) {
+        if (spec.opt_takes_value[i]) { out.values[spec.opt_names[i]] = spec.opt_defaults[i]; }
+        else { out.flags[spec.opt_names[i]] = false; }
+    }
+    string[] pos = [];
+    bool only_pos = false;
+    int at = 0;
+    while (at < len(argv)) {
+        string a = argv[at];
+        at++;
+        // "-" alone conventionally means stdin, and is a positional
+        if (only_pos || !starts_with(a, "-") || a == "-") { pos.push(a); continue; }
+        if (a == "--") { only_pos = true; continue; }
+        if (a == "--help" || a == "-h") { out.help = true; return out; }
+
+        int k = -1;
+        string value = "";
+        bool has_value = false;
+        if (starts_with(a, "--")) {
+            string name = substr(a, 2, len(a));
+            int eq = find(name, "=");
+            if (eq >= 0) {
+                value = substr(name, eq + 1, len(name));
+                name = substr(name, 0, eq);
+                has_value = true;
+            }
+            k = index_of(spec.opt_names, name);
+            if (k < 0) {
+                out.error = "unknown option --" + name;
+                string near = text_closest(name, spec.opt_names);
+                if (near != "") { out.error = out.error + " (did you mean --" + near + "?)"; }
+                return out;
+            }
+            if (has_value && !spec.opt_takes_value[k]) {
+                out.error = "--" + name + " does not take a value";
+                return out;
+            }
+        } else {
+            // -v, -o x, -ox, and grouped flags: -abc
+            string group = substr(a, 1, len(a));
+            while (group != "") {
+                string s = substr(group, 0, 1);
+                group = substr(group, 1, len(group));
+                if (s == "h") { out.help = true; return out; }
+                k = index_of(spec.opt_shorts, s);
+                if (k < 0) { out.error = "unknown option -" + s; return out; }
+                if (spec.opt_takes_value[k]) {
+                    if (group != "") { value = group; has_value = true; group = ""; }
+                } else {
+                    out.flags[spec.opt_names[k]] = true;
+                }
+            }
+        }
+        string full = spec.opt_names[k];
+        if (!spec.opt_takes_value[k]) { out.flags[full] = true; continue; }
+        if (!has_value) {
+            if (at >= len(argv)) { out.error = "--" + full + " needs a value"; return out; }
+            value = argv[at];
+            at++;
+        }
+        out.values[full] = value;
+    }
+    for (int p = 0; p < len(spec.pos_names); p++) {
+        if (p < len(pos)) { out.values[spec.pos_names[p]] = pos[p]; }
+        else {
+            out.values[spec.pos_names[p]] = "";
+            if (spec.pos_required[p]) {
+                out.error = "missing <" + spec.pos_names[p] + ">";
+                return out;
+            }
+        }
+    }
+    for (int p = len(spec.pos_names); p < len(pos); p++) { out.rest.push(pos[p]); }
+    return out;
+}
+
+/// The text for --help.
+pub fn cli_help(CliSpec spec) -> string ={
+    string usage = "Usage: " + spec.name + " [options]";
+    string[] left = [];
+    string[] right = [];
+    for (int i = 0; i < len(spec.pos_names); i++) {
+        string n = "<" + spec.pos_names[i] + ">";
+        left.push(n);
+        right.push(spec.pos_helps[i]);
+        if (spec.pos_required[i]) { usage = usage + " " + n; } else { usage = usage + " [" + n + "]"; }
+    }
+    int positionals = len(left);
+    for (int i = 0; i < len(spec.opt_names); i++) {
+        string l = "    --";
+        if (spec.opt_shorts[i] != "") { l = "-" + spec.opt_shorts[i] + ", --"; }
+        l = l + spec.opt_names[i];
+        string h = spec.opt_helps[i];
+        if (spec.opt_takes_value[i]) {
+            l = l + " <value>";
+            if (spec.opt_defaults[i] != "") { h = h + " [default: " + spec.opt_defaults[i] + "]"; }
+        }
+        left.push(l);
+        right.push(h);
+    }
+    left.push("-h, --help");
+    right.push("show this help");
+    int w = 0;
+    for (string l in left) { if (len(l) > w) { w = len(l); } }
+    string[] out = [];
+    if (spec.about != "") { out.push(spec.about); out.push(""); }
+    out.push(usage);
+    if (positionals > 0) { out.push(""); out.push("Arguments:"); }
+    for (int i = 0; i < len(left); i++) {
+        if (i == positionals) { out.push(""); out.push("Options:"); }
+        out.push("  " + pad_end(left[i], w + 2, " ") + right[i]);
+    }
+    return join(out, "\n");
+}

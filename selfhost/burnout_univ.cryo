@@ -507,18 +507,17 @@ fn univMakePortable(string[] a) -> void ={
     if (!write_bytes(dstExe, meBytes)) { throw("[burnout portable] failed to write " + dstExe); }
     markExecutable(dstExe);
 
-    // Copy stdlib files if available next to exe or in Cryo/lib
-    string[] stdNames = ["math.cryo", "threads.cryo", "gfx.cryo", "pyro_ai.cryo", "store.cryo"];
-    string srcLib1 = joinPath(burnoutHomeDir(), "lib");
-    string srcLib2 = "Cryo/lib";
-    int si = 0;
-    while (si < len(stdNames)) {
-        string fnm = stdNames[si];
-        string p1 = joinPath(srcLib1, fnm);
-        string p2 = joinPath(srcLib2, fnm);
-        if (file_exists(p1))      { write_file(joinPath(libOut, fnm), read_file(p1)); }
-        else if (file_exists(p2)) { write_file(joinPath(libOut, fnm), read_file(p2)); }
-        si = si + 1;
+    // Copy the standard library, from next to the exe or from Cryo/lib. The
+    // directory is listed rather than a fixed set of names, which had already
+    // fallen behind it: saas.cryo and ledger.cryo were never copied.
+    string srcLib = joinPath(burnoutHomeDir(), "lib");
+    if (!is_dir(srcLib)) { srcLib = "Cryo/lib"; }
+    if (is_dir(srcLib)) {
+        for (string fnm in list_dir(srcLib)) {
+            if (ends_with(fnm, ".cryo")) {
+                write_file(joinPath(libOut, fnm), read_file(joinPath(srcLib, fnm)));
+            }
+        }
     }
 
     string[] parts = split(langSpec, ",");

@@ -1,0 +1,80 @@
+// ============================================================
+//  Cryo Standard Library — Logging (`@std/log.cryo`)
+//
+//  Levels, UTC timestamps and structured fields, as text for a
+//  person or one JSON object per line for a log collector.
+//
+//  Usage:
+//      import "@std/log.cryo"
+//      log_set_level("debug");
+//      log_info("servidor no ar", {"porta": "8080"});
+//      // 2026-12-26T14:03:07Z INFO  servidor no ar porta=8080
+// ============================================================
+
+string _log_level = "info";
+bool _log_json = false;
+
+fn _log_rank(string level) -> int ={
+    if (level == "debug") { return 0; }
+    if (level == "info") { return 1; }
+    if (level == "warn") { return 2; }
+    if (level == "error") { return 3; }
+    if (level == "off") { return 4; }
+    throw("[log] unknown level '" + level + "': use debug, info, warn, error or off");
+    return 4;
+}
+
+/// Messages below `level` are dropped. The default is "info".
+pub fn log_set_level(string level) ={
+    int r = _log_rank(lower(level));
+    _log_level = lower(level);
+}
+
+/// true: one JSON object per line. false (default): readable text.
+pub fn log_set_json(bool on) ={ _log_json = on; }
+
+pub fn log_enabled(string level) -> bool ={
+    return _log_rank(level) >= _log_rank(_log_level);
+}
+
+// A value that would break the line, or the key=value reading, is quoted. That
+// also stops user text from forging a second log line with a line break.
+fn _log_value(string v) -> string ={
+    if (v == "" || contains(v, " ") || contains(v, "=") || contains(v, "\"")
+        || contains(v, "\n") || contains(v, "\r") || contains(v, "\t")) {
+        return json_encode(v);
+    }
+    return v;
+}
+
+/// The line that would be printed, without printing it. In JSON, the names ts,
+/// level and msg are the record's own; a field called one of them gets a
+/// trailing "_".
+pub fn log_format(int ms, string level, string msg, map<string,string> fields) -> string ={
+    string ts = format_datetime(ms, 0, "%Y-%m-%dT%H:%M:%SZ");
+    if (_log_json) {
+        map<string,string> rec = {};
+        for (string k in keys(fields)) {
+            string name = k;
+            if (k == "ts" || k == "level" || k == "msg") { name = k + "_"; }
+            rec[name] = fields[k];
+        }
+        rec["ts"] = ts;
+        rec["level"] = level;
+        rec["msg"] = msg;
+        return json_encode(rec);
+    }
+    string flat = replace(replace(msg, "\r", "\\r"), "\n", "\\n");
+    string line = ts + " " + pad_end(upper(level), 5, " ") + " " + flat;
+    for (string k in keys(fields)) { line = line + " " + k + "=" + _log_value(fields[k]); }
+    return line;
+}
+
+fn _log_emit(string level, string msg, map<string,string> fields) ={
+    if (log_enabled(level)) { print(log_format(now_ms(), level, msg, fields)); }
+}
+
+pub fn log_debug(string msg, map<string,string> fields) ={ _log_emit("debug", msg, fields); }
+pub fn log_info(string msg, map<string,string> fields) ={ _log_emit("info", msg, fields); }
+pub fn log_warn(string msg, map<string,string> fields) ={ _log_emit("warn", msg, fields); }
+pub fn log_error(string msg, map<string,string> fields) ={ _log_emit("error", msg, fields); }

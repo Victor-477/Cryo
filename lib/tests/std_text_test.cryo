@@ -1,0 +1,112 @@
+// python burnout/cryoc.py test cryo/lib/tests/ --backend pyro|go|node|python
+import "@std/testing.cryo"
+import "@std/text.cryo"
+import "@std/csv.cryo"
+import "@std/path.cryo"
+import "@std/table.cryo"
+
+test fn text_cases() ={
+    assert_eq(text_slug("  Ação & Reação: nº 2! "), "acao-reacao-n-2", "slug");
+    assert_eq(text_slug("!!!"), "", "slug of punctuation");
+    assert_eq(text_unaccent("São João Ñandú 日本"), "Sao Joao Nandu 日本", "unaccent keeps the rest");
+    assert_eq(text_words("parseHTTPResponse v2"), ["parse", "http", "response", "v2"], "words");
+    assert_eq(text_snake("nomeDoUsuário"), "nome_do_usuario", "snake");
+    assert_eq(text_kebab("XMLHttpRequest"), "xml-http-request", "kebab");
+    assert_eq(text_camel("data de criação"), "dataDeCriacao", "camel");
+    assert_eq(text_pascal("item_pedido"), "ItemPedido", "pascal");
+    assert_eq(text_camel(""), "", "camel of nothing");
+}
+
+test fn text_layout() ={
+    assert_eq(text_truncate("coração", 4, "…"), "cor…", "truncate counts characters");
+    assert_eq(text_truncate("abc", 3, "..."), "abc", "exact fit");
+    assert_eq(text_truncate("abcdef", 2, "..."), "..", "tail longer than the room");
+    assert_eq(text_wrap("um dois três quatro", 8), "um dois\ntrês\nquatro", "wrap");
+    assert_eq(text_wrap("abcdefgh ij", 3), "abc\ndef\ngh\nij", "a long word is cut");
+    assert_eq(text_wrap("a\n\nb", 5), "a\n\nb", "blank lines survive");
+    assert_eq(text_wrap("abcdef", 3), "abc\ndef", "no trailing empty line");
+    assert_eq(text_indent("a\n\nb", "  "), "  a\n\n  b", "indent");
+    assert_throws(() => { print(text_wrap("a", 0)); }, "width", "width 0");
+}
+
+test fn text_templates() ={
+    map<string,string> v = {"nome": "Ana", "x": "{{nome}}", "h": "<b>\"&'"};
+    assert_eq(text_render("Olá, {{ nome }}! {{x}}", v), "Olá, Ana! {{nome}}", "render once");
+    assert_eq(text_render_html("<i>{{h}}</i>", v), "<i>&lt;b&gt;&quot;&amp;&#39;</i>", "html");
+    assert_throws(() => { print(text_render("{{falta}}", {"a": "b"})); }, "no value for 'falta'", "missing name");
+    assert_throws(() => { print(text_render("{{a", {"a": "b"})); }, "without", "unclosed");
+}
+
+test fn text_distances() ={
+    assert_eq(text_distance("kitten", "sitting"), 3, "kitten/sitting");
+    assert_eq(text_distance("", "abc"), 3, "empty");
+    assert_eq(text_distance("ação", "acao"), 2, "accents");
+    assert_eq(text_closest("verbos", ["out", "verbose"]), "verbose", "closest");
+    assert_eq(text_closest("zzz", ["out", "verbose"]), "", "nothing close");
+}
+
+test fn csv_reading() ={
+    assert_eq(csv_parse("a,b\r\n1,\"x, \"\"y\"\"\nz\"\r\n", ","), [["a", "b"], ["1", "x, \"y\"\nz"]], "rfc 4180");
+    assert_eq(csv_parse("a;;c\n;\n", ";"), [["a", "", "c"], ["", ""]], "empty fields");
+    assert_eq(csv_parse("a\n\n\nb", ","), [["a"], ["b"]], "blank lines skipped");
+    assert_eq(csv_parse("\"\"\n", ","), [[""]], "a quoted empty field is a row");
+    assert_eq(csv_parse("a\"b,c", ","), [["a\"b", "c"]], "a quote inside plain text");
+    assert_eq(len(csv_parse("", ",")), 0, "nothing");
+    assert_eq(csv_parse("﻿nome,b\n", ","), [["nome", "b"]], "BOM dropped");
+    assert_throws(() => { print(len(csv_parse("a\n\"b", ","))); }, "line 2: quote never closed", "open quote");
+    assert_throws(() => { print(len(csv_parse("\"a\"b", ","))); }, "after a closing quote", "glued text");
+    assert_throws(() => { print(len(csv_parse("a", ""))); }, "separator", "bad separator");
+}
+
+test fn csv_round_trip() ={
+    string[][] rows = [["ação", "a;b", "a\"b"], ["", "l1\nl2", " x "], [""]];
+    assert_eq(csv_parse(csv_format(rows, ";"), ";"), rows, "parse(format(rows)) == rows");
+    map<string,string>[] recs = csv_records("nome,qtd\nporca,7\nparafuso,40\n", ",");
+    assert_eq(len(recs), 2, "two records");
+    assert_eq(recs[1]["qtd"], "40", "by column name");
+    assert_eq(csv_from_records(recs, ["qtd", "nome", "cor"], ","), "qtd,nome,cor\n7,porca,\n40,parafuso,\n", "back");
+    assert_throws(() => { print(len(csv_records("a,b\n1\n", ","))); }, "record 1: 1 field", "short row");
+    assert_eq(csv_safe_cell("=SUM(A1)"), "'=SUM(A1)", "formula neutralised");
+    assert_eq(csv_safe_cell("ok"), "ok", "plain text untouched");
+}
+
+test fn paths() ={
+    assert_eq(path_normalize("a//b/./c/../d/"), "a/b/d", "normalize");
+    assert_eq(path_normalize("../../x"), "../../x", "leading ..");
+    assert_eq(path_normalize("/../x"), "/x", ".. stops at the root");
+    assert_eq(path_normalize(""), ".", "empty");
+    assert_eq(path_normalize("C:\\a\\..\\b"), "C:/b", "windows");
+    assert_eq(path_join("data/tmp", "../app.log"), "data/app.log", "join");
+    assert_eq(path_join("a", "/etc"), "/etc", "absolute wins");
+    assert_eq(path_join_all(["a", "b", "c.txt"]), "a/b/c.txt", "join_all");
+    assert_eq(path_base("a/b.tar.gz"), "b.tar.gz", "base");
+    assert_eq(path_dir("a/b/c"), "a/b", "dir");
+    assert_eq(path_dir("/x"), "/", "dir of a root child");
+    assert_eq(path_dir("x"), ".", "dir of a bare name");
+    assert_eq(path_ext("b.tar.gz"), ".gz", "ext");
+    assert_eq(path_ext(".env"), "", "a dotfile has no extension");
+    assert_eq(path_stem("a/b.tar.gz"), "b.tar", "stem");
+    assert_true(path_is_abs("C:/x") && path_is_abs("\\x") && !path_is_abs("C:x"), "is_abs");
+}
+
+test fn path_containment() ={
+    assert_true(path_is_inside("/srv/www", "img/a.png"), "inside");
+    assert_true(path_is_inside("/srv/www", "/srv/www/x"), "absolute inside");
+    assert_false(path_is_inside("/srv/www", "../secret"), "climbs out");
+    assert_false(path_is_inside("/srv/www", "/srv/www-old/x"), "a sibling with the same prefix");
+    assert_false(path_is_inside("/srv/www", "a/../../../etc/passwd"), "climbs out in the middle");
+    assert_false(path_is_inside("/srv/www", "..\\secret"), "backslashes");
+    assert_false(path_is_inside("www", "C:/x"), "another drive");
+    assert_true(path_is_inside("/", "etc"), "the root holds everything");
+    assert_true(path_is_inside(".", "a/b") && !path_is_inside(".", "../a") && !path_is_inside(".", "/a"), "current dir");
+}
+
+test fn tables() ={
+    string[][] rows = [["parafuso", "40"], ["porca", "7"]];
+    assert_eq(table_text(["item", "qtd"], rows),
+              "item      qtd\n--------  ---\nparafuso   40\nporca       7", "text");
+    assert_eq(table_markdown(["item", "qtd"], [["a|b", "1,5"]]),
+              "| item | qtd |\n| --- | ---: |\n| a\\|b | 1,5 |", "markdown");
+    assert_eq(table_text(["ação"], [["é"]]), "ação\n----\né", "accents count once");
+    assert_throws(() => { print(table_text(["a", "b"], [["1"]])); }, "row 1 has 1", "ragged row");
+}

@@ -1,0 +1,109 @@
+// ============================================================
+//  Cryo Standard Library — Paths (`@std/path.cryo`)
+//
+//  Pure text: nothing here touches the disk. '\' is accepted on
+//  the way in and '/' is always written, which Windows takes too,
+//  so the same program gives the same answer on every system.
+//
+//  Usage:
+//      import "@std/path.cryo"
+//      print(path_join("data/tmp", "../app.log"));   // data/app.log
+// ============================================================
+
+fn _path_slashes(string p) -> string ={ return replace(p, "\\", "/"); }
+
+// "/" for a rooted path, "C:/" for a drive, "" for a relative one
+fn _path_root(string p) -> string ={
+    if (starts_with(p, "/")) { return "/"; }
+    if (len(p) >= 2 && substr(p, 1, 1) == ":") {
+        string d = lower(substr(p, 0, 1));
+        if (d >= "a" && d <= "z") {
+            if (substr(p, 2, 1) == "/") { return substr(p, 0, 3); }
+            return substr(p, 0, 2);
+        }
+    }
+    return "";
+}
+
+pub fn path_is_abs(string p) -> bool ={ return ends_with(_path_root(_path_slashes(p)), "/"); }
+
+/// Resolves "." and "..", and collapses repeated slashes. ".." never climbs
+/// above the root of an absolute path. An empty result is ".".
+pub fn path_normalize(string p) -> string ={
+    string s = _path_slashes(p);
+    string root = _path_root(s);
+    string[] out = [];
+    for (string part in split(substr(s, len(root), len(s)), "/")) {
+        if (part == "" || part == ".") { continue; }
+        if (part == "..") {
+            if (len(out) > 0 && out[len(out) - 1] != "..") {
+                out = slice(out, 0, len(out) - 1);
+            } else if (root == "") {
+                out.push("..");
+            }
+            continue;
+        }
+        out.push(part);
+    }
+    string r = root + join(out, "/");
+    if (r == "") { return "."; }
+    return r;
+}
+
+/// Joins and normalizes. An absolute `b` replaces `a`, as in a shell `cd`.
+pub fn path_join(string a, string b) -> string ={
+    if (_path_root(_path_slashes(b)) != "" || a == "") { return path_normalize(b); }
+    if (b == "") { return path_normalize(a); }
+    return path_normalize(a + "/" + b);
+}
+
+pub fn path_join_all(string[] parts) -> string ={
+    string acc = "";
+    for (string p in parts) { acc = path_join(acc, p); }
+    return path_normalize(acc);
+}
+
+/// The last component: "a/b.txt" -> "b.txt". "" for a root.
+pub fn path_base(string p) -> string ={
+    string s = path_normalize(p);
+    if (s == ".") { return ""; }
+    string[] parts = split(substr(s, len(_path_root(s)), len(s)), "/");
+    return parts[len(parts) - 1];
+}
+
+/// Everything before the last component: "a/b.txt" -> "a", "b.txt" -> ".".
+pub fn path_dir(string p) -> string ={
+    string s = path_normalize(p);
+    string root = _path_root(s);
+    string[] parts = split(substr(s, len(root), len(s)), "/");
+    string r = root + join(slice(parts, 0, len(parts) - 1), "/");
+    if (r == "") { return "."; }
+    return r;
+}
+
+/// The extension with its dot: ".gz" for "a.tar.gz". "" for "Makefile" and
+/// for a dotfile such as ".env".
+pub fn path_ext(string p) -> string ={
+    string b = path_base(p);
+    int i = last_index_of(b, ".");
+    if (i <= 0 || b == "..") { return ""; }
+    return substr(b, i, len(b));
+}
+
+/// The last component without its extension.
+pub fn path_stem(string p) -> string ={
+    string b = path_base(p);
+    return substr(b, 0, len(b) - len(path_ext(p)));
+}
+
+/// True when `child`, resolved against `base`, stays inside `base`. Call it
+/// before opening a path that came from a user. It is textual: it does not
+/// follow symbolic links.
+pub fn path_is_inside(string base, string child) -> bool ={
+    string b = path_normalize(base);
+    string c = path_join(b, child);
+    if (b == ".") { return !path_is_abs(c) && _path_root(c) == "" && c != ".." && !starts_with(c, "../"); }
+    if (c == b) { return true; }
+    if (ends_with(b, "/")) { return starts_with(c, b); }
+    return starts_with(c, b + "/");
+}
