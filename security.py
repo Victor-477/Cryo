@@ -49,6 +49,8 @@ _SENSITIVE = {
                   "http_post() sends data over the network — confirm destination and content."),
     'http_request': ('MEDIUM', 'net-egress',
                   "http_request() sends data over the network — confirm destination and content."),
+    'http_start': ('MEDIUM', 'net-egress',
+                  "http_start() sends data over the network — confirm destination and content."),
     'llm':   ('LOW', 'llm-egress',
               "llm() sends the prompt to an external endpoint (CRYO_LLM_URL)."),
     'agent': ('LOW', 'llm-egress',
@@ -134,6 +136,9 @@ _TAINT_SINKS = {
                         "(write `?` in the SQL and pass the value in the "
                         "parameters array)."),
     'http_request':    (1, 'HIGH', 'tainted-ssrf',
+                        "URL coming from untrusted input — SSRF risk "
+                        "(validate the host against an allowlist)."),
+    'http_start':      (1, 'HIGH', 'tainted-ssrf',
                         "URL coming from untrusted input — SSRF risk "
                         "(validate the host against an allowlist)."),
     'make_dir':        (0, 'MEDIUM', 'tainted-path',

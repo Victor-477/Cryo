@@ -91,7 +91,7 @@ fn isBuiltin(string n) -> bool ={
     if (n == "sha512" || n == "pbkdf2_sha256" || n == "aes_gcm_encrypt" || n == "aes_gcm_decrypt") { return true; }
     if (n == "base64url_encode" || n == "base64url_decode") { return true; }
     if (n == "db_open" || n == "db_exec" || n == "db_query" || n == "db_close") { return true; }
-    if (n == "digest_b64" || n == "pfx_info" || n == "pfx_sign" || n == "http_request") { return true; }
+    if (n == "digest_b64" || n == "pfx_info" || n == "pfx_sign" || n == "http_request" || n == "http_start" || n == "http_poll") { return true; }
     if (n == "json_encode" || n == "json_decode") { return true; }
     if (n == "http_get" || n == "http_post" || n == "sleep") { return true; }
     if (n == "write_bytes" || n == "read_file" || n == "args" || n == "http_serve") { return true; }

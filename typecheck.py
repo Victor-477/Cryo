@@ -52,7 +52,7 @@ for _t, _names in (
           'exp log input_num fbuf_get'),
     (INT, 'len to_int find index_of count sign gcd now_ms monotonic_ms '
           'monotonic_us random_int byte_len input_int cpu_count surf_get '
-          'fbuf_len atomic_load atomic_add db_open db_exec'),
+          'fbuf_len atomic_load atomic_add db_open db_exec http_start'),
     (STR, 'to_string upper lower trim replace substr join repeat pad_start '
           'pad_end json_encode input url_encode url_decode sha256 hmac_sha256 '
           'sha512 pbkdf2_sha256 random_token base64url_encode typeof '
@@ -60,7 +60,7 @@ for _t, _names in (
     (BOOL, 'has contains starts_with ends_with file_exists is_dir'),
     (('arr', STR), 'split list_dir args asset_names'),
     (('arr', INT), 'read_bytes'),
-    (('map', STR, STR), 'pfx_info http_request'),
+    (('map', STR, STR), 'pfx_info http_request http_poll'),
     (('arr', ('map', STR, STR)), 'db_query'),
 ):
     for _n in _names.split():
