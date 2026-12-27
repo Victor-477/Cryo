@@ -2182,6 +2182,12 @@ class Parser:
         if self._match(TokenType.FINALLY):
             self._advance()
             finally_body = self._block()
+        if catch_body is None:
+            # Without a catch, what is thrown goes on after the finally. Said
+            # here once: the backends disagreed — pyro, C and C++ swallowed it,
+            # and node wrote a program that did not parse.
+            catch_type, catch_name = 'any', '__exc'
+            catch_body = [CallExpr('throw', [Identifier('__exc')])]
         return TryCatch(try_body, catch_type, catch_name, catch_body, finally_body)
 
     # ── switch ──────────────────────────────────────────────
@@ -2473,10 +2479,20 @@ class Parser:
             arms.append((pats, guard, body, arm_line))
         self._expect(TokenType.RBRACE)
 
-        is_value_match = any(
-            len(pats) > 1 or any(p[0] in ('lit', 'range') for p in pats)
-            for pats, _g, _b, _l in arms
-        )
+        is_value_match = any(p[0] in ('lit', 'range') for pats, _g, _b, _l in arms for p in pats)
+        for pats, _g, _b, arm_line in arms:
+            if is_value_match and len(pats) > 1 and any(p[0] in ('enum', 'ident') for p in pats):
+                raise ParseError(
+                    f"[Syntax Error] Line {arm_line}: a name cannot be one of the "
+                    f"alternatives of an arm in a match on values")
+        if not is_value_match:
+            # `VERDE | AZUL => …` on constructors: one case for each, as if the
+            # arm had been written twice. `_` among them is the whole arm.
+            import copy
+            arms = [([p], copy.deepcopy(g), copy.deepcopy(b), ln)
+                    for pats, g, b, ln in arms
+                    for p in ([('wild',)] if ('wild',) in pats else pats)] \
+                if any(len(pats) > 1 for pats, _g, _b, _l in arms) else arms
         if not is_value_match:
             cases = []
             for pats, guard, body, arm_line in arms:
@@ -2520,7 +2536,7 @@ class Parser:
                 lo, hi, inc = p[1], p[2], p[3]
                 hi_op = '<=' if inc else '<'
                 return BinaryExpr('&&', BinaryExpr('>=', subj_ref, lo), BinaryExpr(hi_op, subj_ref, hi))
-            return None
+            return Literal('bool', True)          # `1 | _`
 
         def _build_chain(idx):
             if idx >= len(arms):

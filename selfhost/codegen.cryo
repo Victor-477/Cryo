@@ -20,6 +20,7 @@
 // ============================================================
 import "lexer.cryo"
 import "semantic.cryo"
+import "lower.cryo"
 
 // ── token-stream accessors (cursor = int[] box) ───────
 fn cpt(string[] tt, int[] pos) -> string ={
@@ -384,7 +385,11 @@ fn skipType(string[] tt, int[] pos) -> void ={
         }
         return;
     }
-    if (t == "MAP" || t == "FUTURE") {
+    if (t == "LPAREN") {
+        cadv(pos);                              // (fn(int)->int)[]
+        skipType(tt, pos);
+        if (cpt(tt, pos) == "RPAREN") { cadv(pos); }
+    } else if (t == "MAP" || t == "FUTURE") {
         cadv(pos);
         if (cpt(tt, pos) == "LT") {
             cadv(pos);
@@ -398,37 +403,51 @@ fn skipType(string[] tt, int[] pos) -> void ={
     } else {
         cadv(pos);                              // primitive type or custom IDENT
     }
-    while (cpt(tt, pos) == "LBRACKET" && cpt2(tt, pos) == "RBRACKET") {
-        cadv(pos); cadv(pos);                   // array suffix []
+    while (cpt(tt, pos) == "QUESTION"
+        || (cpt(tt, pos) == "LBRACKET" && cpt2(tt, pos) == "RBRACKET")) {
+        if (cpt(tt, pos) == "LBRACKET") { cadv(pos); }
+        cadv(pos);                              // suffixes: [] and ?
     }
-    if (cpt(tt, pos) == "QUESTION") { cadv(pos); }   // optional ?
 }
-// index of "${" in s at or after `from` (-1 if none) — for string interpolation
-fn findInterp(string s, int from) -> int ={
-    int i = from;
-    while (i + 1 < len(s)) {
-        if (s[i] == "$" && s[i + 1] == "{") { return i; }
-        i = i + 1;
-    }
-    return -1;
+// What this compiler has no code for. Refusing is the honest answer: skipping
+// the token, which is what happened before, built a different program.
+fn unsupported(string what) -> void ={
+    throw("[selfhost] " + what + " is not implemented in the self-hosted compiler"
+          + " — use the reference compiler (Burnout/cryoc.py).");
 }
-// short variant name: the segment after the last '_' (mirrors split('_')[-1])
-fn lastSeg(string s) -> string ={
-    int i = len(s) - 1;
-    while (i >= 0) {
-        if (s[i] == "_") { return substr(s, i + 1, len(s) - i - 1); }
-        i = i - 1;
+// The slot of a name the program uses. A declaration makes it, so a name without
+// one is a variable of the module seen from inside a function: those live in the
+// slots of `main`, and reading a new, empty slot instead printed 0.
+fn useSlot(string[] sl, string name) -> int ={
+    int at = slotIndexOf(sl, name);
+    if (at < 0) { unsupported("using the module variable '" + name + "' inside a function"); }
+    return at;
+}
+// The end of a simple statement.
+fn endStmt(string[] tt, int[] pos) -> void ={
+    string t = cpt(tt, pos);
+    if (t == "SEMICOLON") { cadv(pos); return; }
+    if (t == "PIPE_GT" || t == "AS" || t == "QUESTION" || t == "QUESTION_DOT" || t == "FAT_ARROW"
+        || t == "RANGE" || t == "RANGE_INCL" || t == "FOR" || ends_with(t, "ASSIGN")) {
+        unsupported("`" + t + "` here");
     }
-    return s;
 }
 // scans enum declarations; appends each variant's short name, prefixed name
 // (Enum_Variant) and arity (number of data fields) to the parallel arrays.
+// A member of an enum without data is its number: lower.cryo wrote it already.
 fn scanEnums(string[] tt, string[] tv, string[] vShort, string[] vPref, int[] vArity) -> void ={
     int i = 0;
     while (i < len(tt)) {
         if (tt[i] == "ENUM" && i + 1 < len(tt) && tt[i + 1] == "IDENT") {
             string ename = tv[i + 1];
             int j = i + 2;
+            bool data = false;
+            int q = j;
+            while (q < len(tt) && tt[q] != "RBRACE") {
+                if (tt[q] == "LPAREN") { data = true; }
+                q = q + 1;
+            }
+            if (!data) { i = q; continue; }
             if (j < len(tt) && tt[j] == "LBRACE") {
                 j = j + 1;
                 while (j < len(tt) && tt[j] != "RBRACE") {
@@ -631,13 +650,26 @@ fn cgUnary(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[
 // postfix chain: index a[i] (OP_INDEX), field a.f (INDEX by name), method a.push(x)
 fn cgPostfix(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[] sl, string[] fns) -> void ={
     cgPrimary(tt, tv, pos, code, cp, sl, fns);
-    while (cpt(tt, pos) == "LBRACKET" || cpt(tt, pos) == "DOT" || cpt(tt, pos) == "NOT") {
-        if (cpt(tt, pos) == "NOT") {
+    while (cpt(tt, pos) == "LBRACKET" || cpt(tt, pos) == "DOT" || cpt(tt, pos) == "NOT"
+        || cpt(tt, pos) == "LPAREN") {
+        if (cpt(tt, pos) == "LPAREN") {                   // ops[0](x): the value is a function
+            cadv(pos);
+            int cargc = 0;
+            while (cpt(tt, pos) != "RPAREN" && cpt(tt, pos) != "EOF") {
+                cgExpr(tt, tv, pos, code, cp, sl, fns);
+                cargc = cargc + 1;
+                if (cpt(tt, pos) == "COMMA") { cadv(pos); }
+            }
+            cadv(pos);
+            code.push(67);                                // OP_CALL_VALUE
+            code.push(cargc & 255);
+        } else if (cpt(tt, pos) == "NOT") {
             cadv(pos);
             code.push(117);                               // OP_UNWRAP (x! : abort if null, else value)
         } else if (cpt(tt, pos) == "LBRACKET") {
             cadv(pos);
             cgExpr(tt, tv, pos, code, cp, sl, fns);       // index
+            if (cpt(tt, pos) == "RANGE" || cpt(tt, pos) == "RANGE_INCL") { unsupported("a slice `a[i..j]`"); }
             if (cpt(tt, pos) == "RBRACKET") { cadv(pos); }
             code.push(98);                                // OP_INDEX
         } else {
@@ -689,61 +721,39 @@ fn cgPrimary(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, strin
         return;
     }
     if (t == "STR_LIT") {
-        string sv = cpv(tv, pos); cadv(pos);
-        int first = findInterp(sv, 0);
-        if (first < 0) {
-            emConst(code, addStr(cp, sv));      // plain string constant
-            return;
-        }
-        // interpolation "a ${e} b" -> lit0 + to_string(e0) + lit1 + ...
-        emConst(code, addStr(cp, substr(sv, 0, first)));   // leading literal (may be "")
-        int j = first;
-        while (j >= 0) {
-            // matching '}' for this "${" (respecting nested braces)
-            int depth = 1;
-            int k = j + 2;
-            while (k < len(sv) && depth > 0) {
-                string ch = sv[k];
-                if (ch == "{")      { depth = depth + 1; }
-                else if (ch == "}") { depth = depth - 1; }
-                k = k + 1;
-            }
-            int fragLen = (k - 1) - (j + 2);
-            if (fragLen < 0) { fragLen = 0; }
-            string frag = substr(sv, j + 2, fragLen);      // expression text
-            string[] ftt = [];
-            string[] ftv = [];
-            lex(frag, ftt, ftv);
-            int[] fp = [0];
-            cgExpr(ftt, ftv, fp, code, cp, sl, fns);        // embedded expression
-            // cgExpr stops at the first token it cannot use and ignores the
-            // rest, so anything left over was silently dropped. That is how
-            // "${x:.2f}" used to compile here: the format spec (roadmap 11.3,
-            // supported by the reference compiler) vanished and the program
-            // printed an unformatted number, with the two compilers
-            // disagreeing and neither saying so. This compiler does not
-            // implement format specs; refusing is the honest answer.
-            if (fp[0] < len(ftt) && ftt[fp[0]] != "EOF") {
-                // "$" + "{" and not the two characters together: a literal
-                // "${" inside a string starts an interpolation the lexer then
-                // cannot close, and there is no escape for it.
-                throw("[selfhost] interpolation \"" + "$" + "{" + frag
+        emConst(code, addStr(cp, cpv(tv, pos)));
+        cadv(pos);
+        return;
+    }
+    if (t == "INTERP") {
+        // "a ${e} b"  ->  lit0 + to_string(e0) + lit1 + …   (lower.cryo split it)
+        cadv(pos);
+        emConst(code, addStr(cp, cpv(tv, pos)));
+        cadv(pos);
+        while (cpt(tt, pos) == "FRAG") {
+            string frag = cpv(tv, pos);
+            cadv(pos);
+            cgExpr(tt, tv, pos, code, cp, sl, fns);
+            // cgExpr stops at the first token it cannot use. What is left over
+            // used to be dropped: "${x:.2f}" printed an unformatted number,
+            // with the two compilers disagreeing and neither saying so.
+            if (cpt(tt, pos) != "FRAG_END") {
+                string left = cpt(tt, pos);
+                if (left == "FRAG_REST") { left = cpv(tv, pos); }
+                throw("[selfhost] interpolation \"\${" + frag
                       + "}\": unsupported trailing input at token \""
-                      + ftt[fp[0]] + "\". Format specs are not implemented in "
+                      + left + "\". Format specs are not implemented in "
                       + "the self-hosted compiler — use the reference "
                       + "compiler (Burnout/cryoc.py).");
             }
+            cadv(pos);
             code.push(112); code.push(8); code.push(1);     // NATIVE to_string (id 8, argc 1)
             code.push(16);                                  // ADD (concat)
-            int j2 = findInterp(sv, k);
-            int litEnd = len(sv);
-            if (j2 >= 0) { litEnd = j2; }
-            int litLen = litEnd - k;
-            if (litLen < 0) { litLen = 0; }
-            emConst(code, addStr(cp, substr(sv, k, litLen)));   // literal after the expr
+            emConst(code, addStr(cp, cpv(tv, pos)));        // literal after the expr
+            cadv(pos);
             code.push(16);                                  // ADD
-            j = j2;
         }
+        if (cpt(tt, pos) == "INTERP_END") { cadv(pos); }
         return;
     }
     if (t == "BOOL_LIT") {
@@ -764,6 +774,7 @@ fn cgPrimary(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, strin
             cgExpr(tt, tv, pos, code, cp, sl, fns);
             acnt = acnt + 1;
             if (cpt(tt, pos) == "COMMA") { cadv(pos); }
+            else if (cpt(tt, pos) != "RBRACKET") { unsupported("a comprehension, or `" + cpt(tt, pos) + "` in an array,"); }
         }
         if (cpt(tt, pos) == "RBRACKET") { cadv(pos); }
         code.push(96); emU16(code, acnt);       // OP_NEWARR count
@@ -870,10 +881,7 @@ fn cgPrimary(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, strin
                 code.push(argc & 255);
                 return;
             }
-            code.push(64);                 // OP_CALL (last resort; unknown name)
-            emU16(code, funcIndexOf(fns, name));
-            code.push(argc & 255);
-            return;
+            unsupported("'" + name + "'");
         }
         if (cpt(tt, pos) == "LBRACE" && pos[0] + 2 < len(tt)
             && tt[pos[0] + 1] == "IDENT" && tt[pos[0] + 2] == "COLON") {
@@ -898,19 +906,21 @@ fn cgPrimary(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, strin
             emU16(code, funcIndexOf(fns, name));
             return;
         }
-        emLoad(code, slotOf(sl, name));    // variable
+        emLoad(code, useSlot(sl, name));   // variable
         return;
     }
     if (t == "LPAREN") {
         cadv(pos);
         cgExpr(tt, tv, pos, code, cp, sl, fns);
-        if (cpt(tt, pos) == "RPAREN") { cadv(pos); }
+        if (cpt(tt, pos) != "RPAREN" || cpt2(tt, pos) == "FAT_ARROW") { unsupported("a lambda, or `" + cpt(tt, pos) + "` between parentheses,"); }
+        cadv(pos);
         return;
     }
-    // unknown: skip (subset)
+    unsupported("`" + t + "` in an expression");
 }
 
-// L-07: lookahead to check whether an IDENT starts a field-assignment statement
+// L-07: lookahead to check whether an IDENT starts an assignment to a field
+// (`a.b[0].c = v`) or, at any depth, to an element (`a.b[0] = v`)
 fn isFieldAssignAhead(string[] tt, int start) -> bool ={
     int i = start + 1;
     bool lastWasField = false;
@@ -931,8 +941,9 @@ fn isFieldAssignAhead(string[] tt, int start) -> bool ={
             break;
         }
     }
-    if (!lastWasField || i >= len(tt)) { return false; }
+    if (i >= len(tt)) { return false; }
     string op = tt[i];
+    if (!lastWasField) { return op == "ASSIGN"; }
     return op == "ASSIGN" || op == "PLUS_ASSIGN" || op == "MINUS_ASSIGN"
         || op == "STAR_ASSIGN" || op == "SLASH_ASSIGN" || op == "PERCENT_ASSIGN"
         || op == "PLUS_PLUS" || op == "MINUS_MINUS";
@@ -940,12 +951,19 @@ fn isFieldAssignAhead(string[] tt, int start) -> bool ={
 
 fn cgFieldAssign(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[] sl, string[] fns) -> void ={
     string name = cpv(tv, pos); cadv(pos);
-    emLoad(code, slotOf(sl, name));
+    emLoad(code, useSlot(sl, name));
     while (cpt(tt, pos) == "LBRACKET" || cpt(tt, pos) == "DOT") {
         if (cpt(tt, pos) == "LBRACKET") {
             cadv(pos);
             cgExpr(tt, tv, pos, code, cp, sl, fns);
             if (cpt(tt, pos) == "RBRACKET") { cadv(pos); }
+            if (cpt(tt, pos) == "ASSIGN") {
+                cadv(pos);
+                cgExpr(tt, tv, pos, code, cp, sl, fns);
+                code.push(99);                  // OP_SETIDX
+                if (cpt(tt, pos) == "SEMICOLON") { cadv(pos); }
+                return;
+            }
             code.push(98);                      // OP_INDEX
         } else {
             cadv(pos);                          // '.'
@@ -1374,39 +1392,69 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
         emStore(code, mSlot);
         if (cpt(tt, pos) == "LBRACE") { cadv(pos); }
         int[] endJ = [];
-        int prevMiss = -1;                          // position of prev arm's JMPF (-1 = none)
         while (cpt(tt, pos) != "RBRACE" && cpt(tt, pos) != "EOF") {
-            if (prevMiss >= 0) {
-                patchI32(code, prevMiss, len(code) - (prevMiss + 4));   // prev arm miss -> here
-                prevMiss = -1;
-            }
-            string pat = cpv(tv, pos); cadv(pos);   // pattern name (or '_')
-            string[] pvars = [];
-            if (cpt(tt, pos) == "LPAREN") {
-                cadv(pos);
-                while (cpt(tt, pos) != "RPAREN" && cpt(tt, pos) != "EOF") {
-                    pvars.push(cpv(tv, pos)); cadv(pos);
-                    if (cpt(tt, pos) == "COMMA") { cadv(pos); }
+            // Pattern | Pattern | … [if guard] =>
+            int[] hit = [];                         // alternatives that matched -> body
+            int[] miss = [];                        // -> next arm
+            bool always = false;
+            while (cpt(tt, pos) != "FAT_ARROW" && cpt(tt, pos) != "IF" && cpt(tt, pos) != "EOF") {
+                string pat = cpv(tv, pos);
+                if (cpt(tt, pos) == "IDENT" && pat == "_") {
+                    cadv(pos);
+                    always = true;
+                } else if (cpt(tt, pos) == "IDENT") {
+                    cadv(pos);
+                    emLoad(code, mSlot);
+                    emConst(code, addStr(cp, "tag"));
+                    code.push(98);                  // INDEX  -> subj["tag"]
+                    emConst(code, addStr(cp, pat));
+                    code.push(32);                  // EQ
+                    int jm = emJmp(code, 49);       // JMPF -> next alternative or arm
+                    int vi = 0;
+                    if (cpt(tt, pos) == "LPAREN") {
+                        cadv(pos);
+                        while (cpt(tt, pos) != "RPAREN" && cpt(tt, pos) != "EOF") {
+                            if (cpt(tt, pos) == "COMMA") { cadv(pos); continue; }
+                            string bound = cpv(tv, pos); cadv(pos);
+                            if (bound != "_") {     // destructure: var = subj["val{i}"]
+                                emLoad(code, mSlot);
+                                emConst(code, addStr(cp, "val" + to_string(vi)));
+                                code.push(98);      // INDEX
+                                emStore(code, slotOf(sl, bound));
+                            }
+                            vi = vi + 1;
+                        }
+                        cadv(pos);
+                    }
+                    int jh = emJmp(code, 48);       // JMP -> body
+                    hit.push(jh);
+                    patchI32(code, jm, len(code) - (jm + 4));
+                } else {                            // a value: 1, "a", true, null
+                    emLoad(code, mSlot);
+                    cgUnary(tt, tv, pos, code, cp, sl, fns);
+                    code.push(32);                  // EQ
+                    int jh = emJmp(code, 50);       // JMPT -> body
+                    hit.push(jh);
                 }
-                if (cpt(tt, pos) == "RPAREN") { cadv(pos); }
+                if (cpt(tt, pos) == "PIPE") { cadv(pos); }
+                else if (cpt(tt, pos) != "FAT_ARROW" && cpt(tt, pos) != "IF") { unsupported("`" + cpt(tt, pos) + "` in a pattern"); }
+            }
+            if (!always) {
+                int jn = emJmp(code, 48);
+                miss.push(jn);
+            }
+            int hi = 0;
+            while (hi < len(hit)) {
+                patchI32(code, hit[hi], len(code) - (hit[hi] + 4));
+                hi = hi + 1;
+            }
+            if (cpt(tt, pos) == "IF") {
+                cadv(pos);
+                cgExpr(tt, tv, pos, code, cp, sl, fns);
+                int jg = emJmp(code, 49);           // JMPF -> next arm
+                miss.push(jg);
             }
             if (cpt(tt, pos) == "FAT_ARROW") { cadv(pos); }
-            if (pat != "_") {                       // '_' matches unconditionally
-                emLoad(code, mSlot);
-                emConst(code, addStr(cp, "tag"));
-                code.push(98);                      // INDEX  -> subj["tag"]
-                emConst(code, addStr(cp, lastSeg(pat)));
-                code.push(32);                      // EQ
-                prevMiss = emJmp(code, 49);         // JMPF -> next arm
-                int vi = 0;
-                while (vi < len(pvars)) {           // destructure: var = subj["val{i}"]
-                    emLoad(code, mSlot);
-                    emConst(code, addStr(cp, "val" + to_string(vi)));
-                    code.push(98);                  // INDEX
-                    emStore(code, slotOf(sl, pvars[vi]));
-                    vi = vi + 1;
-                }
-            }
             if (cpt(tt, pos) == "LBRACE") {
                 cgBlock(tt, tv, pos, code, cp, sl, fns, brk, cont);
             } else {
@@ -1414,9 +1462,11 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
             }
             int je = emJmp(code, 48);               // JMP -> match end
             endJ.push(je);
-        }
-        if (prevMiss >= 0) {                         // last arm miss -> end
-            patchI32(code, prevMiss, len(code) - (prevMiss + 4));
+            int mi = 0;
+            while (mi < len(miss)) {                // no match -> here, the next arm
+                patchI32(code, miss[mi], len(code) - (miss[mi] + 4));
+                mi = mi + 1;
+            }
         }
         if (cpt(tt, pos) == "RBRACE") { cadv(pos); }
         int ej = 0;
@@ -1470,7 +1520,7 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
             if (cpt(tt, pos) == "RPAREN") { cadv(pos); }
             patchU16(code, slotAt, slotOf(sl, cname));   // VM stores the thrown value here
         }
-        cgBlock(tt, tv, pos, code, cp, sl, fns, brk, cont);    // catch body
+        cgBlock(tt, tv, pos, code, cp, sl, fns, brk, cont);    // catch body (lower.cryo gives every try one)
         patchI32(code, jFin, len(code) - (jFin + 4));    // finally target
         if (hasFin) {
             brk[outerAt] = noTry();
@@ -1488,8 +1538,9 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
         return;
     }
     // struct/enum declarations are types only (structs are dynamic maps) — skip the body
-    if (t == "STRUCT" || t == "ENUM") {
+    if (t == "STRUCT" || t == "ENUM" || t == "SCHEMA") {
         cadv(pos);                              // STRUCT/ENUM
+        if (cpt2(tt, pos) == "LT") { unsupported("the generic struct '" + cpv(tv, pos) + "'"); }
         if (cpt(tt, pos) == "IDENT") { cadv(pos); }
         if (cpt(tt, pos) == "LBRACE") {
             cadv(pos);
@@ -1507,6 +1558,7 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
     // function declaration, handled by the caller (10.6 function values).
     if (t == "TYPE_INT" || t == "TYPE_STRING" || t == "TYPE_BOOL" || t == "TYPE_NUMBER"
         || t == "MAP" || t == "FUTURE" || (t == "FN" && cpt2(tt, pos) == "LPAREN")
+        || (t == "LPAREN" && cpt2(tt, pos) == "FN")
         || (t == "IDENT" && cpt2(tt, pos) == "IDENT")
         || (t == "IDENT" && cpt2(tt, pos) == "LBRACKET" && pos[0] + 2 < len(tt) && tt[pos[0] + 2] == "RBRACKET")
         || (t == "IDENT" && cpt2(tt, pos) == "QUESTION")) {
@@ -1515,13 +1567,11 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
         if (cpt(tt, pos) == "ASSIGN") {
             cadv(pos);
             cgExpr(tt, tv, pos, code, cp, sl, fns);
-        } else if (t == "TYPE_INT") {
-            emConst(code, addInt(cp, 0));      // default int 0
         } else {
-            code.push(4);                      // default OP_NULL
+            code.push(4);                      // OP_NULL: lower.cryo wrote the others
         }
         emStore(code, slotOf(sl, name));
-        if (cpt(tt, pos) == "SEMICOLON") { cadv(pos); }
+        endStmt(tt, pos);
         return;
     }
     if (t == "IDENT") {
@@ -1548,7 +1598,7 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
         if (cpt2(tt, pos) == "ASSIGN") {
             cadv(pos); cadv(pos);
             cgExpr(tt, tv, pos, code, cp, sl, fns);
-            emStore(code, slotOf(sl, name));
+            emStore(code, useSlot(sl, name));
             if (cpt(tt, pos) == "SEMICOLON") { cadv(pos); }
             return;
         }
@@ -1557,24 +1607,24 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
         if (co == "PLUS_ASSIGN" || co == "MINUS_ASSIGN" || co == "STAR_ASSIGN"
             || co == "SLASH_ASSIGN" || co == "PERCENT_ASSIGN") {
             cadv(pos); cadv(pos);               // name, op
-            emLoad(code, slotOf(sl, name));     // x
+            emLoad(code, useSlot(sl, name));    // x
             cgExpr(tt, tv, pos, code, cp, sl, fns);   // rhs
             if (co == "PLUS_ASSIGN")        { code.push(16); }   // ADD
             else if (co == "MINUS_ASSIGN")  { code.push(17); }   // SUB
             else if (co == "STAR_ASSIGN")   { code.push(18); }   // MUL
             else if (co == "SLASH_ASSIGN")  { code.push(19); }   // DIV
             else                            { code.push(20); }   // MOD
-            emStore(code, slotOf(sl, name));
+            emStore(code, useSlot(sl, name));
             if (cpt(tt, pos) == "SEMICOLON") { cadv(pos); }
             return;
         }
         // increment / decrement:  x++;  x--;   ->  x = x +/- 1;
         if (co == "PLUS_PLUS" || co == "MINUS_MINUS") {
             cadv(pos); cadv(pos);               // name, ++/--
-            emLoad(code, slotOf(sl, name));
+            emLoad(code, useSlot(sl, name));
             emConst(code, addInt(cp, 1));
             if (co == "PLUS_PLUS") { code.push(16); } else { code.push(17); }   // ADD/SUB
-            emStore(code, slotOf(sl, name));
+            emStore(code, useSlot(sl, name));
             if (cpt(tt, pos) == "SEMICOLON") { cadv(pos); }
             return;
         }
@@ -1584,36 +1634,53 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
             cgFieldAssign(tt, tv, pos, code, cp, sl, fns);
             return;
         }
-        // index assignment:  name[index] = value;   (single level)
-        if (cpt2(tt, pos) == "LBRACKET") {
-            cadv(pos);                          // name
-            emLoad(code, slotOf(sl, name));     // container
-            cadv(pos);                          // '['
-            cgExpr(tt, tv, pos, code, cp, sl, fns);   // index
-            if (cpt(tt, pos) == "RBRACKET") { cadv(pos); }
-            if (cpt(tt, pos) == "ASSIGN") { cadv(pos); }
-            cgExpr(tt, tv, pos, code, cp, sl, fns);   // value
-            code.push(99);                      // OP_SETIDX
-            if (cpt(tt, pos) == "SEMICOLON") { cadv(pos); }
-            return;
-        }
-        // function call as a statement: name(args);  (discards the return)
-        if (cpt2(tt, pos) == "LPAREN") {
-            cgExpr(tt, tv, pos, code, cp, sl, fns);
-            code.push(5);                  // OP_POP
-            if (cpt(tt, pos) == "SEMICOLON") { cadv(pos); }
-            return;
-        }
-        // method-call statement:  name.method(args);  (e.g. arr.push(x))
-        if (cpt2(tt, pos) == "DOT") {
-            cgExpr(tt, tv, pos, code, cp, sl, fns);
-            code.push(5);                  // OP_POP (discard result)
-            if (cpt(tt, pos) == "SEMICOLON") { cadv(pos); }
-            return;
-        }
     }
-    // unknown: advance one token to avoid getting stuck
-    cadv(pos);
+    if (t == "SEMICOLON" || t == "CONST" || t == "RBRACE") { cadv(pos); return; }
+    if (t == "LBRACE") { cgBlock(tt, tv, pos, code, cp, sl, fns, brk, cont); return; }
+    if (t == "SAFE" || t == "UNSAFE") { cadv(pos); return; }   // the block follows
+    if (t == "ASSERT") {
+        // assert(cond [, msg]): the message is built only when it fails
+        cadv(pos); cadv(pos);
+        cgExpr(tt, tv, pos, code, cp, sl, fns);
+        int jOk = emJmp(code, 50);              // JMPT: holds
+        if (cpt(tt, pos) == "COMMA") {
+            cadv(pos);
+            cgExpr(tt, tv, pos, code, cp, sl, fns);
+        } else {
+            emConst(code, addStr(cp, "assert failed"));
+        }
+        code.push(3);                           // OP_FALSE
+        code.push(81);                          // OP_ASSERT
+        patchI32(code, jOk, len(code) - (jOk + 4));
+        if (cpt(tt, pos) == "RPAREN") { cadv(pos); }
+        endStmt(tt, pos);
+        return;
+    }
+    if (t == "DO") {
+        // do { … } while (cond);
+        cadv(pos);
+        int top = len(code);
+        int[] dbrk = loopCtx(brk);
+        int[] dcont = [dbrk[0]];
+        cgBlock(tt, tv, pos, code, cp, sl, fns, dbrk, dcont);
+        int test = len(code);                   // continue -> the condition
+        if (cpt(tt, pos) == "WHILE") { cadv(pos); }
+        cgExpr(tt, tv, pos, code, cp, sl, fns);
+        int jTop = emJmp(code, 50);             // JMPT
+        patchI32(code, jTop, top - (jTop + 4));
+        patchCont(code, dcont, test);
+        patchCtx(code, dbrk, len(code));
+        if (cpt(tt, pos) == "SEMICOLON") { cadv(pos); }
+        return;
+    }
+    // an expression as a statement: f(x);  xs.push(1);  a[0].run();
+    if (t == "IDENT" || t == "LPAREN" || t == "NEW" || t == "STR_LIT" || t == "INTERP") {
+        cgExpr(tt, tv, pos, code, cp, sl, fns);
+        code.push(5);                           // OP_POP
+        endStmt(tt, pos);
+        return;
+    }
+    unsupported("`" + t + "`");
 }
 
 // compiles a function declaration into fcode and records metadata
@@ -1623,6 +1690,7 @@ fn compileFunction(string[] tt, string[] tv, int[] pos, int[] fcode, string[] cp
     string name = cpv(tv, pos); cadv(pos);  // IDENT
     int entry = len(fcode);
     string[] sl = [];
+    if (cpt(tt, pos) == "LT") { unsupported("the generic function '" + name + "'"); }
     if (cpt(tt, pos) == "LPAREN") { cadv(pos); }
     int np = 0;
     while (cpt(tt, pos) != "RPAREN" && cpt(tt, pos) != "EOF") {
@@ -1652,11 +1720,20 @@ fn compileFunction(string[] tt, string[] tv, int[] pos, int[] fcode, string[] cp
     fNameIdx.push(addStr(cp, name));
 }
 
+// ── the front end: tokens ready for the code generator, or what is wrong ──
+fn frontEnd(string src, string[] tt, string[] tv, string[] errs) -> bool ={
+    string[] rt = [];
+    string[] rv = [];
+    lex(src, rt, rv);
+    lowerTokens(rt, rv, tt, tv, errs);
+    if (len(errs) > 0) { return false; }
+    return analyze(tt, tv, errs);
+}
+
 // ── entry: compile `src` and write the .pyro to outPath ───────
 fn compile(string src, string outPath) -> bool ={
     string[] tt = [];
     string[] tv = [];
-    lex(src, tt, tv);
 
     // 13.2 — analyse BEFORE emitting anything.
     //
@@ -1666,7 +1743,7 @@ fn compile(string src, string outPath) -> bool ={
     // panic. Refusing is the whole point: a compiler that turns a typo into a
     // silent 0 is worse than one that cannot compile the file at all.
     string[] errs = [];
-    if (!analyze(tt, tv, errs)) {
+    if (!frontEnd(src, tt, tv, errs)) {
         int e = 0;
         while (e < len(errs)) {
             print("[Semantic Error] " + errs[e]);
@@ -1676,7 +1753,7 @@ fn compile(string src, string outPath) -> bool ={
     }
 
     // pre-scan: user function names (source order), then enum variant
-    // constructors (short + prefixed per variant), then 'main' last.
+    // constructors (Enum_Variant), then 'main' last.
     string[] fns = [];
     int i = 0;
     while (i < len(tt)) {
@@ -1691,7 +1768,6 @@ fn compile(string src, string outPath) -> bool ={
     scanEnums(tt, tv, vShort, vPref, vArity);
     int vn = 0;
     while (vn < len(vShort)) {
-        fns.push(vShort[vn]);
         fns.push(vPref[vn]);
         vn = vn + 1;
     }
@@ -1735,8 +1811,6 @@ fn compile(string src, string outPath) -> bool ={
         }
         fcode.push(97); emU16(fcode, ar + 1);        // NEWMAP (tag + ar values)
         fcode.push(65);                              // RET
-        // two table entries (short + prefixed) share the same code entry
-        fEntry.push(entry); fNParams.push(ar); fNLocals.push(ar); fNameIdx.push(addStr(cp, vShort[cv]));
         fEntry.push(entry); fNParams.push(ar); fNLocals.push(ar); fNameIdx.push(addStr(cp, vPref[cv]));
         cv = cv + 1;
     }

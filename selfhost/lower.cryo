@@ -1,0 +1,2275 @@
+// ============================================================
+//  Cryo self-hosting — lowering, written in Cryo
+//
+//  Runs between the lexer and everything else, tokens in and tokens out. What
+//  leaves here is the smaller language semantic.cryo and codegen.cryo know:
+//
+//    type Id = int;                 the target, wherever the name is a type
+//    fora: for … { break fora; }    a flag and plain jumps
+//    f(b: 1)  /  f()                every argument, in the parameters' order
+//    S { a: 1 }  /  S { ...p }      every field
+//    if (c) { a } else { b }        a ternary
+//    int[] xs;                      int[] xs = [];
+//    OPEN  /  Order.OPEN            its number, or a call to its constructor
+//    fields_of, members_of, name_of, parse_enum      the answer
+//    json_decode(s) as T            the value, checked by a function
+//    g::X                           X: the modules are one text by now
+//    "a ${x} b"                     INTERP … tokens, so the pieces above work
+//                                   inside a string too
+//
+//  The reference does this on the tree (cryo/typecheck.py, `resolve`). A
+//  one-pass code generator has no tree, so it is done on the tokens, by a walk
+//  that follows statements and expressions and keeps the declared type of each
+//  variable. That is enough to choose between two enums with a member of the
+//  same name, and to turn an int into a number where a number is declared.
+//
+//  A type it cannot tell is "": nothing is decided on a guess.
+// ============================================================
+import "lexer.cryo"
+
+struct Low {
+    string[] tt;  string[] tv;            // the tokens being read
+    string[] mt;  string[] mv;            // the whole program: defaults live here
+    string[] ot;  string[] ov;            // the tokens written
+    string[] xt;  string[] xv;            // functions written on the way
+    string[] errs;
+
+    map<string,int> fnAt;                 // name -> function
+    string[] fnRet;  int[] fnP0;  int[] fnPN;
+    string[] pName;  string[] pType;  int[] pDef;
+
+    map<string,int> stAt;                 // name -> struct
+    int[] stF0;  int[] stFN;
+    string[] fName;  string[] fType;  int[] fDef;
+
+    map<string,int> enAt;                 // name -> enum
+    string[] enName;  bool[] enData;  int[] enM0;  int[] enMN;
+    map<string,int> memAt;                // "Ok" and "Res_Ok" -> member
+    map<string,int> homo;                 // "Ok", when two enums have one
+    string[] mName;  int[] mEnum;  int[] mP0;  int[] mPN;
+    string[] payT;
+
+    string[] vName;  string[] vType;      // variables in scope: [vb, vn) is live
+    int vb;  int vn;
+    string ret;                           // what the function being read returns
+    string last;                          // type of the expression just read
+    map<string,int> made;                 // names of the functions in xt
+
+    map<string,int> cnAt;                 // top-level `const` -> its value's token
+    string[] cnType;  int[] cnTok;
+    bool inFn;
+    string esc;                           // what `\$` left in a string (lexer.cryo)
+    map<string,int> jsAt;                 // type -> its JSON check
+    bool mods;                            // the program names things `g::X`
+    string arg;  string argj;             // types of the last call's arguments: 1st, joined
+}
+
+// ── types, as text ──────────────────────────────────────────
+
+fn isPrimTok(string t) -> bool ={
+    return t == "TYPE_INT" || t == "TYPE_NUMBER" || t == "TYPE_STRING"
+        || t == "TYPE_BOOL" || t == "TYPE_VOID";
+}
+
+// Index just past the '>' that closes the '<' at `i`, or -1 when this is a
+// comparison. '>>' closes two.
+fn closeAngle(string[] tt, int i) -> int ={
+    int depth = 0;
+    int j = i;
+    while (j < len(tt)) {
+        string t = tt[j];
+        if (t == "LT") { depth = depth + 1; }
+        else if (t == "GT") { depth = depth - 1; }
+        else if (t == "SHR") { depth = depth - 2; }
+        else if (!(isPrimTok(t) || t == "IDENT" || t == "MAP" || t == "FUTURE" || t == "COMMA"
+                 || t == "LBRACKET" || t == "RBRACKET" || t == "QUESTION" || t == "FN"
+                 || t == "LPAREN" || t == "RPAREN" || t == "ARROW" || t == "COLON"
+                 || t == "COLON_COLON")) { return -1; }
+        j = j + 1;
+        if (depth <= 0) { return j; }
+    }
+    return -1;
+}
+
+// Index just past the type at `i`, or -1 when there is none there.
+fn typeEnd(string[] tt, int i) -> int ={
+    string t = tt[i];
+    int j = -1;
+    if (t == "FN") {
+        if (tt[i + 1] != "LPAREN") { return -1; }
+        j = i + 2;
+        while (tt[j] != "RPAREN") {
+            j = typeEnd(tt, j);
+            if (j < 0) { return -1; }
+            if (tt[j] == "COMMA") { j = j + 1; }
+        }
+        j = j + 1;
+        // what follows the arrow, suffixes included, is the result's type
+        if (tt[j] == "ARROW") { return typeEnd(tt, j + 1); }
+        return j;
+    }
+    if (t == "LPAREN") {
+        j = typeEnd(tt, i + 1);
+        if (j < 0 || tt[j] != "RPAREN") { return -1; }
+        j = j + 1;
+    } else if (t == "MAP" || t == "FUTURE") {
+        if (tt[i + 1] != "LT") { return -1; }
+        j = closeAngle(tt, i + 1);
+        if (j < 0) { return -1; }
+    } else if (isPrimTok(t)) {
+        j = i + 1;
+    } else if (t == "IDENT") {
+        j = i + 1;
+        if (tt[j] == "COLON_COLON" && tt[j + 1] == "IDENT") { j = j + 2; }
+        if (tt[j] == "LT") {
+            int k = closeAngle(tt, j);
+            if (k < 0) { return j; }
+            j = k;
+        }
+    } else {
+        return -1;
+    }
+    while (tt[j] == "QUESTION" || (tt[j] == "LBRACKET" && tt[j + 1] == "RBRACKET")) {
+        if (tt[j] == "QUESTION") { j = j + 1; } else { j = j + 2; }
+    }
+    return j;
+}
+
+fn textOf(string[] tv, int a, int b) -> string ={
+    string s = "";
+    int i = a;
+    while (i < b) { s = s + tv[i]; i = i + 1; }
+    return s;
+}
+
+fn noOpt(string s) -> string ={
+    if (ends_with(s, "?") && !starts_with(s, "fn(")) { return substr(s, 0, len(s) - 1); }
+    return s;
+}
+
+// Position of the first ',' of `s` from `from` that is not inside <…> or (…).
+fn topComma(string s, int from) -> int ={
+    int depth = 0;
+    int i = from;
+    while (i < len(s)) {
+        string c = s[i];
+        if (c == "<" || c == "(") { depth = depth + 1; }
+        else if (c == ")") { depth = depth - 1; }
+        else if (c == ">") { if (s[i - 1] != "-") { depth = depth - 1; } }
+        else if (c == "," && depth == 0) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// What a map is keyed by, "" for anything else.
+fn keyOf(string ty) -> string ={
+    string s = noOpt(ty);
+    if (!starts_with(s, "map<") || !ends_with(s, ">")) { return ""; }
+    int c = topComma(s, 4);
+    if (c < 0) { return ""; }
+    return substr(s, 4, c - 4);
+}
+
+// What indexing a value of type `ty` gives.
+fn elemOf(string ty) -> string ={
+    string s = noOpt(ty);
+    if (s == "string") { return s; }
+    if (starts_with(s, "fn(")) { return ""; }
+    if (ends_with(s, "[]")) {
+        s = substr(s, 0, len(s) - 2);
+        if (starts_with(s, "(")) { s = substr(s, 1, len(s) - 2); }
+        return s;
+    }
+    if (keyOf(s) == "") { return ""; }
+    int c = topComma(s, 4);
+    return substr(s, c + 1, len(s) - c - 2);
+}
+
+// What calling a value of type `fn(…)->R` gives.
+fn resultOf(string ty) -> string ={
+    if (!starts_with(ty, "fn(")) { return ""; }
+    int depth = 0;
+    int i = 2;
+    while (i < len(ty)) {
+        if (ty[i] == "(") { depth = depth + 1; }
+        if (ty[i] == ")") {
+            depth = depth - 1;
+            if (depth == 0) {
+                if (i + 3 >= len(ty)) { return "void"; }
+                return substr(ty, i + 3, len(ty) - i - 3);
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// The k-th parameter of `fn(A, B)->R`, "" when there is none.
+fn paramOf(string ty, int k) -> string ={
+    if (!starts_with(ty, "fn(")) { return ""; }
+    int a = 3;
+    int left = k;
+    while (true) {
+        int c = topComma(ty, a);
+        int close = a;
+        int depth = 1;
+        while (close < len(ty)) {
+            if (ty[close] == "(") { depth = depth + 1; }
+            if (ty[close] == ")") { depth = depth - 1; if (depth == 0) { break; } }
+            close = close + 1;
+        }
+        if (c < 0 || c > close) {
+            if (left > 0) { return ""; }
+            return substr(ty, a, close - a);
+        }
+        if (left == 0) { return substr(ty, a, c - a); }
+        left = left - 1;
+        a = c + 1;
+    }
+    return "";
+}
+
+// The builtins whose result has one type, whatever they are given.
+fn builtinType(string n) -> string ={
+    if (contains(" len to_int find index_of count sign gcd now_ms monotonic_ms monotonic_us random_int byte_len cpu_count db_open db_exec ", " " + n + " ")) { return "int"; }
+    if (contains(" sqrt pow floor ceil round to_number hypot random sin cos tan atan2 exp log ", " " + n + " ")) { return "number"; }
+    if (contains(" to_string upper lower trim replace substr join repeat pad_start pad_end json_encode input url_encode url_decode sha256 hmac_sha256 sha512 pbkdf2_sha256 random_token base64url_encode typeof ", " " + n + " ")) { return "string"; }
+    if (contains(" has contains starts_with ends_with file_exists is_dir ", " " + n + " ")) { return "bool"; }
+    if (contains(" split list_dir args asset_names ", " " + n + " ")) { return "string[]"; }
+    return "";
+}
+
+// …and those whose result follows their arguments.
+fn builtinFrom(string n, string first, string joined) -> string ={
+    if (n == "abs" || n == "min" || n == "max" || n == "clamp") {
+        if (joined == "int" || joined == "number") { return joined; }
+        return "";
+    }
+    if (n == "sort" || n == "reverse" || n == "slice") { return first; }
+    if (n == "sum") { return elemOf(first); }
+    if (n == "keys" && keyOf(first) != "") { return keyOf(first) + "[]"; }
+    return builtinType(n);
+}
+
+fn binType(string op, string a, string b) -> string ={
+    if (op == "NULL_COAL") { return noOpt(a); }
+    if (op == "PLUS" && (a == "string" || b == "string")) { return "string"; }
+    bool na = a == "int" || a == "number";
+    bool nb = b == "int" || b == "number";
+    if (!na || !nb) { return ""; }
+    if (a == "number" || b == "number") { return "number"; }
+    return "int";
+}
+
+// ── writing ─────────────────────────────────────────────────
+
+fn emit(Low L, string t, string v) -> void ={
+    L.ot.push(t);
+    L.ov.push(v);
+}
+fn keep(Low L, int i) -> void ={
+    L.ot.push(L.tt[i]);
+    L.ov.push(L.tv[i]);
+}
+fn keepTo(Low L, int a, int b) -> void ={
+    int i = a;
+    while (i < b) { keep(L, i); i = i + 1; }
+}
+fn emitAll(Low L, string[] t, string[] v, int a, int b) -> void ={
+    int i = a;
+    while (i < b) { emit(L, t[i], v[i]); i = i + 1; }
+}
+fn bad(Low L, string msg) -> void ={
+    L.errs.push(msg);
+}
+// Adds a function, given as source, to the end of the program — once.
+fn makeFn(Low L, string name, string src) -> void ={
+    if (has(L.made, name)) { return; }
+    map<string,int> made = L.made;
+    made[name] = 1;
+    string[] t = [];
+    string[] v = [];
+    lex(src, t, v);
+    int i = 0;
+    while (t[i] != "EOF") { L.xt.push(t[i]); L.xv.push(v[i]); i = i + 1; }
+}
+
+// ── scope ───────────────────────────────────────────────────
+
+fn bind(Low L, string name, string ty) -> void ={
+    string[] ns = L.vName;
+    string[] ts = L.vType;
+    if (L.vn < len(ns)) { ns[L.vn] = name; ts[L.vn] = ty; }
+    else { ns.push(name); ts.push(ty); }
+    L.vn = L.vn + 1;
+}
+fn varAt(Low L, string name) -> int ={
+    int i = L.vn - 1;
+    while (i >= L.vb) {
+        if (L.vName[i] == name) { return i; }
+        i = i - 1;
+    }
+    return -1;
+}
+
+// ── what the program declares ───────────────────────────────
+
+// Index just past the bracket that closes the one at `i`.
+fn pastClose(string[] tt, int i) -> int ={
+    int depth = 0;
+    int j = i;
+    while (j < len(tt)) {
+        string t = tt[j];
+        if (t == "LPAREN" || t == "LBRACKET" || t == "LBRACE") { depth = depth + 1; }
+        if (t == "RPAREN" || t == "RBRACKET" || t == "RBRACE") {
+            depth = depth - 1;
+            if (depth <= 0) { return j + 1; }
+        }
+        j = j + 1;
+    }
+    return len(tt) - 1;
+}
+
+fn declFn(Low L, int i) -> void ={
+    string[] tt = L.tt;
+    int j = i + 2;
+    if (tt[j] == "LT") {
+        j = closeAngle(tt, j);
+        if (j < 0) { return; }
+    }
+    if (tt[j] != "LPAREN") { return; }
+    int end = pastClose(tt, j) - 1;
+    int first = len(L.pName);
+    j = j + 1;
+    while (j < end) {
+        int e = typeEnd(tt, j);
+        if (e < 0 || tt[e] != "IDENT") { return; }
+        L.pName.push(L.tv[e]);
+        L.pType.push(textOf(L.tv, j, e));
+        j = e + 1;
+        if (tt[j] == "ASSIGN") {
+            L.pDef.push(j + 1);
+            // to the comma that ends the default
+            while (j < end && tt[j] != "COMMA") {
+                if (tt[j] == "LPAREN" || tt[j] == "LBRACKET" || tt[j] == "LBRACE") { j = pastClose(tt, j); }
+                else { j = j + 1; }
+            }
+        } else {
+            L.pDef.push(-1);
+        }
+        if (tt[j] == "COMMA") { j = j + 1; }
+    }
+    j = end + 1;
+    string ret = "void";
+    if (tt[j] == "ARROW") {
+        int r = typeEnd(tt, j + 1);
+        if (r > 0) { ret = textOf(L.tv, j + 1, r); }
+    }
+    map<string,int> at = L.fnAt;
+    at[L.tv[i + 1]] = len(L.fnRet);
+    L.fnRet.push(ret);
+    L.fnP0.push(first);
+    L.fnPN.push(len(L.pName) - first);
+}
+
+fn declStruct(Low L, int i) -> void ={
+    string[] tt = L.tt;
+    if (tt[i + 2] != "LBRACE") { return; }         // a generic one
+    int j = i + 3;
+    int first = len(L.fName);
+    while (tt[j] != "RBRACE" && tt[j] != "EOF") {
+        int e = typeEnd(tt, j);
+        if (e < 0 || tt[e] != "IDENT") { return; }
+        L.fName.push(L.tv[e]);
+        L.fType.push(textOf(L.tv, j, e));
+        j = e + 1;
+        if (tt[j] == "ASSIGN") {
+            L.fDef.push(j + 1);
+            while (tt[j] != "SEMICOLON" && tt[j] != "COMMA" && tt[j] != "RBRACE" && tt[j] != "EOF") {
+                if (tt[j] == "LPAREN" || tt[j] == "LBRACKET" || tt[j] == "LBRACE") { j = pastClose(tt, j); }
+                else { j = j + 1; }
+            }
+        } else {
+            L.fDef.push(-1);
+        }
+        if (tt[j] == "SEMICOLON" || tt[j] == "COMMA") { j = j + 1; }
+    }
+    map<string,int> at = L.stAt;
+    at[L.tv[i + 1]] = len(L.stF0);
+    L.stF0.push(first);
+    L.stFN.push(len(L.fName) - first);
+}
+
+fn declEnum(Low L, int i) -> void ={
+    string[] tt = L.tt;
+    if (tt[i + 2] != "LBRACE") { return; }
+    string ename = L.tv[i + 1];
+    int en = len(L.enName);
+    map<string,int> ea = L.enAt;
+    ea[ename] = en;
+    map<string,int> ma = L.memAt;
+    map<string,int> hm = L.homo;
+    L.enName.push(ename);
+    L.enM0.push(len(L.mName));
+    bool data = false;
+    int j = i + 3;
+    while (tt[j] != "RBRACE" && tt[j] != "EOF") {
+        if (tt[j] != "IDENT") { j = j + 1; continue; }
+        string m = L.tv[j];
+        if (has(ma, m)) { hm[m] = 1; }
+        ma[m] = len(L.mName);
+        ma[ename + "_" + m] = len(L.mName);
+        L.mName.push(m);
+        L.mEnum.push(en);
+        L.mP0.push(len(L.payT));
+        j = j + 1;
+        if (tt[j] == "LPAREN") {
+            data = true;
+            j = j + 1;
+            while (tt[j] != "RPAREN" && tt[j] != "EOF") {
+                int e = typeEnd(tt, j);
+                if (e < 0) { j = j + 1; continue; }
+                L.payT.push(textOf(L.tv, j, e));
+                j = e;
+                if (tt[j] == "COMMA") { j = j + 1; }
+            }
+            j = j + 1;
+        }
+        L.mPN.push(len(L.payT) - L.mP0[len(L.mP0) - 1]);
+    }
+    L.enData.push(data);
+    L.enMN.push(len(L.mName) - L.enM0[en]);
+}
+
+fn declare(Low L) -> void ={
+    int i = 0;
+    int depth = 0;
+    while (i + 1 < len(L.tt)) {
+        string t = L.tt[i];
+        // methods are not functions by name
+        if ((t == "IMPL" || t == "TRAIT") && L.tt[i + 1] == "IDENT") {
+            while (L.tt[i] != "LBRACE" && L.tt[i] != "EOF") { i = i + 1; }
+            i = pastClose(L.tt, i);
+            continue;
+        }
+        if (L.tt[i + 1] == "IDENT") {
+            if (t == "FN") { declFn(L, i); }
+            if (t == "STRUCT" || t == "SCHEMA") { declStruct(L, i); }
+            if (t == "ENUM") { declEnum(L, i); }
+        }
+        if (t == "CONST" && depth == 0) {
+            int e = typeEnd(L.tt, i + 1);
+            if (L.tt[i + 2] == "ASSIGN") { e = i + 1; }       // `const PI = 3.14;`
+            if (e > 0 && L.tt[e] == "IDENT" && L.tt[e + 1] == "ASSIGN") {
+                map<string,int> at = L.cnAt;
+                at[L.tv[e]] = len(L.cnType);
+                L.cnType.push(textOf(L.tv, i + 1, e));
+                L.cnTok.push(e + 2);
+            }
+        }
+        if (t == "LBRACE") { depth = depth + 1; }
+        if (t == "RBRACE") { depth = depth - 1; }
+        i = i + 1;
+    }
+}
+
+// ── zero values ─────────────────────────────────────────────
+
+// What a variable or a field of type `ty` holds when the program gives it
+// nothing.
+fn zero(Low L, string ty) -> void ={
+    if (starts_with(ty, "fn(") || ends_with(ty, "?")) { emit(L, "NULL", "null"); return; }
+    if (ends_with(ty, "[]")) { emit(L, "LBRACKET", "["); emit(L, "RBRACKET", "]"); return; }
+    if (starts_with(ty, "map<")) { emit(L, "LBRACE", "{"); emit(L, "RBRACE", "}"); return; }
+    if (ty == "int")    { emit(L, "INT_LIT", "0"); return; }
+    if (ty == "number") { emit(L, "FLOAT_LIT", "0.0"); return; }
+    if (ty == "string") { emit(L, "STR_LIT", ""); return; }
+    if (ty == "bool")   { emit(L, "BOOL_LIT", "false"); return; }
+    if (has(L.enAt, ty)) {
+        int en = L.enAt[ty];
+        if (!L.enData[en] && L.enMN[en] > 0) { emit(L, "INT_LIT", "0"); return; }
+    }
+    emit(L, "NULL", "null");
+}
+
+// ── expressions ─────────────────────────────────────────────
+//
+// Each of these reads from token `i`, writes what it becomes and returns the
+// token after it. `want` is the type of the place the value goes to.
+
+fn isBinOp(string t) -> bool ={
+    return t == "PLUS" || t == "MINUS" || t == "STAR" || t == "SLASH" || t == "PERCENT"
+        || t == "EQ" || t == "NEQ" || t == "LT" || t == "GT" || t == "LEQ" || t == "GEQ"
+        || t == "AND" || t == "OR" || t == "AMP" || t == "PIPE" || t == "CARET"
+        || t == "SHL" || t == "SHR" || t == "NULL_COAL" || t == "PIPE_GT";
+}
+fn isTruth(string t) -> bool ={
+    return t == "EQ" || t == "NEQ" || t == "LT" || t == "GT" || t == "LEQ" || t == "GEQ"
+        || t == "AND" || t == "OR";
+}
+
+fn lwExpr(Low L, int from, string want) -> int ={
+    int i = lwCast(L, from, want);
+    string ty = L.last;
+    bool truth = false;
+    while (true) {
+        string t = L.tt[i];
+        if (t == "QUESTION") {
+            string after = L.tt[i + 1];
+            keep(L, i);
+            if (after == "SEMICOLON" || after == "RPAREN" || after == "COMMA") {   // `x?`
+                L.last = "";
+                return i + 1;
+            }
+            i = lwValue(L, i + 1, want);
+            string a = L.last;
+            if (L.tt[i] == "COLON") { keep(L, i); i = i + 1; }
+            i = lwValue(L, i, want);
+            if (a != L.last) { L.last = binType("PLUS", a, L.last); }
+            return i;
+        }
+        if (!isBinOp(t)) {
+            if (truth) { ty = "bool"; }
+            L.last = ty;
+            return i;
+        }
+        keep(L, i);
+        string w = "";
+        if (t == "EQ" || t == "NEQ") { w = noOpt(L.last); }
+        if (t == "NULL_COAL") { w = want; }
+        if (t == "PIPE_GT" && L.tt[i + 1] == "IDENT" && L.tt[i + 2] == "LPAREN") {
+            // its first argument is on the left: the call is not checked here
+            string[] none = [];
+            keep(L, i + 1);
+            i = lwArgs(L, i + 2, none, 0, 0, "", L.tv[i + 1]);
+            ty = "";
+            continue;
+        }
+        i = lwCast(L, i + 1, w);
+        if (isTruth(t)) { truth = true; ty = ""; }
+        else { ty = binType(t, ty, L.last); }
+    }
+    return i;
+}
+
+// An expression that goes where a `want` is declared: an int going to a number
+// becomes one.
+fn lwValue(Low L, int from, string want) -> int ={
+    if (noOpt(want) == "int" && L.tt[from] == "IDENT" && L.tt[from + 1] == "LPAREN"
+        && (L.tv[from] == "floor" || L.tv[from] == "ceil" || L.tv[from] == "round")
+        && !has(L.fnAt, L.tv[from]) && !has(L.fnAt, "to_int")) {
+        // whole, but a number: an int is what was declared
+        string after = L.tt[pastClose(L.tt, from + 1)];
+        if (after == "SEMICOLON" || after == "COMMA" || after == "RPAREN" || after == "RBRACE" || after == "RBRACKET") {
+            emit(L, "IDENT", "to_int");
+            emit(L, "LPAREN", "(");
+            int r = lwExpr(L, from, "");
+            emit(L, "RPAREN", ")");
+            L.last = "int";
+            return r;
+        }
+    }
+    if (noOpt(want) != "number" || has(L.fnAt, "to_number")) { return lwExpr(L, from, want); }
+    string[] st = L.ot;
+    string[] sv = L.ov;
+    string[] bt = [];
+    string[] bv = [];
+    L.ot = bt;
+    L.ov = bv;
+    int i = lwExpr(L, from, want);
+    L.ot = st;
+    L.ov = sv;
+    int n = len(bt);
+    if (L.last != "int" || n == 0) { emitAll(L, bt, bv, 0, n); return i; }
+    L.last = "number";
+    if (bt[n - 1] == "INT_LIT" && (n == 1 || (n == 2 && bt[0] == "MINUS"))) {
+        emitAll(L, bt, bv, 0, n - 1);
+        emit(L, "FLOAT_LIT", bv[n - 1] + ".0");
+        return i;
+    }
+    emit(L, "IDENT", "to_number");
+    emit(L, "LPAREN", "(");
+    emitAll(L, bt, bv, 0, n);
+    emit(L, "RPAREN", ")");
+    return i;
+}
+
+// The type of the operand at `i`, writing nothing.
+fn peekType(Low L, int i) -> string ={
+    string[] st = L.ot;
+    string[] sv = L.ov;
+    string[] se = L.errs;
+    string[] bt = [];
+    string[] bv = [];
+    string[] be = [];
+    L.ot = bt;
+    L.ov = bv;
+    L.errs = be;                            // it is read again, for real
+    int e = lwCast(L, i, "");
+    L.errs = se;
+    L.ot = st;
+    L.ov = sv;
+    return L.last;
+}
+
+// An operand and the `as T` after it. The value is the same one: only what is
+// known about it changes. Reading JSON is the exception, which is checked.
+fn lwCast(Low L, int from, string want) -> int ={
+    string[] tt = L.tt;
+    if (tt[from] == "IDENT" && L.tv[from] == "json_decode" && tt[from + 1] == "LPAREN") {
+        int close = pastClose(tt, from + 1);
+        int e = -1;
+        if (tt[close] == "AS") { e = typeEnd(tt, close + 1); }
+        if (e > 0) {
+            string ty = textOf(L.tv, close + 1, e);
+            string f = jsonCheck(L, ty);
+            if (f != "") { emit(L, "IDENT", f); emit(L, "LPAREN", "("); }
+            lwOperand(L, from, "");
+            if (f != "") { emit(L, "RPAREN", ")"); }
+            L.last = ty;
+            return e;
+        }
+    }
+    int i = lwOperand(L, from, want);
+    while (tt[i] == "AS") {
+        int e = typeEnd(tt, i + 1);
+        if (e < 0) { return i; }
+        L.last = textOf(L.tv, i + 1, e);
+        i = e;
+    }
+    return i;
+}
+
+fn lwOperand(Low L, int i, string want) -> int ={
+    string[] tt = L.tt;
+    string t = tt[i];
+    if (t == "MINUS" || t == "NOT" || t == "TILDE" || t == "SPAWN" || t == "AWAIT") {
+        keep(L, i);
+        int u = lwCast(L, i + 1, want);
+        if (t == "NOT") { L.last = "bool"; }
+        if (t == "SPAWN") { L.last = "future<" + L.last + ">"; }
+        if (t == "AWAIT") {
+            string f = L.last;
+            L.last = "";
+            if (starts_with(f, "future<")) { L.last = substr(f, 7, len(f) - 8); }
+        }
+        return u;
+    }
+    L.last = "";
+    int j = i + 1;
+    if (t == "INT_LIT")        { keep(L, i); L.last = "int"; }
+    else if (t == "FLOAT_LIT") { keep(L, i); L.last = "number"; }
+    else if (t == "BOOL_LIT")  { keep(L, i); L.last = "bool"; }
+    else if (t == "NULL")      { keep(L, i); }
+    else if (t == "STR_LIT")   { lwString(L, L.tv[i]); L.last = "string"; }
+    else if (t == "IF")        { return lwIfValue(L, i, want); }
+    else if (t == "NEW")       { j = lwStruct(L, i + 1); }
+    else if (t == "LBRACKET")  { j = lwArray(L, i, want); }
+    else if (t == "LBRACE")    { j = lwMap(L, i, want); }
+    else if (t == "LPAREN") {
+        if (tt[pastClose(tt, i)] == "FAT_ARROW") { return lwLambda(L, i); }
+        keep(L, i);
+        j = lwExpr(L, i + 1, want);
+        if (tt[j] == "RPAREN") { keep(L, j); j = j + 1; }
+    }
+    else if (t == "IDENT" || (t == "MAP" && tt[i + 1] == "LPAREN")) { j = lwName(L, i, want); }
+    else if (t == "RPAREN" || t == "RBRACE" || t == "RBRACKET" || t == "SEMICOLON"
+          || t == "COMMA" || t == "COLON" || t == "EOF") { return i; }
+    else { keep(L, i); return i + 1; }
+    return lwPostfix(L, j);
+}
+
+fn lwPostfix(Low L, int from) -> int ={
+    int i = from;
+    while (true) {
+        string[] tt = L.tt;
+        string t = tt[i];
+        string ty = L.last;
+        if (t == "LBRACKET") {
+            keep(L, i);
+            bool cut = false;
+            i = i + 1;
+            if (tt[i] != "RANGE" && tt[i] != "RANGE_INCL") { i = lwExpr(L, i, keyOf(ty)); }
+            if (tt[i] == "RANGE" || tt[i] == "RANGE_INCL") {
+                cut = true;
+                keep(L, i);
+                i = i + 1;
+                if (tt[i] != "RBRACKET") { i = lwExpr(L, i, "int"); }
+            }
+            if (tt[i] == "RBRACKET") { keep(L, i); i = i + 1; }
+            if (cut) { L.last = ty; } else { L.last = elemOf(ty); }
+        } else if (t == "DOT" || t == "QUESTION_DOT") {
+            string f = L.tv[i + 1];
+            keepTo(L, i, i + 2);
+            i = i + 2;
+            string base = noOpt(ty);
+            string fty = "";
+            if (has(L.stAt, base)) {
+                int s = L.stAt[base];
+                int k = L.stF0[s];
+                while (k < L.stF0[s] + L.stFN[s]) {
+                    if (L.fName[k] == f) { fty = L.fType[k]; }
+                    k = k + 1;
+                }
+            }
+            if (tt[i] == "LPAREN") {
+                string[] ps = [];
+                if (f == "push") { ps.push(elemOf(ty)); }
+                i = lwArgs(L, i, ps, 0, len(ps), fty, f);
+                L.last = resultOf(fty);
+                if (f == "length" || f == "size") { L.last = "int"; }
+            } else {
+                L.last = fty;
+                if (f == "length" && fty == "") { L.last = "int"; }
+            }
+        } else if (t == "LPAREN") {
+            string[] none = [];
+            i = lwArgs(L, i, none, 0, 0, ty, "a function value");
+            L.last = resultOf(ty);
+        } else if (t == "NOT") {
+            keep(L, i);
+            i = i + 1;
+            L.last = noOpt(ty);
+        } else {
+            return i;
+        }
+    }
+    return i;
+}
+
+// Arguments by position, from '(' to past ')'. Their types are ps[a .. a+n],
+// or else those of `fty` when a value of a function type is being called.
+fn lwArgs(Low L, int from, string[] ps, int a, int n, string fty, string callee) -> int ={
+    int i = from + 1;
+    int k = 0;
+    string first = "";
+    string joined = "";
+    keep(L, from);
+    while (L.tt[i] != "RPAREN" && L.tt[i] != "EOF") {
+        int at = i;
+        if (L.tt[i] == "IDENT" && L.tt[i + 1] == "COLON") {
+            bad(L, "'" + callee + "' takes its arguments by position; only a declared function's parameters have names");
+            i = i + 2;
+        }
+        string w = "";
+        if (k < n) { w = ps[a + k]; } else { w = paramOf(fty, k); }
+        i = lwValue(L, i, w);
+        if (k == 0) { first = L.last; joined = L.last; }
+        else if (joined != L.last) { joined = binType("MINUS", joined, L.last); }
+        k = k + 1;
+        if (L.tt[i] == "COMMA") { keep(L, i); i = i + 1; }
+        else if (i == at) { keep(L, i); i = i + 1; }
+    }
+    if (L.tt[i] == "RPAREN") { keep(L, i); i = i + 1; }
+    L.arg = first;
+    L.argj = joined;
+    return i;
+}
+
+fn joinNames(string[] xs, int a, int n) -> string ={
+    string s = "";
+    int i = 0;
+    while (i < n) { if (i > 0) { s = s + ","; } s = s + xs[a + i]; i = i + 1; }
+    return s;
+}
+
+// A default, read where it was declared and written where it is used.
+fn lwDefault(Low L, int at, string want) -> void ={
+    string[] st = L.tt;
+    string[] sv = L.tv;
+    L.tt = L.mt;
+    L.tv = L.mv;
+    int vb = L.vb;
+    L.vb = L.vn;
+    int e = lwValue(L, at, want);
+    L.vb = vb;
+    L.tt = st;
+    L.tv = sv;
+}
+
+// A call to a function of the program: named arguments into their places,
+// defaults into the gaps. `i` is the '('.
+fn lwCall(Low L, int i, string name) -> int ={
+    int f = L.fnAt[name];
+    int p0 = L.fnP0[f];
+    int np = L.fnPN[f];
+    int[] s0 = [];
+    int[] s1 = [];
+    int k = 0;
+    while (k < np) { s0.push(-1); s1.push(-1); k = k + 1; }
+    string[] ot = L.ot;
+    string[] ov = L.ov;
+    string[] bt = [];
+    string[] bv = [];
+    L.ot = bt;
+    L.ov = bv;
+    int j = i + 1;
+    int pos = 0;
+    int named = 0;
+    int errs0 = len(L.errs);
+    while (L.tt[j] != "RPAREN" && L.tt[j] != "EOF") {
+        int slot = pos;
+        if (L.tt[j] == "IDENT" && L.tt[j + 1] == "COLON") {
+            string an = L.tv[j];
+            named = named + 1;
+            slot = -1;
+            k = 0;
+            while (k < np) { if (L.pName[p0 + k] == an) { slot = k; } k = k + 1; }
+            if (slot < 0) { bad(L, "'" + name + "' has no parameter '" + an + "'"); }
+            else if (s0[slot] >= 0) { bad(L, "parameter '" + an + "' of '" + name + "' is given twice"); }
+            j = j + 2;
+        } else if (named > 0) {
+            bad(L, "a positional argument cannot follow a named one");
+        }
+        int at = j;
+        int a = len(bt);
+        string w = "";
+        if (slot >= 0 && slot < np) { w = L.pType[p0 + slot]; }
+        j = lwValue(L, j, w);
+        if (slot >= np) { s0.push(a); s1.push(len(bt)); }
+        else if (slot >= 0) { s0[slot] = a; s1[slot] = len(bt); }
+        pos = pos + 1;
+        if (L.tt[j] == "COMMA") { j = j + 1; }
+        else if (j == at) { j = j + 1; }
+    }
+    if (L.tt[j] == "RPAREN") { j = j + 1; }
+    L.ot = ot;
+    L.ov = ov;
+    emit(L, "LPAREN", "(");
+    k = 0;
+    while (k < len(s0)) {
+        bool given = s0[k] >= 0;
+        if (!given && L.pDef[p0 + k] < 0) {
+            // by position alone, the arity check says it better
+            if (named > 0 && len(L.errs) == errs0) {
+                bad(L, "'" + name + "' is missing its argument '" + L.pName[p0 + k] + "'");
+            }
+            break;
+        }
+        if (k > 0) { emit(L, "COMMA", ","); }
+        if (given) { emitAll(L, bt, bv, s0[k], s1[k]); }
+        else { lwDefault(L, L.pDef[p0 + k], L.pType[p0 + k]); }
+        k = k + 1;
+    }
+    emit(L, "RPAREN", ")");
+    L.last = L.fnRet[f];
+    return j;
+}
+
+// Does the '{' at `n` open a struct literal's fields, rather than a block?
+fn fieldsAhead(string[] tt, int n) -> bool ={
+    if (tt[n] != "LBRACE") { return false; }
+    string a = tt[n + 1];
+    if (a == "RBRACE") { return true; }
+    return (a == "IDENT" && tt[n + 2] == "COLON") || (a == "RANGE" && tt[n + 2] == "DOT");
+}
+
+// `S { … }`, from the name.
+fn lwStruct(Low L, int i) -> int ={
+    string name = L.tv[i];
+    int j = i + 1;
+    if (L.tt[j] != "LBRACE") { emit(L, "NEW", "new"); keep(L, i); L.last = ""; return j; }
+    bool known = has(L.stAt, name);
+    int f0 = 0;
+    int nf = 0;
+    if (known) { f0 = L.stF0[L.stAt[name]]; nf = L.stFN[L.stAt[name]]; }
+
+    string[] ot = L.ot;
+    string[] ov = L.ov;
+    string[] bt = [];
+    string[] bv = [];
+    L.ot = bt;
+    L.ov = bv;
+    int baseEnd = -1;                       // `...base` is bt[0 .. baseEnd]
+    string baseTy = "";
+    string[] gn = [];                       // fields given, and their tokens
+    int[] g0 = [];
+    int[] g1 = [];
+    j = j + 1;
+    while (L.tt[j] != "RBRACE" && L.tt[j] != "EOF") {
+        int at = j;
+        if (L.tt[j] == "RANGE" && L.tt[j + 1] == "DOT") {
+            if (baseEnd >= 0 || len(gn) > 0) {
+                bad(L, "'...' comes first in a struct literal, and once: " + name + " { ...base, field: value }");
+            }
+            j = lwExpr(L, j + 2, name);
+            baseEnd = len(bt);
+            baseTy = L.last;
+        } else {
+            string fn_ = L.tv[j];
+            string w = "";
+            bool found = !known;
+            int k = 0;
+            while (k < nf) {
+                if (L.fName[f0 + k] == fn_) { found = true; w = L.fType[f0 + k]; }
+                k = k + 1;
+            }
+            if (!found) { bad(L, "struct '" + name + "' has no field '" + fn_ + "'"); }
+            k = 0;
+            while (k < len(gn)) {
+                if (gn[k] == fn_) { bad(L, "field '" + fn_ + "' given twice in '" + name + "'"); }
+                k = k + 1;
+            }
+            j = j + 1;
+            if (L.tt[j] == "COLON") { j = j + 1; }
+            int a = len(bt);
+            j = lwValue(L, j, w);
+            gn.push(fn_);
+            g0.push(a);
+            g1.push(len(bt));
+        }
+        if (L.tt[j] == "COMMA") { j = j + 1; }
+        else if (j == at) { j = j + 1; }
+    }
+    if (L.tt[j] == "RBRACE") { j = j + 1; }
+    L.ot = ot;
+    L.ov = ov;
+    L.last = name;
+
+    if (baseEnd >= 0) {
+        if (!known) { bad(L, "'...' needs a struct the program declares, got '" + name + "'"); return j; }
+        if (baseTy != "" && baseTy != name && baseTy != "any") {
+            bad(L, "'...' in a " + name + " literal needs a " + name + ", got " + baseTy);
+        }
+        bool path = true;
+        int b = 0;
+        while (b < baseEnd) { if (bt[b] != "IDENT" && bt[b] != "DOT") { path = false; } b = b + 1; }
+        if (!path) { withCall(L, name, f0, nf, bt, bv, baseEnd, gn, g0, g1); return j; }
+    }
+    emit(L, "NEW", "new");
+    emit(L, "IDENT", name);
+    emit(L, "LBRACE", "{");
+    int n = 0;
+    int q = 0;
+    if (baseEnd < 0) {
+        // what is written, then what is not
+        while (q < len(gn)) {
+            fieldKey(L, gn[q], n);
+            emitAll(L, bt, bv, g0[q], g1[q]);
+            n = n + 1;
+            q = q + 1;
+        }
+    }
+    int m = 0;
+    while (m < nf) {
+        int at = -1;
+        q = 0;
+        while (q < len(gn)) { if (gn[q] == L.fName[f0 + m]) { at = q; } q = q + 1; }
+        if (at < 0 || baseEnd >= 0) {
+            fieldKey(L, L.fName[f0 + m], n);
+            n = n + 1;
+            if (at >= 0) { emitAll(L, bt, bv, g0[at], g1[at]); }
+            else if (baseEnd >= 0) {
+                emitAll(L, bt, bv, 0, baseEnd);
+                emit(L, "DOT", ".");
+                emit(L, "IDENT", L.fName[f0 + m]);
+            }
+            else if (L.fDef[f0 + m] >= 0) { lwDefault(L, L.fDef[f0 + m], L.fType[f0 + m]); }
+            else { zero(L, L.fType[f0 + m]); }
+        }
+        m = m + 1;
+    }
+    emit(L, "RBRACE", "}");
+    L.last = name;
+    return j;
+}
+
+fn fieldKey(Low L, string f, int n) -> void ={
+    if (n > 0) { emit(L, "COMMA", ","); }
+    emit(L, "IDENT", f);
+    emit(L, "COLON", ":");
+}
+
+// `S { ...mk(), a: 1 }`: the base is evaluated once, as the argument of a
+// function that builds the copy.
+fn withCall(Low L, string name, int f0, int nf, string[] bt, string[] bv, int baseEnd,
+            string[] gn, int[] g0, int[] g1) -> void ={
+    string f = "__cryo_with_" + name;
+    string ps = "";
+    int q = 0;
+    while (q < len(gn)) {
+        f = f + "_" + gn[q];
+        ps = ps + ", any v_" + gn[q];
+        q = q + 1;
+    }
+    string body = "";
+    int m = 0;
+    while (m < nf) {
+        string fd = L.fName[f0 + m];
+        string v = "base." + fd;
+        q = 0;
+        while (q < len(gn)) { if (gn[q] == fd) { v = "v_" + fd; } q = q + 1; }
+        if (m > 0) { body = body + ", "; }
+        body = body + fd + ": " + v;
+        m = m + 1;
+    }
+    makeFn(L, f, "fn " + f + "(any base" + ps + ") -> any ={ return new " + name + " { " + body + " }; }");
+    emit(L, "IDENT", f);
+    emit(L, "LPAREN", "(");
+    emitAll(L, bt, bv, 0, baseEnd);
+    q = 0;
+    while (q < len(gn)) {
+        emit(L, "COMMA", ",");
+        emitAll(L, bt, bv, g0[q], g1[q]);
+        q = q + 1;
+    }
+    emit(L, "RPAREN", ")");
+    L.last = name;
+}
+
+fn lwArray(Low L, int from, string want) -> int ={
+    string w = "";
+    if (ends_with(noOpt(want), "[]")) { w = elemOf(want); }
+    string first = "";
+    int i = from + 1;
+    int n = 0;
+    keep(L, from);
+    while (L.tt[i] != "RBRACKET" && L.tt[i] != "EOF") {
+        i = lwValue(L, i, w);
+        if (n == 0) { first = L.last; }
+        n = n + 1;
+        if (L.tt[i] == "COMMA") { keep(L, i); i = i + 1; }
+        else if (L.tt[i] != "RBRACKET") {
+            // a comprehension: left as it is, for the code generator to refuse
+            int e = pastClose(L.tt, from) - 1;
+            keepTo(L, i, e);
+            i = e;
+        }
+    }
+    if (L.tt[i] == "RBRACKET") { keep(L, i); i = i + 1; }
+    L.last = "";
+    if (w != "") { L.last = noOpt(want); }
+    else if (first != "") { L.last = first + "[]"; }
+    return i;
+}
+
+fn lwMap(Low L, int from, string want) -> int ={
+    string kw_ = keyOf(want);
+    string vw = "";
+    if (kw_ != "") { vw = elemOf(want); }
+    int i = from + 1;
+    keep(L, from);
+    while (L.tt[i] != "RBRACE" && L.tt[i] != "EOF") {
+        i = lwExpr(L, i, kw_);
+        if (L.tt[i] == "COLON") { keep(L, i); i = lwValue(L, i + 1, vw); }
+        if (L.tt[i] == "COMMA") { keep(L, i); i = i + 1; }
+        else if (L.tt[i] != "RBRACE") {
+            int e = pastClose(L.tt, from) - 1;
+            keepTo(L, i, e);
+            i = e;
+        }
+    }
+    if (L.tt[i] == "RBRACE") { keep(L, i); i = i + 1; }
+    L.last = noOpt(want);
+    return i;
+}
+
+// `if (c) { a } else { b }` where a value goes.
+fn lwIfValue(Low L, int from, string want) -> int ={
+    int i = from + 1;
+    emit(L, "LPAREN", "(");
+    if (L.tt[i] == "LPAREN") {
+        keep(L, i);
+        i = lwExpr(L, i + 1, "");
+        if (L.tt[i] == "RPAREN") { keep(L, i); i = i + 1; }
+    }
+    emit(L, "QUESTION", "?");
+    i = lwBranch(L, i, want);
+    string a = L.last;
+    emit(L, "COLON", ":");
+    if (L.tt[i] != "ELSE") {
+        bad(L, "an `if` used as a value needs an `else`, or it has no value when the condition is false");
+        return i;
+    }
+    i = i + 1;
+    if (L.tt[i] == "IF") { i = lwIfValue(L, i, want); }
+    else { i = lwBranch(L, i, want); }
+    emit(L, "RPAREN", ")");
+    if (a != L.last) { L.last = binType("PLUS", a, L.last); }
+    return i;
+}
+fn lwBranch(Low L, int from, string want) -> int ={
+    if (L.tt[from] != "LBRACE") { bad(L, "a branch of an `if` used as a value is written between braces"); return from; }
+    emit(L, "LPAREN", "(");
+    int i = lwValue(L, from + 1, want);
+    emit(L, "RPAREN", ")");
+    if (L.tt[i] == "SEMICOLON") { i = i + 1; }
+    if (L.tt[i] != "RBRACE") {
+        bad(L, "a branch of an `if` used as a value is a single expression, got " + L.tt[i] + " ('" + L.tv[i] + "')");
+        return pastClose(L.tt, from);
+    }
+    return i + 1;
+}
+
+// `(int x) => …`
+fn lwLambda(Low L, int from) -> int ={
+    int vn = L.vn;
+    string ret = L.ret;
+    int end = pastClose(L.tt, from);
+    int i = from + 1;
+    keep(L, from);
+    while (i < end - 1) {
+        int e = typeEnd(L.tt, i);
+        if (e > 0 && L.tt[e] == "IDENT") { bind(L, L.tv[e], textOf(L.tv, i, e)); keepTo(L, i, e + 1); i = e + 1; }
+        else { keep(L, i); i = i + 1; }
+    }
+    keep(L, i);
+    keep(L, end);
+    i = end + 1;
+    L.ret = "";
+    if (L.tt[i] == "LBRACE") { i = lwBlock(L, i); } else { i = lwExpr(L, i, ""); }
+    L.ret = ret;
+    L.vn = vn;
+    L.last = "";
+    return i;
+}
+
+// A string with `${…}` in it:
+//     INTERP  STR_LIT a  FRAG …expression… FRAG_END  STR_LIT b  …  INTERP_END
+// The value of FRAG is the expression's text, for messages.
+fn lwString(Low L, string s) -> void ={
+    if (find(s, "\${") < 0) { emit(L, "STR_LIT", replace(s, L.esc, "$")); return; }
+    emit(L, "INTERP", "");
+    int i = 0;
+    while (true) {
+        string rest = substr(s, i, len(s) - i);
+        int at = find(rest, "\${");
+        if (at < 0) { emit(L, "STR_LIT", replace(rest, L.esc, "$")); break; }
+        emit(L, "STR_LIT", replace(substr(rest, 0, at), L.esc, "$"));
+        int k = at + 2;
+        int depth = 1;
+        while (k < len(rest) && depth > 0) {
+            if (rest[k] == "{") { depth = depth + 1; }
+            if (rest[k] == "}") { depth = depth - 1; }
+            k = k + 1;
+        }
+        if (depth > 0) { bad(L, "interpolation '\${' without closing '}'"); break; }
+        string frag = trim(substr(rest, at + 2, k - 1 - (at + 2)));
+        if (frag == "") { bad(L, "empty interpolation '\${}'"); }
+        string[] ft = [];
+        string[] fv = [];
+        string[] rt = [];
+        string[] rv = [];
+        lex(frag, rt, rv);
+        dropModules(rt, rv, ft, fv);
+        padEnd(ft, fv);
+        string[] st = L.tt;
+        string[] sv = L.tv;
+        L.tt = ft;
+        L.tv = fv;
+        emit(L, "FRAG", frag);
+        int e = lwExpr(L, 0, "");
+        // `${x:.2f}` and the like: for the code generator to refuse
+        if (L.tt[e] != "EOF") { emit(L, "FRAG_REST", L.tt[e]); }
+        emit(L, "FRAG_END", "");
+        L.tt = st;
+        L.tv = sv;
+        i = i + k;
+    }
+    emit(L, "INTERP_END", "");
+}
+
+// ── names ───────────────────────────────────────────────────
+
+// The member `name` means: the one of the enum the place wants, when two have
+// it; the one of the other side of a comparison; the last declared.
+fn which(Low L, string name, string want, int next) -> int ={
+    int m = L.memAt[name];
+    if (!has(L.homo, name)) { return m; }
+    string w = noOpt(want) + "_" + name;
+    if (has(L.memAt, w)) { return L.memAt[w]; }
+    if (L.tt[next] == "EQ" || L.tt[next] == "NEQ") {
+        w = noOpt(peekType(L, next + 1)) + "_" + name;
+        if (has(L.memAt, w)) { return L.memAt[w]; }
+    }
+    if (L.mods) {
+        bad(L, "'" + name + "' is a member of two enums, and the self-hosted compiler cannot tell which is meant: write " + L.enName[L.mEnum[m]] + "_" + name + ", with the name of its enum");
+    }
+    return m;
+}
+
+fn lwMember(Low L, int m, int next) -> int ={
+    int en = L.mEnum[m];
+    int j = next;
+    if (!L.enData[en]) {
+        emit(L, "INT_LIT", to_string(m - L.enM0[en]));
+        L.last = L.enName[en];
+        return j;
+    }
+    emit(L, "IDENT", L.enName[en] + "_" + L.mName[m]);
+    if (L.tt[j] == "LPAREN") { j = lwArgs(L, j, L.payT, L.mP0[m], L.mPN[m], "", L.mName[m]); }
+    else if (L.mPN[m] == 0) { emit(L, "LPAREN", "("); emit(L, "RPAREN", ")"); }
+    else { L.last = ""; return j; }
+    L.last = L.enName[en];
+    return j;
+}
+
+fn lwName(Low L, int i, string want) -> int ={
+    string[] tt = L.tt;
+    string v = L.tv[i];
+    int n = i + 1;
+    int at = varAt(L, v);
+    if (at < 0) {
+        if (has(L.enAt, v) && tt[n] == "DOT" && tt[n + 1] == "IDENT") {
+            string full = v + "_" + L.tv[n + 1];
+            if (has(L.memAt, full)) { return lwMember(L, L.memAt[full], n + 2); }
+            bad(L, "enum '" + v + "' has no member '" + L.tv[n + 1] + "'");
+            return n + 2;
+        }
+        if (fieldsAhead(tt, n)) { return lwStruct(L, i); }
+        if (tt[n] == "LPAREN" && has(L.fnAt, v)) { keep(L, i); return lwCall(L, n, v); }
+        if (tt[n] == "LPAREN" && (v == "fields_of" || v == "members_of" || v == "name_of" || v == "parse_enum")) {
+            return lwReflect(L, i);
+        }
+        // a function has no slot for a constant of the program: its value goes there
+        if (L.inFn && has(L.cnAt, v) && tt[n] != "LPAREN") {
+            int c = L.cnAt[v];
+            emit(L, "LPAREN", "(");
+            lwDefault(L, L.cnTok[c], L.cnType[c]);
+            emit(L, "RPAREN", ")");
+            L.last = L.cnType[c];
+            return n;
+        }
+        if (has(L.memAt, v) && !has(L.fnAt, v)) { return lwMember(L, which(L, v, want, n), n); }
+    }
+    keep(L, i);
+    string ty = "";
+    if (at >= 0) { ty = L.vType[at]; }
+    if (tt[n] == "LPAREN") {
+        string[] none = [];
+        n = lwArgs(L, n, none, 0, 0, ty, v);
+        if (at >= 0) { L.last = resultOf(ty); }
+        else { L.last = builtinFrom(v, L.arg, L.argj); }
+        return n;
+    }
+    L.last = ty;
+    return n;
+}
+
+// ── JSON read as a type ─────────────────────────────────────
+
+// The function that checks a decoded value against `ty` and returns it, "" when
+// there is nothing to check. Where the type says `number` and the text says
+// `3`, it hands back 3.0. The same one the reference writes (_json_validator,
+// in Burnout/codegen_pyro.py), errors included.
+fn jsonCheck(Low L, string ty) -> string ={
+    string base = noOpt(ty);
+    bool prim = base == "int" || base == "number" || base == "string" || base == "bool";
+    if (starts_with(base, "fn(") || !(prim || ends_with(base, "[]") || keyOf(base) != "" || has(L.stAt, base))) { return ""; }
+    map<string,int> seen = L.jsAt;
+    if (has(seen, ty)) { return "__cryo_json_" + to_string(seen[ty]); }
+    int id = len(keys(seen));
+    seen[ty] = id;
+    string f = "__cryo_json_" + to_string(id);
+    string no = "throw(\"[Cryo JSON] invalid value for type '" + ty + "'\"); ";
+    string s = "fn " + f + "(any v) -> any ={ ";
+    if (base != ty) { s = s + "if (v == null) { return null; } "; }
+    if (base == "number") {
+        s = s + "if (typeof(v) != \"int\" && typeof(v) != \"number\") { " + no + "} return to_number(v); ";
+    } else if (prim) {
+        s = s + "if (typeof(v) != \"" + base + "\") { " + no + "} ";
+    } else if (ends_with(base, "[]")) {
+        s = s + "if (typeof(v) != \"array\") { " + no + "} ";
+        string g = jsonCheck(L, elemOf(base));
+        if (g != "") { s = s + "int i = 0; while (i < len(v)) { v[i] = " + g + "(v[i]); i = i + 1; } "; }
+    } else {
+        s = s + "if (typeof(v) != \"map\") { " + no + "} ";
+        if (has(L.stAt, base)) { s = s + jsonFields(L, base); }
+        else {
+            // `as map<string,string>` is how a mixed object is read, so a
+            // scalar of another type stays what it is. Only a number written
+            // without a fraction is made one.
+            string vt = trim(elemOf(base));
+            string vb = noOpt(vt);
+            if (vb == "number") {
+                s = s + "for (string k in keys(v)) { if (typeof(v[k]) == \"int\") { v[k] = to_number(v[k]); } } ";
+            } else if (vb != "int" && vb != "string" && vb != "bool") {
+                string g = jsonCheck(L, vt);
+                if (g != "") { s = s + "for (string k in keys(v)) { v[k] = " + g + "(v[k]); } "; }
+            }
+        }
+    }
+    makeFn(L, f, s + "return v; }");
+    return f;
+}
+
+fn jsonFields(Low L, string name) -> string ={
+    int st = L.stAt[name];
+    string s = "any x = null; ";
+    int k = L.stF0[st];
+    while (k < L.stF0[st] + L.stFN[st]) {
+        string f = L.fName[k];
+        string ty = L.fType[k];
+        string base = noOpt(ty);
+        bool opt = base != ty;
+        string at = "v[\"" + f + "\"]";
+        string no = "throw(\"[Cryo JSON] invalid field '" + f + "' for type '" + name + "': expected " + ty + "\"); ";
+        s = s + "if (!has(v, \"" + f + "\")) { ";
+        if (opt) { s = s + at + " = null; "; }
+        else { s = s + "throw(\"[Cryo JSON] missing required field '" + f + "' for type '" + name + "'\"); "; }
+        s = s + "} else { x = " + at + "; ";
+        if (opt) { s = s + "if (x != null) { "; }
+        else { s = s + "if (x == null) { " + no + "} "; }
+        if (base == "number") {
+            s = s + "if (typeof(x) != \"int\" && typeof(x) != \"number\") { " + no + "} " + at + " = to_number(x); ";
+        } else if (base == "int" || base == "string" || base == "bool") {
+            s = s + "if (typeof(x) != \"" + base + "\") { " + no + "} ";
+        } else {
+            string g = jsonCheck(L, base);
+            if (g != "") { s = s + at + " = " + g + "(x); "; }
+        }
+        if (opt) { s = s + "} "; }
+        s = s + "} ";
+        k = k + 1;
+    }
+    return s;
+}
+
+// ── reflection: answered here, so it costs nothing at run time ──
+
+fn lwReflect(Low L, int i) -> int ={
+    string c = L.tv[i];
+    string first = L.tv[i + 2];
+    int end = pastClose(L.tt, i + 1);
+    int j = i + 3;
+    int k = 0;
+    L.last = "";
+    if (c == "fields_of") {
+        if (!has(L.stAt, first) || L.tt[j] != "RPAREN") { bad(L, "fields_of(T) needs the name of a struct"); return end; }
+        int s = L.stAt[first];
+        emit(L, "LBRACKET", "[");
+        while (k < L.stFN[s]) {
+            if (k > 0) { emit(L, "COMMA", ","); }
+            emit(L, "STR_LIT", L.fName[L.stF0[s] + k]);
+            k = k + 1;
+        }
+        emit(L, "RBRACKET", "]");
+        L.last = "string[]";
+        return end;
+    }
+    string ename = first;
+    string[] bt = [];
+    string[] bv = [];
+    if (c == "name_of") {
+        string[] ot = L.ot;
+        string[] ov = L.ov;
+        L.ot = bt;
+        L.ov = bv;
+        j = lwExpr(L, i + 2, "");
+        L.ot = ot;
+        L.ov = ov;
+        ename = noOpt(L.last);
+        if (!has(L.enAt, ename)) {
+            if (ename != "" && ename != "any") {
+                bad(L, "name_of(e) needs an enum value, got " + ename);
+                return end;
+            }
+            // The reference can tell more types than this pass can: the code
+            // generator says so, and `check` does not reject the program.
+            emit(L, "IDENT", c);
+            emit(L, "LPAREN", "(");
+            emitAll(L, bt, bv, 0, len(bt));
+            emit(L, "RPAREN", ")");
+            L.last = "string";
+            return end;
+        }
+    } else if (!has(L.enAt, ename)) {
+        bad(L, c + "(E) needs the name of an enum");
+        return end;
+    }
+    int en = L.enAt[ename];
+    if (c != "name_of" && L.enData[en]) {
+        bad(L, c + "() works on enums whose members carry no data, and '" + ename + "' has some that do");
+        return end;
+    }
+    if (c == "members_of") {
+        emit(L, "LBRACKET", "[");
+        while (k < L.enMN[en]) {
+            if (k > 0) { emit(L, "COMMA", ","); }
+            emit(L, "INT_LIT", to_string(k));
+            k = k + 1;
+        }
+        emit(L, "RBRACKET", "]");
+        L.last = ename + "[]";
+        return end;
+    }
+    string f = "__cryo_" + c + "_" + ename;
+    string body = "";
+    while (k < L.enMN[en]) {
+        string m = "\"" + L.mName[L.enM0[en] + k] + "\"";
+        if (c == "name_of") { body = body + "if (v == " + to_string(k) + ") { return " + m + "; } "; }
+        else { body = body + "if (v == " + m + ") { return " + to_string(k) + "; } "; }
+        k = k + 1;
+    }
+    if (c == "name_of" && L.enData[en]) { makeFn(L, f, "fn " + f + "(any v) -> string ={ return v[\"tag\"]; }"); }
+    else if (c == "name_of") { makeFn(L, f, "fn " + f + "(any v) -> string ={ " + body + "return \"\"; }"); }
+    else { makeFn(L, f, "fn " + f + "(string v) -> any ={ " + body + "return null; }"); }
+    emit(L, "IDENT", f);
+    emit(L, "LPAREN", "(");
+    if (c == "name_of") { emitAll(L, bt, bv, 0, len(bt)); L.last = "string"; }
+    else {
+        if (L.tt[j] == "COMMA") { j = lwExpr(L, j + 1, "string"); }
+        else { bad(L, "parse_enum(E, s) takes 2 arguments"); }
+        L.last = ename + "?";
+    }
+    emit(L, "RPAREN", ")");
+    return end;
+}
+
+// ── statements ──────────────────────────────────────────────
+
+fn isInferred(Low L, int i, int e) -> bool ={
+    return e == i + 1 && (L.tv[i] == "var" || L.tv[i] == "let") && !has(L.stAt, L.tv[i]);
+}
+
+// Is there a declaration, `T name`, at `i`? The end of T, or -1.
+fn declAhead(string[] tt, int i) -> int ={
+    int e = typeEnd(tt, i);
+    if (e < 0 || tt[e] != "IDENT") { return -1; }
+    return e;
+}
+
+fn typeTokens(Low L, string ty) -> void ={
+    string t = "any";
+    if (ty == "int")    { emit(L, "TYPE_INT", ty); return; }
+    if (ty == "number") { emit(L, "TYPE_NUMBER", ty); return; }
+    if (ty == "string") { emit(L, "TYPE_STRING", ty); return; }
+    if (ty == "bool")   { emit(L, "TYPE_BOOL", ty); return; }
+    if (has(L.stAt, ty) || has(L.enAt, ty)) { t = ty; }
+    emit(L, "IDENT", t);
+}
+
+// `name = value`, declared with the value's type.
+fn lwInferred(Low L, int at) -> int ={
+    string[] ot = L.ot;
+    string[] ov = L.ov;
+    string[] bt = [];
+    string[] bv = [];
+    L.ot = bt;
+    L.ov = bv;
+    int j = lwExpr(L, at + 2, "");
+    L.ot = ot;
+    L.ov = ov;
+    string ty = L.last;
+    typeTokens(L, ty);
+    keep(L, at);
+    emit(L, "ASSIGN", "=");
+    emitAll(L, bt, bv, 0, len(bt));
+    bind(L, L.tv[at], ty);
+    return j;
+}
+
+fn lwDecl(Low L, int i, int e) -> int ={
+    string name = L.tv[e];
+    int j = e + 1;
+    if (isInferred(L, i, e)) {
+        if (L.tt[j] != "ASSIGN") {
+            bad(L, "'" + L.tv[i] + " " + name + "' needs an initial value to take its type from");
+            bind(L, name, "");
+            return j;
+        }
+        return lwInferred(L, e);
+    }
+    string dt = textOf(L.tv, i, e);
+    keepTo(L, i, e + 1);
+    emit(L, "ASSIGN", "=");
+    if (L.tt[j] == "ASSIGN") { j = lwValue(L, j + 1, dt); }
+    else { zero(L, dt); }
+    bind(L, name, dt);
+    return j;
+}
+
+fn lwBlock(Low L, int from) -> int ={
+    int vn = L.vn;
+    int i = from + 1;
+    keep(L, from);
+    while (L.tt[i] != "RBRACE" && L.tt[i] != "EOF") { i = lwStmt(L, i); }
+    if (L.tt[i] == "RBRACE") { keep(L, i); i = i + 1; }
+    L.vn = vn;
+    return i;
+}
+fn lwBody(Low L, int i) -> int ={
+    if (L.tt[i] == "LBRACE") { return lwBlock(L, i); }
+    int vn = L.vn;
+    emit(L, "LBRACE", "{");
+    int e = lwStmt(L, i);
+    emit(L, "RBRACE", "}");
+    L.vn = vn;
+    return e;
+}
+// `( expression )`, the parentheses optional
+fn lwCond(Low L, int from) -> int ={
+    if (L.tt[from] != "LPAREN") { return lwExpr(L, from, ""); }
+    keep(L, from);
+    int i = lwExpr(L, from + 1, "");
+    if (L.tt[i] == "RPAREN") { keep(L, i); i = i + 1; }
+    return i;
+}
+
+fn lwFn(Low L, int from) -> int ={
+    string[] tt = L.tt;
+    string name = L.tv[from + 1];
+    int vb = L.vb;
+    int vn = L.vn;
+    string ret = L.ret;
+    bool inFn = L.inFn;
+    L.vb = L.vn;                            // no outer local is visible inside
+    L.inFn = true;
+    keepTo(L, from, from + 2);
+    int i = from + 2;
+    if (tt[i] == "LT") {
+        int g = closeAngle(tt, i);
+        if (g > 0) { keepTo(L, i, g); i = g; }
+    }
+    if (tt[i] == "LPAREN") {
+        int end = pastClose(tt, i) - 1;
+        bool seen = false;
+        keep(L, i);
+        i = i + 1;
+        while (i < end) {
+            int e = declAhead(tt, i);
+            if (e < 0) { keep(L, i); i = i + 1; continue; }
+            bind(L, L.tv[e], textOf(L.tv, i, e));
+            keepTo(L, i, e + 1);
+            i = e + 1;
+            if (tt[i] == "ASSIGN") {
+                seen = true;
+                while (i < end && tt[i] != "COMMA") {
+                    if (tt[i] == "LPAREN" || tt[i] == "LBRACKET" || tt[i] == "LBRACE") { i = pastClose(tt, i); }
+                    else { i = i + 1; }
+                }
+            } else if (seen) {
+                bad(L, "required parameter '" + L.tv[e] + "' cannot follow a parameter with a default value");
+            }
+            if (tt[i] == "COMMA") { keep(L, i); i = i + 1; }
+        }
+        keep(L, i);
+        i = i + 1;
+    }
+    L.ret = "";
+    if (tt[i] == "ARROW") {
+        int r = typeEnd(tt, i + 1);
+        if (r > 0) { L.ret = textOf(L.tv, i + 1, r); keepTo(L, i, r); i = r; }
+    }
+    if (tt[i] == "ASSIGN" || tt[i] == "BODY_ASSIGN") { keep(L, i); i = i + 1; }
+    if (tt[i] == "LBRACE") { i = lwBlock(L, i); }
+    L.ret = ret;
+    L.inFn = inFn;
+    L.vb = vb;
+    L.vn = vn;
+    return i;
+}
+
+fn lwFor(Low L, int from) -> int ={
+    int vn = L.vn;
+    int i = from + 1;
+    keep(L, from);
+    if (L.tt[i] == "LPAREN") { keep(L, i); i = i + 1; }
+    int e = declAhead(L.tt, i);
+    bool each = (e > 0 && L.tt[e + 1] == "IN") || (L.tt[i] == "IDENT" && L.tt[i + 1] == "IN");
+    if (each) {
+        string dt = "";
+        int nameAt = i;
+        if (L.tt[i + 1] != "IN") { nameAt = e; if (!isInferred(L, i, e)) { dt = textOf(L.tv, i, e); } }
+        string[] ot = L.ot;
+        string[] ov = L.ov;
+        string[] bt = [];
+        string[] bv = [];
+        L.ot = bt;
+        L.ov = bv;
+        i = lwExpr(L, nameAt + 2, "");
+        string it = L.last;
+        L.ot = ot;
+        L.ov = ov;
+        bool range = L.tt[i] == "RANGE" || L.tt[i] == "RANGE_INCL";
+        string got = elemOf(it);
+        if (range) { got = "int"; }
+        if (keyOf(it) != "") { got = keyOf(it); }
+        if (dt == "" || dt == "any") { dt = got; typeTokens(L, dt); } else { keepTo(L, from + 2, e); }
+        keep(L, nameAt);
+        emit(L, "IN", "in");
+        // a map is walked by its keys
+        if (keyOf(it) != "") { emit(L, "IDENT", "keys"); emit(L, "LPAREN", "("); }
+        emitAll(L, bt, bv, 0, len(bt));
+        if (keyOf(it) != "") { emit(L, "RPAREN", ")"); }
+        if (range) { keep(L, i); i = lwExpr(L, i + 1, "int"); }
+        bind(L, L.tv[nameAt], dt);
+    } else {
+        if (L.tt[i] == "SEMICOLON") { keep(L, i); i = i + 1; } else { i = lwStmt(L, i); }
+        if (L.tt[i] != "SEMICOLON") { i = lwExpr(L, i, ""); }
+        if (L.tt[i] == "SEMICOLON") { keep(L, i); i = i + 1; }
+        if (L.tt[i] != "RPAREN") { i = lwStmt(L, i); }
+    }
+    if (L.tt[i] == "RPAREN") { keep(L, i); i = i + 1; }
+    i = lwBody(L, i);
+    L.vn = vn;
+    return i;
+}
+
+fn lwSwitch(Low L, int from) -> int ={
+    keep(L, from);
+    int i = lwCond(L, from + 1);
+    string subj = noOpt(L.last);
+    if (L.tt[i] != "LBRACE") { return i; }
+    keep(L, i);
+    i = i + 1;
+    while (L.tt[i] != "RBRACE" && L.tt[i] != "EOF") {
+        if (L.tt[i] == "CASE") {
+            keep(L, i);
+            i = lwExpr(L, i + 1, subj);
+            if (L.tt[i] == "COLON") { keep(L, i); i = i + 1; }
+        } else if (L.tt[i] == "DEFAULT") {
+            keep(L, i);
+            i = i + 1;
+            if (L.tt[i] == "COLON") { keep(L, i); i = i + 1; }
+        } else {
+            i = lwStmt(L, i);
+        }
+    }
+    if (L.tt[i] == "RBRACE") { keep(L, i); i = i + 1; }
+    return i;
+}
+
+fn lwMatch(Low L, int from) -> int ={
+    keep(L, from);
+    int i = lwExpr(L, from + 1, "");
+    string subj = noOpt(L.last);
+    if (L.tt[i] != "LBRACE") { return i; }
+    keep(L, i);
+    i = i + 1;
+    while (L.tt[i] != "RBRACE" && L.tt[i] != "EOF") {
+        int vn = L.vn;
+        while (L.tt[i] != "FAT_ARROW" && L.tt[i] != "RBRACE" && L.tt[i] != "EOF") {
+            if (L.tt[i] == "IF") { keep(L, i); i = lwExpr(L, i + 1, ""); continue; }
+            if (L.tt[i] == "STR_LIT") { lwString(L, L.tv[i]); i = i + 1; continue; }
+            if (L.tt[i] != "IDENT" || L.tv[i] == "_") { keep(L, i); i = i + 1; continue; }
+            string p = L.tv[i];
+            int m = -1;
+            if (has(L.memAt, p)) { m = L.memAt[p]; }
+            if (has(L.memAt, subj + "_" + p)) { m = L.memAt[subj + "_" + p]; }
+            i = i + 1;
+            if (m < 0) {
+                bad(L, "'" + p + "' is not a variant of an enum");
+                continue;
+            }
+            if (!L.enData[L.mEnum[m]]) { emit(L, "INT_LIT", to_string(m - L.enM0[L.mEnum[m]])); continue; }
+            emit(L, "IDENT", L.mName[m]);
+            if (L.tt[i] == "LPAREN") {
+                int k = 0;
+                while (L.tt[i] != "RPAREN" && L.tt[i] != "EOF") {
+                    if (L.tt[i] == "IDENT") {
+                        string pt_ = "";
+                        if (k < L.mPN[m]) { pt_ = L.payT[L.mP0[m] + k]; }
+                        bind(L, L.tv[i], pt_);
+                        k = k + 1;
+                    }
+                    keep(L, i);
+                    i = i + 1;
+                }
+                keep(L, i);
+                i = i + 1;
+            }
+        }
+        if (L.tt[i] == "FAT_ARROW") { keep(L, i); i = lwBody(L, i + 1); }
+        if (L.tt[i] == "COMMA") { i = i + 1; }
+        L.vn = vn;
+    }
+    if (L.tt[i] == "RBRACE") { keep(L, i); i = i + 1; }
+    return i;
+}
+
+fn lwStmt(Low L, int i) -> int ={
+    string[] tt = L.tt;
+    string t = tt[i];
+    int j = i + 1;
+    if (t == "FN" && tt[j] == "IDENT") { return lwFn(L, i); }
+    if (t == "STRUCT" || t == "SCHEMA") {
+        // its defaults are written where the literals are
+        while (tt[j] != "LBRACE" && tt[j] != "EOF") { j = j + 1; }
+        int end = pastClose(tt, j);
+        keepTo(L, i, j);
+        while (j < end) {
+            if (tt[j] == "ASSIGN") {
+                while (j < end - 1 && tt[j] != "SEMICOLON" && tt[j] != "COMMA") {
+                    if (tt[j] == "LPAREN" || tt[j] == "LBRACKET" || tt[j] == "LBRACE") { j = pastClose(tt, j); }
+                    else { j = j + 1; }
+                }
+                continue;
+            }
+            keep(L, j);
+            j = j + 1;
+        }
+        return end;
+    }
+    if (t == "ENUM" || t == "TRAIT") {
+        while (tt[j] != "LBRACE" && tt[j] != "EOF") { j = j + 1; }
+        j = pastClose(tt, j);
+        keepTo(L, i, j);
+        return j;
+    }
+    if (t == "IMPL") {
+        while (tt[j] != "LBRACE" && tt[j] != "EOF") { j = j + 1; }
+        keepTo(L, i, j);
+        if (tt[j] == "LBRACE") { j = lwBlock(L, j); }
+        return j;
+    }
+    if (t == "PUB" || t == "TOOL") { return j; }      // `tool fn`: the .pyroa sheet says so
+    if (t == "CONST") {
+        keep(L, i);
+        if (tt[j] != "IDENT" || tt[j + 1] != "ASSIGN") { return lwStmt(L, j); }
+        int e = lwInferred(L, j);
+        if (tt[e] == "SEMICOLON") { keep(L, e); e = e + 1; }
+        return e;
+    }
+    if (t == "LBRACE") { return lwBlock(L, i); }
+    if (t == "IF") {
+        keep(L, i);
+        j = lwBody(L, lwCond(L, j));
+        if (tt[j] == "ELSE") {
+            keep(L, j);
+            if (tt[j + 1] == "IF") { return lwStmt(L, j + 1); }
+            j = lwBody(L, j + 1);
+        }
+        return j;
+    }
+    if (t == "WHILE") { keep(L, i); return lwBody(L, lwCond(L, j)); }
+    if (t == "DO") {
+        keep(L, i);
+        j = lwBody(L, j);
+        if (tt[j] == "WHILE") { keep(L, j); j = lwCond(L, j + 1); }
+        return j;
+    }
+    if (t == "FOR")    { return lwFor(L, i); }
+    if (t == "SWITCH") { return lwSwitch(L, i); }
+    if (t == "MATCH")  { return lwMatch(L, i); }
+    if (t == "TRY") {
+        keep(L, i);
+        j = lwBody(L, j);
+        if (tt[j] == "CATCH") {
+            int vn = L.vn;
+            keep(L, j);
+            j = j + 1;
+            if (tt[j] == "LPAREN") {
+                int close = pastClose(tt, j);
+                // `catch (e)`: the type is a string's
+                if (close == j + 3) { keep(L, j); emit(L, "TYPE_STRING", "string"); keepTo(L, j + 1, close); }
+                else { keepTo(L, j, close); }
+                bind(L, L.tv[close - 2], "string");
+                j = close;
+            }
+            j = lwBody(L, j);
+            L.vn = vn;
+        } else {
+            // without a catch, what is thrown goes on
+            string[] ct = ["CATCH", "LPAREN", "TYPE_ANY", "IDENT", "RPAREN", "LBRACE", "IDENT", "LPAREN", "IDENT", "RPAREN", "SEMICOLON", "RBRACE"];
+            string[] cv = ["catch", "(", "any", "__exc", ")", "{", "throw", "(", "__exc", ")", ";", "}"];
+            emitAll(L, ct, cv, 0, len(ct));
+        }
+        if (tt[j] == "FINALLY") { keep(L, j); j = lwBody(L, j + 1); }
+        return j;
+    }
+    if (t == "RETURN") {
+        keep(L, i);
+        if (tt[j] != "SEMICOLON" && tt[j] != "RBRACE") { j = lwValue(L, j, L.ret); }
+        if (tt[j] == "SEMICOLON") { keep(L, j); j = j + 1; }
+        return j;
+    }
+    int e = -1;
+    if (t != "LPAREN" || tt[j] == "FN") { e = declAhead(tt, i); }
+    if (e > 0) { j = lwDecl(L, i, e); }
+    else {
+        j = lwExpr(L, i, "");
+        string ty = L.last;
+        string op = tt[j];
+        if (op == "ASSIGN") { keep(L, j); j = lwValue(L, j + 1, ty); }
+        else if (ends_with(op, "_ASSIGN") || op == "PLUS_PLUS" || op == "MINUS_MINUS") {
+            string bin = replace(op, "_ASSIGN", "");
+            bool own = bin == "PLUS" || bin == "MINUS" || bin == "STAR" || bin == "SLASH"
+                    || bin == "PERCENT" || op == "PLUS_PLUS" || op == "MINUS_MINUS";
+            bool twice = !own || tt[j - 1] == "RBRACKET";
+            int q = i;
+            while (q < j) { if (tt[q] == "LPAREN") { twice = false; } q = q + 1; }
+            if (!twice) {
+                keep(L, j);
+                j = j + 1;
+                if (ends_with(op, "_ASSIGN")) { j = lwValue(L, j, ty); }
+            } else {
+                // `a[i] += e`  ->  `a[i] = a[i] + (e)`
+                emit(L, "ASSIGN", "=");
+                q = lwExpr(L, i, "");
+                if (op == "PLUS_PLUS") { emit(L, "PLUS", "+"); emit(L, "INT_LIT", "1"); j = j + 1; }
+                else if (op == "MINUS_MINUS") { emit(L, "MINUS", "-"); emit(L, "INT_LIT", "1"); j = j + 1; }
+                else {
+                    emit(L, bin, bin);
+                    emit(L, "LPAREN", "(");
+                    j = lwExpr(L, j + 1, "");
+                    emit(L, "RPAREN", ")");
+                }
+            }
+        }
+    }
+    if (tt[j] == "SEMICOLON") { keep(L, j); return j + 1; }
+    if (j == i) { keep(L, i); return i + 1; }      // never stand still
+    return j;
+}
+
+// ── aliases ─────────────────────────────────────────────────
+
+// Is the name at `i` in a place only a type can be?
+fn typePlace(string[] tt, int i) -> bool ={
+    string prev = "";
+    if (i > 0) { prev = tt[i - 1]; }
+    if (prev == "DOT") { return false; }
+    string n = tt[i + 1];
+    if (n == "EOF") { return false; }
+    string m = tt[i + 2];
+    if (n == "IDENT" || prev == "ARROW" || prev == "AS") { return true; }
+    if (n == "LBRACKET" && m == "RBRACKET") { return true; }
+    if (n == "QUESTION") {
+        if (m == "GT" || m == "SHR" || m == "COMMA" || m == "RPAREN" || m == "LBRACKET") { return true; }
+        return m == "IDENT" && (tt[i + 3] == "ASSIGN" || tt[i + 3] == "SEMICOLON" || tt[i + 3] == "COMMA"
+                             || tt[i + 3] == "RPAREN" || tt[i + 3] == "IN");
+    }
+    if (n == "GT" || n == "SHR") { return prev == "LT" || prev == "COMMA"; }
+    if (n == "COMMA") { return prev == "LT"; }
+    return fieldsAhead(tt, i + 1);
+}
+
+// `type Id = …;` taken out, and its target written wherever Id is a type.
+fn expandAliases(string[] tt, string[] tv, string[] ot, string[] ov, string[] errs) -> void ={
+    map<string,int> at = {};
+    string[] name = [];
+    int[] a0 = [];
+    int[] a1 = [];
+    int i = 0;
+    while (tt[i] != "EOF") {
+        if (tt[i] == "IDENT" && tv[i] == "type" && tt[i + 1] == "IDENT" && tt[i + 2] == "ASSIGN") {
+            int e = typeEnd(tt, i + 3);
+            if (e > 0) {
+                at[tv[i + 1]] = len(name);
+                name.push(tv[i + 1]);
+                a0.push(i + 3);
+                a1.push(e);
+                i = e;
+                continue;
+            }
+        }
+        i = i + 1;
+    }
+    int[] trail = [];
+    i = 0;
+    while (i < len(name) && len(errs) == 0) {
+        string[] no = [];
+        string[] nv = [];
+        putAlias(tt, tv, no, nv, errs, at, name, a0, a1, i, trail, "");
+        i = i + 1;
+    }
+    if (len(errs) > 0) { return; }
+    int inType = 0;                    // inside map<…>, fn(…) or a payload
+    i = 0;
+    while (i < len(tt)) {
+        if (len(name) > 0 && tt[i] == "IDENT") {
+            if (tv[i] == "type" && tt[i + 1] == "IDENT" && tt[i + 2] == "ASSIGN") {
+                int e = typeEnd(tt, i + 3);
+                if (e > 0) {
+                    i = e;
+                    if (tt[i] == "SEMICOLON") { i = i + 1; }
+                    continue;
+                }
+            }
+            if (has(at, tv[i]) && (i < inType || typePlace(tt, i))) {
+                putAlias(tt, tv, ot, ov, errs, at, name, a0, a1, at[tv[i]], trail, tt[i + 1]);
+                i = i + 1;
+                continue;
+            }
+        }
+        if (i >= inType && len(name) > 0) {
+            if ((tt[i] == "MAP" || tt[i] == "FUTURE") && tt[i + 1] == "LT") { inType = closeAngle(tt, i + 1); }
+            if (tt[i] == "FN" && tt[i + 1] == "LPAREN") { inType = typeEnd(tt, i); }
+            if (tt[i] == "ENUM" && tt[i + 1] == "IDENT" && tt[i + 2] == "LBRACE") {
+                // the members' own names are not types
+                int end = pastClose(tt, i + 2);
+                while (i < end) {
+                    if (tt[i] == "LPAREN") { inType = pastClose(tt, i); }
+                    if (tt[i] == "IDENT" && i < inType && has(at, tv[i])) {
+                        putAlias(tt, tv, ot, ov, errs, at, name, a0, a1, at[tv[i]], trail, tt[i + 1]);
+                    } else { ot.push(tt[i]); ov.push(tv[i]); }
+                    i = i + 1;
+                }
+                continue;
+            }
+        }
+        ot.push(tt[i]);
+        ov.push(tv[i]);
+        i = i + 1;
+    }
+}
+
+fn putAlias(string[] tt, string[] tv, string[] ot, string[] ov, string[] errs, map<string,int> at,
+            string[] name, int[] a0, int[] a1, int k, int[] trail, string next) -> void ={
+    int q = 0;
+    while (q < len(trail)) {
+        if (trail[q] == k) {
+            string path = "";
+            while (q < len(trail)) { path = path + name[trail[q]] + " -> "; q = q + 1; }
+            errs.push("type alias '" + name[k] + "' is defined in terms of itself: " + path + name[k]);
+            ot.push("IDENT");
+            ov.push("any");
+            return;
+        }
+        q = q + 1;
+    }
+    int[] inner = [];
+    q = 0;
+    while (q < len(trail)) { inner.push(trail[q]); q = q + 1; }
+    inner.push(k);
+    // `Id[]`, where Id is a function type, is an array of functions
+    bool wrap = tt[a0[k]] == "FN" && (next == "LBRACKET" || next == "QUESTION");
+    if (wrap) { ot.push("LPAREN"); ov.push("("); }
+    int i = a0[k];
+    while (i < a1[k]) {
+        if (tt[i] == "IDENT" && has(at, tv[i])) {
+            string nx = "";
+            if (i + 1 < a1[k]) { nx = tt[i + 1]; }
+            putAlias(tt, tv, ot, ov, errs, at, name, a0, a1, at[tv[i]], inner, nx);
+        } else { ot.push(tt[i]); ov.push(tv[i]); }
+        i = i + 1;
+    }
+    if (wrap) { ot.push("RPAREN"); ov.push(")"); }
+}
+
+// ── labels ──────────────────────────────────────────────────
+//
+// `break fora` sets a flag and leaves the loop it is in; each loop on the way
+// tests the flag right after the inner one ends. A `switch` counts as a level,
+// because `break` leaves a switch too. The same lowering the reference parser
+// does, so parser.cryo calls it as well.
+
+struct Lab {
+    string[] tt;  string[] tv;  string[] ot;  string[] ov;  string[] errs;
+    string[] label;  int[] id;            // per level, innermost last; "" = none
+    int[] used;                           // per label id: 1 = break, 2 = continue
+    int depth;
+}
+
+fn labelAhead(string[] tt, int i) -> bool ={
+    return tt[i] == "IDENT" && tt[i + 1] == "COLON"
+        && (tt[i + 2] == "FOR" || tt[i + 2] == "WHILE" || tt[i + 2] == "DO");
+}
+
+fn hasLabels(string[] tt) -> bool ={
+    int i = 0;
+    while (i + 2 < len(tt)) {
+        if (labelAhead(tt, i)) { return true; }
+        if ((tt[i] == "BREAK" || tt[i] == "CONTINUE") && tt[i + 1] == "IDENT") { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn put(Lab B, string t, string v) -> void ={
+    B.ot.push(t);
+    B.ov.push(v);
+}
+fn flagName(string label, int id, bool brk) -> string ={
+    if (brk) { return "__brk_" + label + "_" + to_string(id); }
+    return "__cnt_" + label + "_" + to_string(id);
+}
+fn putFlag(Lab B, string name) -> void ={
+    put(B, "TYPE_BOOL", "bool"); put(B, "IDENT", name); put(B, "ASSIGN", "=");
+    put(B, "BOOL_LIT", "false"); put(B, "SEMICOLON", ";");
+}
+fn putTest(Lab B, string name, string jump) -> void ={
+    put(B, "IF", "if"); put(B, "LPAREN", "("); put(B, "IDENT", name); put(B, "RPAREN", ")");
+    put(B, "LBRACE", "{"); put(B, jump, lower(jump)); put(B, "SEMICOLON", ";"); put(B, "RBRACE", "}");
+}
+
+fn lbSeq(Lab B, int from, int end) -> void ={
+    int i = from;
+    while (i < end) {
+        string t = B.tt[i];
+        if (labelAhead(B.tt, i)) {
+            string lb = B.tv[i];
+            int d = 0;
+            while (d < B.depth) {
+                if (B.label[d] == lb) { badLabel(B, "label '" + lb + "' is already used by an enclosing loop"); }
+                d = d + 1;
+            }
+            i = lbLevel(B, i + 2, lb);
+            continue;
+        }
+        if (((t == "FOR" || t == "WHILE" || t == "SWITCH") && B.tt[i + 1] == "LPAREN")
+            || (t == "DO" && B.tt[i + 1] == "LBRACE")) {
+            i = lbLevel(B, i, "");
+            continue;
+        }
+        if (t == "FN" && B.tt[i + 1] == "IDENT") {
+            // the labels outside a function are not its own
+            int d0 = B.depth;
+            int b = i;
+            while (b < end && B.tt[b] != "LBRACE" && B.tt[b] != "SEMICOLON") { put(B, B.tt[b], B.tv[b]); b = b + 1; }
+            if (b < end && B.tt[b] == "LBRACE") {
+                int e = pastClose(B.tt, b);
+                string[] ls = B.label;
+                int[] is_ = B.id;
+                string[] l2 = [];
+                int[] i2 = [];
+                B.label = l2; B.id = i2; B.depth = 0;
+                lbSeq(B, b, e);
+                B.label = ls; B.id = is_; B.depth = d0;
+                b = e;
+            }
+            i = b;
+            continue;
+        }
+        if ((t == "BREAK" || t == "CONTINUE") && B.tt[i + 1] == "IDENT") {
+            string lb = B.tv[i + 1];
+            int d = B.depth - 1;
+            while (d >= 0 && B.label[d] != lb) { d = d - 1; }
+            if (d < 0) {
+                if (B.tt[i + 2] == "SEMICOLON" || B.tt[i + 2] == "RBRACE") {
+                    badLabel(B, "no enclosing loop is labelled '" + lb + "'");
+                    i = i + 1;
+                }
+                put(B, t, B.tv[i]);          // the name begins the next statement
+                i = i + 1;
+                continue;
+            }
+            if (d == B.depth - 1) { put(B, t, B.tv[i]); i = i + 2; continue; }
+            bool brk = t == "BREAK";
+            bool arm = i > 0 && B.tt[i - 1] == "FAT_ARROW";   // two statements where one was
+            int bit = 2;
+            if (brk) { bit = 1; }
+            int[] used = B.used;
+            used[B.id[d]] = used[B.id[d]] | bit;
+            if (arm) { put(B, "LBRACE", "{"); }
+            put(B, "IDENT", flagName(lb, B.id[d], brk)); put(B, "ASSIGN", "="); put(B, "BOOL_LIT", "true");
+            put(B, "SEMICOLON", ";"); put(B, "BREAK", "break"); put(B, "SEMICOLON", ";");
+            if (arm) { put(B, "RBRACE", "}"); }
+            i = i + 2;
+            if (B.tt[i] == "SEMICOLON") { i = i + 1; }
+            continue;
+        }
+        put(B, t, B.tv[i]);
+        i = i + 1;
+    }
+}
+
+fn badLabel(Lab B, string msg) -> void ={
+    B.errs.push(msg);
+}
+
+// A loop or a switch, from its keyword.
+fn lbLevel(Lab B, int i, string lb) -> int ={
+    int open = i + 1;
+    if (B.tt[i] != "DO") { open = pastClose(B.tt, i + 1); }
+    if (B.tt[open] != "LBRACE") {              // `while (…);`, after a `do`
+        put(B, B.tt[i], B.tv[i]);
+        return i + 1;
+    }
+    int end = pastClose(B.tt, open);
+    int[] used = B.used;
+    int id = len(used);
+    if (lb != "") { used.push(0); }
+    // What the levels outside had been asked before this one: only what THIS
+    // one asks is tested after it.
+    int[] before = [];
+    int u = 0;
+    while (u < id) { before.push(used[u]); used[u] = 0; u = u + 1; }
+
+    string[] ot = B.ot;
+    string[] ov = B.ov;
+    string[] bt = [];
+    string[] bv = [];
+    B.ot = bt;
+    B.ov = bv;
+    string[] ls = B.label;
+    int[] is_ = B.id;
+    int d = B.depth;
+    if (d < len(ls)) { ls[d] = lb; is_[d] = id; } else { ls.push(lb); is_.push(id); }
+    B.depth = d + 1;
+    lbSeq(B, open + 1, end - 1);
+    B.depth = d;
+    B.ot = ot;
+    B.ov = ov;
+
+    int own = 0;
+    if (lb != "") { own = used[id]; }
+    if ((own & 1) == 1) { putFlag(B, flagName(lb, id, true)); }
+    int k = i;
+    while (k < open) { put(B, B.tt[k], B.tv[k]); k = k + 1; }
+    put(B, "LBRACE", "{");
+    if ((own & 2) == 2) { putFlag(B, flagName(lb, id, false)); }
+    k = 0;
+    while (k < len(bt)) { put(B, bt[k], bv[k]); k = k + 1; }
+    put(B, "RBRACE", "}");
+    if (B.tt[i] == "DO" && B.tt[end] == "WHILE") {
+        int e = pastClose(B.tt, end + 1);
+        if (B.tt[e] == "SEMICOLON") { e = e + 1; }
+        while (end < e) { put(B, B.tt[end], B.tv[end]); end = end + 1; }
+    }
+    // the jumps that go further than this level
+    int q = 0;
+    while (q < d) {
+        int want = 1;
+        while (want < 3) {
+            if (ls[q] != "" && (used[is_[q]] & want) == want) {
+                string jump = "BREAK";
+                if (want == 2 && q == d - 1) { jump = "CONTINUE"; }
+                putTest(B, flagName(ls[q], is_[q], want == 1), jump);
+            }
+            want = want + 1;
+        }
+        q = q + 1;
+    }
+    u = 0;
+    while (u < id) { used[u] = used[u] | before[u]; u = u + 1; }
+    return end;
+}
+
+fn lowerLabels(string[] tt, string[] tv, string[] ot, string[] ov, string[] errs) -> void ={
+    string[] ls = [];
+    int[] is_ = [];
+    int[] used = [];
+    Lab B = new Lab{ tt: tt, tv: tv, ot: ot, ov: ov, errs: errs, label: ls, id: is_, used: used, depth: 0 };
+    int end = 0;
+    while (tt[end] != "EOF") { end = end + 1; }
+    lbSeq(B, 0, end);
+}
+
+// The passes look a few tokens ahead without asking whether they are there.
+fn padEnd(string[] tt, string[] tv) -> void ={
+    int k = 0;
+    while (k < 4) { tt.push("EOF"); tv.push(""); k = k + 1; }
+}
+
+// `g::X` -> `X`: the resolver wrote the modules into one text (pyroc.cryo).
+fn dropModules(string[] tt, string[] tv, string[] ot, string[] ov) -> bool ={
+    bool any_ = false;
+    int i = 0;
+    while (i < len(tt)) {
+        if (tt[i] == "IDENT" && i + 2 < len(tt) && tt[i + 1] == "COLON_COLON") { any_ = true; i = i + 2; continue; }
+        ot.push(tt[i]);
+        ov.push(tv[i]);
+        i = i + 1;
+    }
+    return any_;
+}
+
+// Two modules may each have a function `f`, and here there is room for one.
+fn sameNames(string[] tt, string[] tv, string[] errs) -> void ={
+    map<string,int> seen = {};
+    int i = 0;
+    while (tt[i] != "EOF") {
+        if (tt[i] == "IMPL" || tt[i] == "TRAIT") {
+            while (tt[i] != "LBRACE" && tt[i] != "EOF") { i = i + 1; }
+            i = pastClose(tt, i);
+            continue;
+        }
+        if ((tt[i] == "FN" || tt[i] == "STRUCT" || tt[i] == "ENUM") && tt[i + 1] == "IDENT") {
+            if (has(seen, tv[i + 1])) {
+                errs.push("'" + tv[i + 1] + "' is declared in two modules, and the self-hosted compiler puts them all in one place: rename one, or use the reference compiler (Burnout/cryoc.py)");
+            }
+            seen[tv[i + 1]] = 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn newLow(string[] tt, string[] tv, string[] ot, string[] ov, string[] errs, bool mods) -> Low ={
+    return new Low{
+        tt: tt, tv: tv, mt: tt, mv: tv, ot: ot, ov: ov, xt: [], xv: [], errs: errs,
+        fnAt: {}, fnRet: [], fnP0: [], fnPN: [], pName: [], pType: [], pDef: [],
+        stAt: {}, stF0: [], stFN: [], fName: [], fType: [], fDef: [],
+        enAt: {}, enName: [], enData: [], enM0: [], enMN: [], memAt: {}, homo: {},
+        mName: [], mEnum: [], mP0: [], mPN: [], payT: [],
+        vName: [], vType: [], vb: 0, vn: 0, ret: "", last: "", made: {},
+        cnAt: {}, cnType: [], cnTok: [], inFn: false, esc: escDollar(), jsAt: {}, mods: mods, arg: "", argj: ""
+    };
+}
+
+// The arguments a call leaves out at the end, written in: `f(1)` -> `f(1, 2)`.
+// The reference parser does it too, so parser.cryo needs it to match the tree;
+// lowerTokens does its own, with names and types.
+fn fillCalls(string[] tt, string[] tv, string[] ot, string[] ov) -> void ={
+    string[] none = [];
+    Low L = newLow(tt, tv, ot, ov, none, false);
+    declare(L);
+    int[] call = [];                     // per open bracket: the function, or -1
+    int[] args = [];
+    bool[] named = [];
+    int d = 0;
+    int i = 0;
+    while (tt[i] != "EOF") {
+        string t = tt[i];
+        if (t == "LPAREN" || t == "LBRACKET" || t == "LBRACE") {
+            int f = -1;
+            if (t == "LPAREN" && i > 0 && tt[i - 1] == "IDENT" && has(L.fnAt, tv[i - 1])
+                && (i == 1 || (tt[i - 2] != "FN" && tt[i - 2] != "DOT"))) { f = L.fnAt[tv[i - 1]]; }
+            int n = 1;
+            if (tt[i + 1] == "RPAREN") { n = 0; }
+            bool nm = tt[i + 1] == "IDENT" && tt[i + 2] == "COLON";
+            if (d < len(call)) { call[d] = f; args[d] = n; named[d] = nm; }
+            else { call.push(f); args.push(n); named.push(nm); }
+            d = d + 1;
+        }
+        if (t == "COMMA" && d > 0) {
+            args[d - 1] = args[d - 1] + 1;
+            if (tt[i + 1] == "IDENT" && tt[i + 2] == "COLON") { named[d - 1] = true; }
+        }
+        if ((t == "RPAREN" || t == "RBRACKET" || t == "RBRACE") && d > 0) {
+            d = d - 1;
+            if (call[d] >= 0 && !named[d]) {
+                int p0 = L.fnP0[call[d]];
+                int k = args[d];
+                while (k < L.fnPN[call[d]] && L.pDef[p0 + k] >= 0) {
+                    if (k > 0) { emit(L, "COMMA", ","); }
+                    int j = L.pDef[p0 + k];
+                    while (tt[j] != "COMMA" && tt[j] != "RPAREN" && tt[j] != "EOF") {
+                        int e = j + 1;
+                        if (tt[j] == "LPAREN" || tt[j] == "LBRACKET" || tt[j] == "LBRACE") { e = pastClose(tt, j); }
+                        keepTo(L, j, e);
+                        j = e;
+                    }
+                    k = k + 1;
+                }
+            }
+        }
+        keep(L, i);
+        i = i + 1;
+    }
+    padEnd(ot, ov);
+}
+
+// ── entry ───────────────────────────────────────────────────
+
+// Lowers the tokens (tt, tv) into (ot, ov). What is wrong goes to `errs`.
+fn lowerTokens(string[] tt, string[] tv, string[] ot, string[] ov, string[] errs) -> void ={
+    string[] at = [];
+    string[] av = [];
+    string[] nt = [];
+    string[] nv = [];
+    bool mods = dropModules(tt, tv, nt, nv);
+    padEnd(nt, nv);
+    if (mods) { sameNames(nt, nv, errs); }
+    expandAliases(nt, nv, at, av, errs);
+    if (len(errs) > 0) { return; }
+    if (hasLabels(at)) {
+        string[] lt = [];
+        string[] lv = [];
+        lowerLabels(at, av, lt, lv, errs);
+        padEnd(lt, lv);
+        at = lt;
+        av = lv;
+    }
+    if (len(errs) > 0) { return; }
+    Low L = newLow(at, av, ot, ov, errs, mods);
+    declare(L);
+    int i = 0;
+    while (L.tt[i] != "EOF") { i = lwStmt(L, i); }
+    i = 0;
+    while (i < len(L.xt)) { ot.push(L.xt[i]); ov.push(L.xv[i]); i = i + 1; }
+    ot.push("EOF");
+    ov.push("");
+}
