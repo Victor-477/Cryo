@@ -1,0 +1,337 @@
+// ============================================================
+//  Cryo Standard Library — Brazilian payments (`@std/payments.cryo`)
+//
+//    Pix      BR Code ("Pix copia e cola"): static, with the key in it, and
+//             dynamic, with the URL a bank gives. Reads them back too.
+//    Boleto   barcode (44 digits) <-> typed line (47 or 48 digits), with
+//             every check digit, amount and due date.
+//    Late     fine and interest on an overdue amount, in cents.
+//
+//  Money is an integer number of cents. Nothing here talks to a bank: a
+//  static Pix is paid straight to the key, and only the bank statement (or
+//  its API) says that it was paid. Draw the code with `@std/qr.cryo`.
+//
+//  Usage:
+//      import "@std/payments.cryo"
+//      string code = pix_code("financeiro@acme.com.br", "Acme Ltda", "Recife", 15990, "NF123", "");
+//      map<string,string> b = boleto_read("00190500954014481606906809350314337370000000100", "2007-12-01");
+//      print(b["amount_cents"] + " " + b["due"]);      // 100 2007-12-31
+// ============================================================
+
+import "@std/text.cryo"
+import "@std/validate.cryo"
+
+const string _PAY_AN = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+fn _pay_only(string s, string allowed) -> string ={
+    string r = "";
+    for (string c in chars(s)) { if (contains(allowed, c)) { r = r + c; } }
+    return r;
+}
+
+fn _pay_digits(string s) -> bool ={
+    return len(s) > 0 && _pay_only(s, "0123456789") == s;
+}
+
+// Printable ASCII, accents folded: some bank apps refuse anything else.
+fn _pay_ascii(string s, int max) -> string ={
+    return trim(substr(trim(_pay_only(text_unaccent(s), _PAY_ASCII)), 0, max));
+}
+
+const string _PAY_ASCII = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+/// CRC-16/CCITT-FALSE (polynomial 1021, start FFFF) of an ASCII text, as four
+/// upper case hexadecimal digits. It is the last field of a BR Code.
+pub fn crc16(string s) -> string ={
+    int crc = 65535;
+    for (string c in chars(s)) {
+        int code = find(_PAY_ASCII, c);
+        if (code < 0) { throw("crc16: only printable ASCII"); }
+        crc = crc ^ ((code + 32) << 8);
+        for (int b = 0; b < 8; b++) {
+            crc = crc << 1;
+            if (crc > 65535) { crc = (crc ^ 4129) & 65535; }
+        }
+    }
+    string hex = "0123456789ABCDEF";
+    string r = "";
+    for (int n = 12; n >= 0; n = n - 4) { r = r + substr(hex, (crc >> n) & 15, 1); }
+    return r;
+}
+
+// ── Pix ──────────────────────────────────────────────────────
+
+/// "cpf", "cnpj", "phone", "email", "random" or "" when it is no Pix key.
+/// A phone needs the country code (+55...), or it could be read as a CPF.
+pub fn pix_key_type(string key) -> string ={
+    string k = trim(key);
+    if (starts_with(k, "+")) {
+        string d = _pay_only(k, "0123456789");
+        if (_pay_only(k, "+0123456789 ()-") != k || !starts_with(d, "55")) { return ""; }
+        return len(d) == 12 || len(d) == 13 ? "phone" : "";
+    }
+    if (is_cpf(k)) { return "cpf"; }
+    if (is_cnpj(k)) { return "cnpj"; }
+    if (is_uuid(k)) { return "random"; }
+    if (is_email(k) && len(k) <= 77) { return "email"; }
+    return "";
+}
+
+/// The key as the Pix directory stores it: no punctuation in a document or
+/// phone, lower case in an e-mail or random key. "" when it is no Pix key.
+pub fn pix_key(string key) -> string ={
+    string t = pix_key_type(key);
+    string k = trim(key);
+    if (t == "cpf") { return _pay_only(k, "0123456789"); }
+    if (t == "cnpj") { return _pay_only(upper(k), _PAY_AN); }
+    if (t == "phone") { return "+" + _pay_only(k, "0123456789"); }
+    if (t == "") { return ""; }
+    return lower(k);
+}
+
+fn _pay_tlv(string id, string value) -> string ={
+    if (len(value) > 99) { throw("pix: field " + id + " is longer than 99 characters"); }
+    return id + pad_start(to_string(len(value)), 2, "0") + value;
+}
+
+fn _pay_brcode(string method, string account, string name, string city, int cents, string txid) -> string ={
+    string who = _pay_ascii(name, 25);
+    string place = _pay_ascii(city, 15);
+    if (who == "" || place == "") { throw("pix: the receiver's name and city are required"); }
+    if (cents < 0 || cents > 999999999999) { throw("pix: invalid amount"); }
+    string s = "000201" + method + _pay_tlv("26", _pay_tlv("00", "br.gov.bcb.pix") + account) + "52040000" + "5303986";
+    if (cents > 0) {
+        s = s + _pay_tlv("54", to_string(cents / 100) + "." + pad_start(to_string(cents % 100), 2, "0"));
+    }
+    s = s + "5802BR" + _pay_tlv("59", who) + _pay_tlv("60", place) + _pay_tlv("62", _pay_tlv("05", txid)) + "6304";
+    return s + crc16(s);
+}
+
+/// The static BR Code of a key. `cents` 0 lets the payer choose the amount.
+/// `txid` (up to 25 letters and digits, "" for none) comes back in the
+/// statement; `info` is shown to the payer. Throws when a field is invalid.
+pub fn pix_code(string key, string name, string city, int cents, string txid, string info) -> string ={
+    string k = pix_key(key);
+    if (k == "") { throw("pix: invalid key"); }
+    if (len(txid) > 25 || _pay_only(upper(txid), _PAY_AN) != upper(txid)) {
+        throw("pix: txid takes up to 25 letters and digits");
+    }
+    string account = _pay_tlv("01", k);
+    string note = _pay_ascii(info, 99 - 18 - len(account) - 4);
+    if (note != "") { account = account + _pay_tlv("02", note); }
+    return _pay_brcode("", account, name, city, cents, txid == "" ? "***" : txid);
+}
+
+/// The dynamic BR Code of a charge registered at a bank: `url` is the
+/// `location` its Pix API answered. The amount is read from the bank.
+pub fn pix_code_url(string url, string name, string city) -> string ={
+    string u = trim(url);
+    if (starts_with(lower(u), "https://")) { u = substr(u, 8, len(u)); }
+    if (u == "" || len(u) > 77 || contains(u, " ")) { throw("pix: invalid location"); }
+    return _pay_brcode("010212", _pay_tlv("25", u), name, city, 0, "***");
+}
+
+// id -> value of a TLV text; the key "error" says that it is malformed.
+fn _pay_fields(string s) -> map<string, string> ={
+    map<string, string> r = {};
+    int i = 0;
+    while (i < len(s)) {
+        string size = substr(s, i + 2, 2);
+        if (i + 4 > len(s) || !_pay_digits(size) || i + 4 + to_int(size) > len(s)) { r["error"] = "malformed"; return r; }
+        r[substr(s, i, 2)] = substr(s, i + 4, to_int(size));
+        i = i + 4 + to_int(size);
+    }
+    return r;
+}
+
+fn _pay_get(map<string, string> m, string k) -> string ={
+    return has(m, k) ? m[k] : "";
+}
+
+/// Reads a "copia e cola". Never throws: `error` is "" when the code is good,
+/// and then there are `key` (static) or `url` (dynamic), `name`, `city`,
+/// `amount_cents` ("0" when open), `txid` and `info`.
+pub fn pix_read(string code) -> map<string, string> ={
+    map<string, string> r = {"error": "", "key": "", "url": "", "name": "", "city": "", "amount_cents": "0", "txid": "", "info": ""};
+    string s = trim(code);
+    if (len(s) < 20 || len(s) > 512) { r["error"] = "not a BR Code"; return r; }
+    for (string c in chars(s)) {
+        if (!contains(_PAY_ASCII, c)) { r["error"] = "only ASCII is accepted"; return r; }
+    }
+    map<string, string> f = _pay_fields(s);
+    if (has(f, "error") || _pay_get(f, "00") != "01") { r["error"] = "not a BR Code"; return r; }
+    if (substr(s, len(s) - 8, 4) != "6304" || crc16(substr(s, 0, len(s) - 4)) != upper(substr(s, len(s) - 4, 4))) {
+        r["error"] = "wrong check code: a character was lost or changed";
+        return r;
+    }
+    // the account may be in any of the templates 26 to 51
+    map<string, string> acc = {};
+    for (int id = 26; id <= 51; id++) {
+        map<string, string> t = _pay_fields(_pay_get(f, to_string(id)));
+        if (lower(_pay_get(t, "00")) == "br.gov.bcb.pix") { acc = t; break; }
+    }
+    if (_pay_get(acc, "01") == "" && _pay_get(acc, "25") == "") { r["error"] = "it is not a Pix"; return r; }
+    string v = _pay_get(f, "54");
+    if (v != "") {
+        string[] p = split(v, ".");
+        string dec = len(p) == 2 ? p[1] : "";
+        if (len(p) > 2 || len(dec) > 2 || !_pay_digits(p[0] + dec) || len(v) > 13) { r["error"] = "invalid amount"; return r; }
+        r["amount_cents"] = to_string(to_int("0" + p[0]) * 100 + to_int(pad_end(dec, 2, "0")));
+    }
+    r["key"] = _pay_get(acc, "01");
+    r["url"] = _pay_get(acc, "25");
+    r["info"] = _pay_get(acc, "02");
+    r["name"] = _pay_get(f, "59");
+    r["city"] = _pay_get(f, "60");
+    string txid = _pay_get(_pay_fields(_pay_get(f, "62")), "05");
+    r["txid"] = txid == "***" ? "" : txid;
+    return r;
+}
+
+// ── Boleto ───────────────────────────────────────────────────
+
+fn _pay_mod10(string s) -> string ={
+    int total = 0;
+    int w = 2;
+    for (int i = len(s) - 1; i >= 0; i--) {
+        int v = to_int(substr(s, i, 1)) * w;
+        total = total + v / 10 + v % 10;
+        w = 3 - w;
+    }
+    return to_string((10 - total % 10) % 10);
+}
+
+// Weights 2 to 9 from the right. In a bank boleto the digit is never 0; in a
+// utility or tax bill the remainders 0 and 1 give 0.
+fn _pay_mod11(string s, bool bank) -> string ={
+    int total = 0;
+    int w = 2;
+    for (int i = len(s) - 1; i >= 0; i--) {
+        total = total + to_int(substr(s, i, 1)) * w;
+        w = w == 9 ? 2 : w + 1;
+    }
+    int d = 11 - total % 11;
+    if (d >= 10) { return bank ? "1" : "0"; }
+    return to_string(d);
+}
+
+fn _pay_bill_digit(string kind, string s) -> string ={
+    return kind == "6" || kind == "7" ? _pay_mod10(s) : _pay_mod11(s, false);
+}
+
+fn _pay_days(int y, int m, int d) -> int ={         // since 1970-01-01
+    int yy = m <= 2 ? y - 1 : y;
+    int mm = m <= 2 ? m + 9 : m - 3;
+    int era = yy / 400;
+    int yoe = yy - era * 400;
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mm + 2) / 5 + d - 1 - 719468;
+}
+
+fn _pay_iso(int days) -> string ={
+    int z = days + 719468;
+    int era = z / 146097;
+    int doe = z - era * 146097;
+    int yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int mp = (5 * doy + 2) / 153;
+    int m = mp < 10 ? mp + 3 : mp - 9;
+    int y = yoe + era * 400 + (m <= 2 ? 1 : 0);
+    return pad_start(to_string(y), 4, "0") + "-" + pad_start(to_string(m), 2, "0") + "-" + pad_start(to_string(doy - (153 * mp + 2) / 5 + 1), 2, "0");
+}
+
+fn _pay_day_of(string iso) -> int ={
+    return _pay_days(to_int(substr(iso, 0, 4)), to_int(substr(iso, 5, 2)), to_int(substr(iso, 8, 2)));
+}
+
+// The factor has four digits: it reached 9999 on 2025-02-21 and restarted at
+// 1000. The code does not say which round it is in, so take the date nearest
+// to `today`.
+fn _pay_due(int factor, string today) -> string ={
+    if (factor < 1000) { return ""; }
+    int day = _pay_days(1997, 10, 7) + factor;
+    int now = _pay_day_of(today);
+    while (day + 4500 < now) { day = day + 9000; }
+    return _pay_iso(day);
+}
+
+/// The 44 digit barcode of a typed line, or "" when a check digit is wrong.
+/// Punctuation and spaces are ignored; a barcode comes back as it is.
+pub fn boleto_barcode(string line) -> string ={
+    string d = _pay_only(line, "0123456789");
+    if (_pay_only(line, "0123456789 .-\t\n\r") != line) { return ""; }
+    string code = "";
+    if (len(d) == 44) { code = d; }
+    else if (len(d) == 47 && !starts_with(d, "8")) {
+        if (_pay_mod10(substr(d, 0, 9)) != substr(d, 9, 1)) { return ""; }
+        if (_pay_mod10(substr(d, 10, 10)) != substr(d, 20, 1)) { return ""; }
+        if (_pay_mod10(substr(d, 21, 10)) != substr(d, 31, 1)) { return ""; }
+        code = substr(d, 0, 4) + substr(d, 32, 15) + substr(d, 4, 5) + substr(d, 10, 10) + substr(d, 21, 10);
+    } else if (len(d) == 48 && starts_with(d, "8")) {
+        for (int i = 0; i < 4; i++) {
+            string part = substr(d, i * 12, 11);
+            if (_pay_bill_digit(substr(d, 2, 1), part) != substr(d, i * 12 + 11, 1)) { return ""; }
+            code = code + part;
+        }
+    } else { return ""; }
+    if (starts_with(code, "8")) {
+        if (!contains("6789", substr(code, 2, 1))) { return ""; }
+        return _pay_bill_digit(substr(code, 2, 1), substr(code, 0, 3) + substr(code, 4, 40)) == substr(code, 3, 1) ? code : "";
+    }
+    return _pay_mod11(substr(code, 0, 4) + substr(code, 5, 39), true) == substr(code, 4, 1) ? code : "";
+}
+
+/// The typed line of a barcode, with its usual punctuation; "" if invalid.
+pub fn boleto_line(string barcode) -> string ={
+    string c = boleto_barcode(barcode);
+    if (c == "") { return ""; }
+    if (starts_with(c, "8")) {
+        string[] parts = [];
+        for (int i = 0; i < 4; i++) {
+            string p = substr(c, i * 11, 11);
+            parts.push(p + "-" + _pay_bill_digit(substr(c, 2, 1), p));
+        }
+        return join(parts, " ");
+    }
+    string a = substr(c, 0, 4) + substr(c, 19, 5);
+    string b = substr(c, 24, 10);
+    string e = substr(c, 34, 10);
+    a = a + _pay_mod10(a);
+    b = b + _pay_mod10(b);
+    e = e + _pay_mod10(e);
+    return substr(a, 0, 5) + "." + substr(a, 5, 5) + " " + substr(b, 0, 5) + "." + substr(b, 5, 6) + " "
+         + substr(e, 0, 5) + "." + substr(e, 5, 6) + " " + substr(c, 4, 1) + " " + substr(c, 5, 14);
+}
+
+/// Reads a typed line or barcode. Never throws: `error` is "" when it is good,
+/// and then there are `kind` ("bank" or "bill": utilities and taxes),
+/// `barcode`, `line`, `bank` (its three digits, "" in a bill), `amount_cents`
+/// ("0" when the code has none) and `due` (YYYY-MM-DD, "" when it has none).
+/// `today` (YYYY-MM-DD) settles the round of the four digit date.
+pub fn boleto_read(string text, string today) -> map<string, string> ={
+    map<string, string> r = {"error": "", "kind": "", "barcode": "", "line": "", "bank": "", "amount_cents": "0", "due": ""};
+    if (!is_iso_date(today)) { r["error"] = "today must be YYYY-MM-DD"; return r; }
+    string c = boleto_barcode(text);
+    if (c == "") { r["error"] = "a digit is missing or wrong"; return r; }
+    r["barcode"] = c;
+    r["line"] = boleto_line(c);
+    if (starts_with(c, "8")) {
+        r["kind"] = "bill";
+        // 7 and 9 carry a reference quantity there, not reais
+        if (contains("68", substr(c, 2, 1))) { r["amount_cents"] = to_string(to_int(substr(c, 4, 11))); }
+        return r;
+    }
+    r["kind"] = "bank";
+    r["bank"] = substr(c, 0, 3);
+    r["due"] = _pay_due(to_int(substr(c, 5, 4)), today);
+    r["amount_cents"] = to_string(to_int(substr(c, 9, 10)));
+    return r;
+}
+
+// ── Late payment ─────────────────────────────────────────────
+
+/// Fine plus simple interest, in cents, on an amount `days` overdue. Both rates
+/// in hundredths of a percent: 200 is a 2% fine, 100 is 1% a month (30 days).
+pub fn late_charge(int cents, int days, int fine, int monthly) -> int ={
+    if (days <= 0 || cents <= 0) { return 0; }
+    return (cents * fine + 5000) / 10000 + (cents * monthly * days + 150000) / 300000;
+}

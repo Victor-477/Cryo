@@ -1,0 +1,90 @@
+// python burnout/cryoc.py test cryo/lib/tests/ --backend pyro|go|node|python
+import "@std/testing.cryo"
+import "@std/payments.cryo"
+import "@std/qr.cryo"
+
+// The example of the Central Bank's manual of standards, checksum included.
+const string MANUAL = "00020126580014br.gov.bcb.pix0136123e4567-e12b-12d1-a456-4266554400005204000053039865802BR5913Fulano de Tal6008BRASILIA62070503***63041D3D"
+const string LINE = "00190.50095 40144.816069 06809.350314 3 37370000000100"
+
+fn refused(string key, string name, int cents, string txid) -> bool ={
+    try { pix_code(key, name, "Recife", cents, txid, ""); } catch (string e) { return starts_with(e, "pix: "); }
+    return false;
+}
+
+test fn pix_static_code() ={
+    assert_eq(crc16("123456789"), "29B1", "the check value of CRC-16/CCITT-FALSE");
+    assert_eq(pix_code("123E4567-e12b-12d1-a456-426655440000", "Fulano de Tal", "BRASILIA", 0, "", ""), MANUAL, "manual");
+    string code = pix_code("529.982.247-25", "José & Filhos Indústria Mecânica", "São José dos Campos", 1234567, "NF12p1", "Parcela 1/3 ç");
+    map<string, string> r = pix_read(code);
+    assert_eq(r["error"], "", "reads what it writes");
+    assert_eq(r["key"] + "|" + r["name"] + "|" + r["city"], "52998224725|Jose & Filhos Industria M|Sao Jose dos Ca", "folded and cut");
+    assert_eq(r["amount_cents"] + "|" + r["txid"] + "|" + r["info"], "1234567|NF12p1|Parcela 1/3 c", "amount, txid, info");
+    assert_true(contains(code, "540812345.67"), "amount with two decimals");
+    assert_true(contains(pix_code("a@b.com", "A", "B", 5, "", ""), "54040.05"), "cents alone");
+    assert_true(len(pix_code(repeat("a", 60) + "@example.com", "A", "B", 5, "", repeat("x", 200))) > 0, "info cut to what fits");
+    assert_true(refused("123", "A", 0, "") && refused("a@b.com", "", 0, "") && refused("a@b.com", "A", -1, ""), "refusals");
+    assert_true(refused("a@b.com", "A", 0, "NF-1") && refused("a@b.com", "A", 0, repeat("a", 26)), "txid");
+}
+
+test fn pix_reads_and_refuses() ={
+    map<string, string> d = pix_read(pix_code_url("https://pix.example.com/v2/9d36b84f", "Fulano", "Recife"));
+    assert_eq(d["error"] + d["url"] + d["key"], "pix.example.com/v2/9d36b84f", "dynamic");
+    assert_eq(pix_read(" " + MANUAL + "\n")["txid"], "", "*** is no txid");
+    assert_true(pix_read(replace(MANUAL, "Fulano", "Fulana"))["error"] != "", "a changed letter");
+    for (string bad in ["", "00020126", MANUAL + "0", substr(MANUAL, 0, 100), repeat("9", 200), repeat("ç", 100)]) {
+        assert_true(pix_read(bad)["error"] != "", "bad code " + bad);
+    }
+}
+
+test fn pix_keys() ={
+    assert_eq(pix_key("+55 (81) 98765-4321"), "+5581987654321", "phone");
+    assert_eq(pix_key("12.abc.345/01DE-35"), "12ABC34501DE35", "alphanumeric cnpj");
+    assert_eq(pix_key(" Financeiro@Acme.com.br "), "financeiro@acme.com.br", "email");
+    assert_eq(pix_key_type("52998224725"), "cpf", "cpf");
+    assert_eq(pix_key("(81) 98765-4321") + pix_key("") + pix_key("+1 212 555 0100") + pix_key("529.982.247-26"), "", "no key");
+}
+
+test fn boleto_lines() ={
+    map<string, string> b = boleto_read(LINE, "2007-12-01");
+    assert_eq(b["error"] + b["barcode"], "00193373700000001000500940144816060680935031", "typed line to barcode");
+    assert_eq(b["bank"] + " " + b["due"] + " " + b["amount_cents"] + " " + b["kind"], "001 2007-12-31 100 bank", "fields");
+    assert_eq(boleto_line(b["barcode"]), LINE, "and back");
+    assert_eq(boleto_read(LINE, "2026-12-27")["due"], "2032-08-21", "the date factor restarted in 2025");
+    // one digit changed anywhere is caught
+    string d = replace(replace(LINE, ".", ""), " ", "");
+    for (int i = 0; i < 47; i++) {
+        string other = substr(d, i, 1) == "7" ? "1" : "7";
+        assert_eq(boleto_barcode(substr(d, 0, i) + other + substr(d, i + 1, 47)), "", "digit " + to_string(i));
+    }
+    // a utility bill: 48 digits, modulo 10
+    string bill = "";
+    string body = "4600000153200971002012345678901234567890" ;
+    for (string dv in chars("0123456789")) {
+        string c = substr("836", 0, 3) + dv + body;
+        if (boleto_barcode(c) != "") { bill = c; }
+    }
+    map<string, string> u = boleto_read(boleto_line(bill), "2026-12-27");
+    assert_eq(u["error"] + u["kind"] + u["barcode"], "bill" + bill, "bill, there and back");
+    assert_eq(u["amount_cents"] + u["due"], "46000001532", "amount, no due date");
+    assert_true(boleto_read("abc", "2026-12-27")["error"] != "" && boleto_read(LINE, "hoje")["error"] != "", "junk");
+}
+
+test fn late_charges() ={
+    assert_eq(late_charge(10000, 30, 200, 100), 300, "2% and 1% a month");
+    assert_eq(late_charge(10000, 1, 200, 100), 203, "one day");
+    assert_eq(late_charge(10000, 0, 200, 100) + late_charge(0, 9, 200, 100), 0, "not overdue");
+}
+
+test fn qr_symbols() ={
+    // compared module by module with another encoder
+    assert_eq(sha256(join(qr_matrix("CRYO"), "")), "98eb1fd16eacf3a7d88b428758e111b3dd85cbeb4a6ddcda203215038e3c99ef", "version 1");
+    assert_eq(sha256(join(qr_matrix(MANUAL), "")), "17c7a52a52781358b6047153c8187bba316aaf63e0b07ae4ab98b714b5e74c66", "a Pix code");
+    assert_eq(len(qr_matrix("ação €")), 21, "UTF-8 bytes");
+    assert_eq(len(qr_matrix(repeat("x", 14))) + len(qr_matrix(repeat("x", 15))), 46, "smallest that fits");
+    assert_true(starts_with(qr_svg("x", 200), "<svg xmlns=") && contains(qr_svg("x", 200), "viewBox=\"0 0 29 29\""), "svg");
+    assert_eq(len(split(qr_text("x"), "\n")), 25, "terminal");
+    bool too_long = false;
+    try { qr_matrix(repeat("x", 2332)); } catch (string e) { too_long = contains(e, "2331"); }
+    assert_true(too_long, "too long");
+}
