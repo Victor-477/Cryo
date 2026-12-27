@@ -70,7 +70,7 @@ _TAINT_SOURCES = {
     'input', 'input_int', 'input_num', 'pyro_read',
     'pyro_args', 'pyro_env',
     'http_get', 'http_post',
-    'llm', 'agent', 'http_request',
+    'llm', 'agent', 'http_request', 'http_poll',
     # 11.15 — the natives added in 11.6-11.8 are untrusted sources too. Their
     # absence meant a program built entirely on the newer I/O audited clean.
     'read_file', 'exec',
