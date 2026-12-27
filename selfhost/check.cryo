@@ -1,0 +1,580 @@
+// ============================================================
+//  Cryo self-hosted type checker
+//
+//  What a type says, and what is wrong with a program because of it: the rules
+//  of the reference (Cryo/typecheck.py), in its words. lower.cryo reads the
+//  program and knows the type of each expression; it asks the functions here
+//  whether a value fits where it goes, what an operator gives, and which names
+//  a condition proves not to be null.
+//
+//  A type is its text, as the program writes it. "" (or `any`) is a type
+//  nobody can tell, and it fits everywhere: a false alarm is worse than a
+//  miss. "null" is the type of `null` itself.
+//
+//  `Low`, the state these functions share, is declared in lower.cryo, which
+//  imports this file.
+// ============================================================
+
+// ── types, as text ──────────────────────────────────────────
+
+import "semantic.cryo"
+
+fn known(string ty) -> bool ={
+    return ty != "" && ty != "any";
+}
+fn orAny(string ty) -> string ={
+    if (ty == "" || ty == "null") { return "any"; }
+    return ty;
+}
+
+// The result of a function type takes the suffix: `fn()->int?` is a function
+// that returns an optional, and `(fn()->int)?` is the optional function.
+fn isOpt(string s) -> bool ={
+    return ends_with(s, "?") && !starts_with(s, "fn(");
+}
+fn bare(string s) -> string ={
+    if (starts_with(s, "(") && ends_with(s, ")")) { return substr(s, 1, len(s) - 2); }
+    return s;
+}
+fn noOpt(string s) -> string ={
+    if (isOpt(s)) { return bare(substr(s, 0, len(s) - 1)); }
+    return s;
+}
+fn withSuffix(string s, string suffix) -> string ={
+    if (starts_with(s, "fn(")) { return "(" + s + ")" + suffix; }
+    return s + suffix;
+}
+fn optOf(string s) -> string ={
+    if (!known(s) || s == "null") { return ""; }
+    if (isOpt(s)) { return s; }
+    return withSuffix(s, "?");
+}
+
+// Position of the first ',' of `s` from `from` that is not inside <…> or (…).
+fn topComma(string s, int from) -> int ={
+    int depth = 0;
+    int i = from;
+    while (i < len(s)) {
+        string c = s[i];
+        if (c == "<" || c == "(") { depth = depth + 1; }
+        else if (c == ")") { depth = depth - 1; }
+        else if (c == ">") { if (s[i - 1] != "-") { depth = depth - 1; } }
+        else if (c == "," && depth == 0) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// What a map is keyed by, "" for anything else.
+fn keyOf(string ty) -> string ={
+    string s = noOpt(ty);
+    if (!starts_with(s, "map<") || !ends_with(s, ">")) { return ""; }
+    int c = topComma(s, 4);
+    if (c < 0) { return ""; }
+    return substr(s, 4, c - 4);
+}
+
+fn isArr(string ty) -> bool ={
+    string s = noOpt(ty);
+    return ends_with(s, "[]") && !starts_with(s, "fn(");
+}
+
+// What indexing a value of type `ty` gives.
+fn elemOf(string ty) -> string ={
+    string s = noOpt(ty);
+    if (s == "string") { return s; }
+    if (starts_with(s, "fn(")) { return ""; }
+    if (ends_with(s, "[]")) { return bare(substr(s, 0, len(s) - 2)); }
+    if (keyOf(s) == "") { return ""; }
+    int c = topComma(s, 4);
+    return substr(s, c + 1, len(s) - c - 2);
+}
+
+// `fn(A, B)->R` is read from the left: its parameters, then what follows the
+// arrow.
+fn paramsOf(string ty) -> string[] ={
+    string[] ps = [];
+    if (!starts_with(ty, "fn(")) { return ps; }
+    int depth = 0;
+    int a = 3;
+    int i = 2;
+    while (i < len(ty)) {
+        string c = ty[i];
+        if (c == "(" || c == "<") { depth = depth + 1; }
+        else if (c == ">" && ty[i - 1] != "-") { depth = depth - 1; }
+        else if (c == "," && depth == 1) { ps.push(substr(ty, a, i - a)); a = i + 1; }
+        else if (c == ")") {
+            depth = depth - 1;
+            if (depth == 0) {
+                if (i > a) { ps.push(substr(ty, a, i - a)); }
+                return ps;
+            }
+        }
+        i = i + 1;
+    }
+    return ps;
+}
+fn paramOf(string ty, int k) -> string ={
+    string[] ps = paramsOf(ty);
+    if (k < len(ps)) { return ps[k]; }
+    return "";
+}
+// What calling a value of type `fn(…)->R` gives.
+fn resultOf(string ty) -> string ={
+    if (!starts_with(ty, "fn(")) { return ""; }
+    int depth = 0;
+    int i = 2;
+    while (i < len(ty)) {
+        if (ty[i] == "(") { depth = depth + 1; }
+        if (ty[i] == ")") {
+            depth = depth - 1;
+            if (depth == 0) {
+                if (i + 3 >= len(ty)) { return "void"; }
+                return substr(ty, i + 3, len(ty) - i - 3);
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// A type as the checker compares it: every name it cannot vouch for — a
+// generic, a type parameter, a trait — becomes `any`, and `any` alone is "".
+fn norm(Low L, string ty) -> string ={
+    if (ty == "int" || ty == "string" || ty == "bool" || ty == "number" || ty == "null" || ty == "") { return ty; }
+    map<string,string> seen = L.normed;
+    if (has(seen, ty)) { return seen[ty]; }
+    string r = normText(L, ty);
+    if (r == "any") { r = ""; }
+    seen[ty] = r;
+    return r;
+}
+fn normText(Low L, string ty) -> string ={
+    if (isOpt(ty)) {
+        string o = normText(L, noOpt(ty));
+        if (o == "any") { return o; }            // `any?` says no more than `any`
+        return withSuffix(o, "?");
+    }
+    string s = bare(ty);
+    if (starts_with(s, "fn(")) {
+        string[] ps = paramsOf(s);
+        string r = "fn(";
+        int i = 0;
+        while (i < len(ps)) {
+            if (i > 0) { r = r + ","; }
+            r = r + normText(L, ps[i]);
+            i = i + 1;
+        }
+        return r + ")->" + normText(L, resultOf(s));
+    }
+    if (ends_with(s, "[]")) { return withSuffix(normText(L, elemOf(s)), "[]"); }
+    if (keyOf(s) != "") { return "map<" + normText(L, keyOf(s)) + "," + normText(L, elemOf(s)) + ">"; }
+    if (starts_with(s, "future<") && ends_with(s, ">")) {
+        return "future<" + normText(L, substr(s, 7, len(s) - 8)) + ">";
+    }
+    if (s == "int" || s == "string" || s == "bool" || s == "number" || s == "void") { return s; }
+    if (has(L.stAt, s) || has(L.enAt, s)) { return s; }
+    return "any";
+}
+
+// An enum whose members carry nothing is an integer on every backend.
+fn plainEnum(Low L, string ty) -> bool ={
+    return has(L.enAt, ty) && !L.enData[L.enAt[ty]];
+}
+
+fn shapeOf(string s) -> string ={
+    if (starts_with(s, "fn(")) { return "fn"; }
+    if (ends_with(s, "[]")) { return "array"; }
+    if (starts_with(s, "map<")) { return "map"; }
+    if (starts_with(s, "future<")) { return "future"; }
+    return "name";
+}
+
+// May a `src` go where a `dst` is declared? Both as norm() gives them. `deep`
+// is set inside a container, where an int does NOT become a number: an int[]
+// handed over as number[] is not rebuilt.
+fn compat(Low L, string src, string dst, bool deep) -> bool ={
+    if (!known(src) || !known(dst) || src == dst || src == "null") { return true; }
+    string a = noOpt(src);
+    string b = noOpt(dst);
+    if (a == b) { return true; }
+    if (a == "int" && b == "number") { return !deep; }
+    if (a == "int" && plainEnum(L, b)) { return true; }
+    if (b == "int" && plainEnum(L, a)) { return true; }
+    string k = shapeOf(a);
+    if (k != shapeOf(b)) { return false; }
+    if (k == "array") { return compat(L, elemOf(a), elemOf(b), true); }
+    if (k == "map") { return compat(L, keyOf(a), keyOf(b), true) && compat(L, elemOf(a), elemOf(b), true); }
+    if (k == "future") { return compat(L, substr(a, 7, len(a) - 8), substr(b, 7, len(b) - 8), true); }
+    if (k == "fn") {
+        string[] p = paramsOf(a);
+        string[] q = paramsOf(b);
+        if (len(p) != len(q)) { return false; }
+        p.push(resultOf(a));
+        q.push(resultOf(b));
+        int i = 0;
+        while (i < len(p)) {
+            if (!compat(L, p[i], q[i], true) && !compat(L, q[i], p[i], true)) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+    return false;
+}
+
+// The one type that covers both, "" when there is none.
+fn joinTypes(string a, string b) -> string ={
+    if (a == b) { return a; }
+    if (a == "null") { return optOf(b); }
+    if (b == "null") { return optOf(a); }
+    if (!known(a) || !known(b)) { return ""; }
+    if (isOpt(a) || isOpt(b)) { return optOf(joinTypes(noOpt(a), noOpt(b))); }
+    if ((a == "int" && b == "number") || (a == "number" && b == "int")) { return "number"; }
+    if (isArr(a) && isArr(b)) {
+        if (!known(elemOf(a))) { return b; }
+        if (!known(elemOf(b))) { return a; }
+        return "any[]";
+    }
+    return "";
+}
+
+// The builtins whose result has one type, whatever they are given.
+fn builtinType(string n) -> string ={
+    string w = " " + n + " ";
+    if (contains(" len to_int find index_of count sign gcd now_ms monotonic_ms monotonic_us random_int byte_len input_int cpu_count surf_get fbuf_len atomic_load atomic_add db_open db_exec http_start ", w)) { return "int"; }
+    if (contains(" sqrt pow floor ceil round to_number hypot random sin cos tan atan2 exp log input_num fbuf_get ", w)) { return "number"; }
+    if (contains(" to_string upper lower trim replace substr join repeat pad_start pad_end json_encode input url_encode url_decode sha256 hmac_sha256 sha512 pbkdf2_sha256 random_token base64url_encode typeof schema_of digest_b64 pfx_sign ", w)) { return "string"; }
+    if (contains(" has contains starts_with ends_with file_exists is_dir ", w)) { return "bool"; }
+    if (contains(" split list_dir args asset_names ", w)) { return "string[]"; }
+    if (n == "read_bytes") { return "int[]"; }
+    if (contains(" pfx_info http_request http_poll ", w)) { return "map<string,string>"; }
+    if (n == "db_query") { return "map<string,string>[]"; }
+    return "";
+}
+
+// …and those whose result follows their arguments: the first one's type, the
+// second's, and what covers them all.
+fn builtinFrom(string n, string first, string second, string joined) -> string ={
+    if (n == "abs" || n == "min" || n == "max" || n == "clamp") {
+        if (joined == "int" || joined == "number") { return joined; }
+        return "";
+    }
+    if (n == "sort" || n == "reverse" || n == "slice") { return noOpt(first); }
+    if (n == "concat") { return joinTypes(noOpt(first), noOpt(second)); }
+    if (n == "sum" && isArr(first)) {
+        string e = elemOf(first);
+        if (e == "int" || e == "number") { return e; }
+        return "";
+    }
+    if (n == "keys" && keyOf(first) != "") { return keyOf(first) + "[]"; }
+    // what goes through a function has the types the function says
+    string[] ps = paramsOf(second);
+    if ((n == "map" || n == "filter") && len(ps) == 1) { return withSuffix(ps[0], "[]"); }
+    if (n == "reduce" && len(ps) == 2) { return ps[0]; }
+    if ((n == "any" || n == "all") && len(ps) == 1) { return "bool"; }
+    string sig = helperSig(n);
+    if (sig != "") { return resultOf(sig); }
+    return builtinType(n);
+}
+
+// `map(xs, f)` and its kind: f takes the elements, and what it gives back goes
+// where another element, or a condition, does.
+fn throughFn(Low L, string n, string xs, string f) -> void ={
+    if (n != "map" && n != "filter" && n != "reduce" && n != "any" && n != "all" && n != "find_first") { return; }
+    string[] ps = paramsOf(f);
+    if (len(ps) == 0) { return; }
+    fit(L, xs, withSuffix(ps[len(ps) - 1], "[]"), "pass {0} as argument 1 of '" + n + "', which is {1}");
+    string back = "bool";
+    if (n == "map" || n == "reduce") { back = ps[0]; }
+    fit(L, resultOf(f), back, "return {0} from a function that returns {1}");
+}
+
+// ── reporting ───────────────────────────────────────────────
+
+// What is wrong, once: a target or a default can be read twice.
+fn report(Low L, string msg) -> void ={
+    string m = msg;
+    if (L.line > 0) { m = "Line " + to_string(L.line) + ": " + msg; }
+    string[] errs = L.errs;
+    int i = 0;
+    while (i < len(errs)) {
+        if (errs[i] == m) { return; }
+        i = i + 1;
+    }
+    errs.push(m);
+}
+fn wrong(Low L, string msg, string note) -> void ={
+    if (note == "") { report(L, msg); } else { report(L, msg + " — " + note); }
+}
+
+fn min3(int a, int b, int c) -> int ={
+    int m = a;
+    if (b < m) { m = b; }
+    if (c < m) { m = c; }
+    return m;
+}
+
+// Levenshtein's distance, for `did you mean …?`.
+fn editDist(string a, string b) -> int ={
+    int la = len(a);
+    int lb = len(b);
+    if (la == 0) { return lb; }
+    if (lb == 0) { return la; }
+    if (la > 32 || lb > 32) { return 99; }
+    int[] prev = [];
+    int[] curr = [];
+    int j = 0;
+    while (j <= lb) { prev.push(j); curr.push(0); j = j + 1; }
+    int i = 1;
+    while (i <= la) {
+        curr[0] = i;
+        string ca = a[i - 1];
+        j = 1;
+        while (j <= lb) {
+            int cost = 1;
+            if (ca == b[j - 1]) { cost = 0; }
+            curr[j] = min3(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+            j = j + 1;
+        }
+        j = 0;
+        while (j <= lb) { prev[j] = curr[j]; j = j + 1; }
+        i = i + 1;
+    }
+    return prev[lb];
+}
+
+// The name of `cands` closest to `target`, "" when none is close.
+fn closest(string target, string[] cands) -> string ={
+    if (len(target) < 2) { return ""; }
+    string best = "";
+    int bestD = 3;
+    int i = 0;
+    while (i < len(cands)) {
+        string c = cands[i];
+        if (c != target) {
+            int d = editDist(lower(target), lower(c));
+            if (d < bestD) { bestD = d; best = c; }
+        }
+        i = i + 1;
+    }
+    return best;
+}
+fn didYouMean(string target, string[] cands) -> string ={
+    string c = closest(target, cands);
+    if (c == "") { return ""; }
+    return "did you mean `" + c + "`?";
+}
+
+// ── a value where a type was declared ───────────────────────
+
+fn isScalar(string s) -> bool ={
+    return s == "int" || s == "number" || s == "bool" || s == "string";
+}
+fn howToRound() -> string ={
+    return "say how to round it: to_int(…) truncates, round(…)/floor(…)/ceil(…) go to the nearest/lower/upper";
+}
+
+// Says what is wrong with a `src` going where a `dst` is declared. `what` is
+// what the program tried to do, with {0} for the value's type and {1} for the
+// place's.
+fn fit(Low L, string src, string dst, string what) -> void ={
+    if (!known(src) || !known(dst) || src == dst) { return; }
+    string s = norm(L, src);
+    string d = norm(L, dst);
+    if (!known(s) || !known(d) || s == d) { return; }
+    if (s == "null") {
+        if (d == "int" || d == "number" || d == "bool") {
+            misfit(L, what, "null", d, "declare it `" + d + "?` if it can be absent");
+        }
+        return;
+    }
+    bool ok = compat(L, s, d, false);
+    if (isOpt(s) && !isOpt(d) && ok) {
+        misfit(L, what, s + ", which may be null", d,
+               "handle the null first: `x ?? default`, `x!`, or `if (x != null) { … }`");
+        return;
+    }
+    string a = noOpt(s);
+    string b = noOpt(d);
+    if (a == "number" && b == "int") { misfit(L, what, "a number", d, howToRound()); return; }
+    if (ok) { return; }
+    string note = "";
+    if (b == "string" && isScalar(a)) { note = "convert it with to_string(…)"; }
+    if (a == "string" && (b == "int" || b == "number")) { note = "convert it with to_" + b + "(…)"; }
+    misfit(L, what, s, d, note);
+}
+// Would `fit` say nothing?
+fn fits(Low L, string src, string dst) -> bool ={
+    string[] errs = L.errs;
+    string[] quiet = [];
+    L.errs = quiet;
+    fit(L, src, dst, "");
+    L.errs = errs;
+    return len(quiet) == 0;
+}
+fn misfit(Low L, string what, string src, string dst, string note) -> void ={
+    wrong(L, "cannot " + replace(replace(what, "{0}", src), "{1}", dst), note);
+}
+
+fn checkIndex(Low L, string ty) -> void ={
+    string t = norm(L, ty);
+    if (t == "number") { wrong(L, "an array index must be an int, got a number", howToRound()); }
+    if (t == "string" || t == "bool") { wrong(L, "an array index must be an int, got a " + t, ""); }
+}
+
+// ── operators ───────────────────────────────────────────────
+
+fn sameKind(string ty) -> string ={
+    string s = noOpt(ty);
+    if (s == "int" || s == "number") { return "number"; }
+    if (s == "string" || s == "bool") { return s; }
+    return "";
+}
+
+// The type of `a op b`; what does not work is reported.
+fn binop(Low L, string t, string op, string left, string right) -> string ={
+    if (t == "AND" || t == "OR" || t == "LT" || t == "GT" || t == "LEQ" || t == "GEQ") { return "bool"; }
+    string a = norm(L, left);
+    string b = norm(L, right);
+    if (t == "EQ" || t == "NEQ") {
+        string x = sameKind(a);
+        string y = sameKind(b);
+        if (x != "" && y != "" && x != y) {
+            string always = "false";
+            if (t == "NEQ") { always = "true"; }
+            wrong(L, "comparing " + a + " with " + b + " is always " + always, "");
+        }
+        return "bool";
+    }
+    if (t == "PLUS" && (a == "string" || b == "string")) { return "string"; }
+    if (a == "" || b == "") { return ""; }
+    string may = "";
+    if (isOpt(b) || b == "null") { may = b; }
+    if (isOpt(a) || a == "null") { may = a; }
+    if (may != "") {
+        wrong(L, "'" + op + "' on a " + may + ", which may be null",
+              "handle the null first: `x ?? 0`, `x!`, or `if (x != null) { … }`");
+        return "";
+    }
+    bool na = a == "int" || a == "number" || plainEnum(L, a);
+    bool nb = b == "int" || b == "number" || plainEnum(L, b);
+    if (!na || !nb) {
+        wrong(L, "'" + op + "' cannot be applied to " + a + " and " + b, "");
+        return "";
+    }
+    bool frac = a == "number" || b == "number";
+    if (t == "AMP" || t == "PIPE" || t == "CARET" || t == "SHL" || t == "SHR") {
+        if (frac) { wrong(L, "'" + op + "' works on ints, got " + a + " and " + b, ""); }
+        return "int";
+    }
+    if (frac) { return "number"; }
+    return "int";
+}
+
+// ── what a condition proves ─────────────────────────────────
+//
+// The names known not to be null are a text, `|x||o.nota|`, so keeping and
+// restoring them is keeping and restoring one value.
+
+fn holds(string nn, string p) -> bool ={
+    return p != "" && contains(nn, "|" + p + "|");
+}
+fn fact(string p) -> string ={
+    if (p == "") { return ""; }
+    return "|" + p + "|";
+}
+// `name` has another value now: nothing known about it, or its fields, stands.
+fn forget(Low L, string name) -> void ={
+    if (!contains(L.nn, "|" + name)) { return; }
+    string[] ps = split(L.nn, "|");
+    string s = "";
+    int i = 0;
+    while (i < len(ps)) {
+        if (ps[i] != "" && ps[i] != name && !starts_with(ps[i], name + ".")) { s = s + fact(ps[i]); }
+        i = i + 1;
+    }
+    L.nn = s;
+}
+
+// `x` or `x.a.b`, when that is all there is in the tokens [a, b).
+fn pathOf(Low L, int a, int b) -> string ={
+    string[] tt = L.tt;
+    if (a >= b) { return ""; }
+    if (tt[a] == "LPAREN" && tt[b - 1] == "RPAREN") { return pathOf(L, a + 1, b - 1); }
+    if (tt[a] != "IDENT") { return ""; }
+    string p = L.tv[a];
+    int i = a + 1;
+    while (i < b) {
+        if (tt[i] != "DOT" || i + 1 >= b || tt[i + 1] != "IDENT") { return ""; }
+        p = p + "." + L.tv[i + 1];
+        i = i + 2;
+    }
+    return p;
+}
+
+// What is known not to be null once the condition in the tokens [from, end)
+// came out `truth`.
+fn facts(Low L, int from, int end, bool truth) -> string ={
+    string[] tt = L.tt;
+    int a = from;
+    int b = end;
+    while (a < b && tt[a] == "LPAREN" && pastClose(tt, a) == b) { a = a + 1; b = b - 1; }
+    if (a >= b) { return ""; }
+    // the operator that binds the least, and of those the last
+    int at = -1;
+    int least = 99;
+    int i = a;
+    while (i < b) {
+        string t = tt[i];
+        if (t == "LPAREN" || t == "LBRACKET" || t == "LBRACE") { i = pastClose(tt, i); continue; }
+        if (t == "QUESTION" || t == "AS" || t == "PIPE_GT" || t == "FAT_ARROW") { return ""; }
+        if (has(L.prec, t) && L.prec[t] <= least && i > a) { least = L.prec[t]; at = i; }
+        i = i + 1;
+    }
+    if (at < 0) {
+        if (tt[a] == "NOT") { return facts(L, a + 1, b, !truth); }
+        return "";
+    }
+    string op = tt[at];
+    if (op == "AND" || op == "OR") {
+        if ((op == "AND") != truth) { return ""; }
+        return facts(L, a, at, truth) + facts(L, at + 1, b, truth);
+    }
+    if ((op == "NEQ" && truth) || (op == "EQ" && !truth)) {
+        if (at + 2 == b && tt[at + 1] == "NULL") { return fact(pathOf(L, a, at)); }
+        if (at == a + 1 && tt[a] == "NULL") { return fact(pathOf(L, at + 1, b)); }
+        return "";
+    }
+    if (truth && (op == "EQ" || op == "LT" || op == "GT" || op == "LEQ" || op == "GEQ")) {
+        // `x == 3` answers the null question too
+        return fact(pathOf(L, a, at)) + fact(pathOf(L, at + 1, b));
+    }
+    return "";
+}
+
+// ── the names of types ──────────────────────────────────────
+
+// Is every type named in the tokens [a, b) one the program has?
+fn checkType(Low L, int a, int b) -> void ={
+    if (L.open) { return; }                 // a module not read may declare it
+    int i = a;
+    while (i < b) {
+        string n = L.tv[i];
+        if (L.tt[i] == "IDENT" && !has(L.tyAt, n) && !holds(L.tps, n)) {
+            string[] pool = keys(L.tyAt);
+            wrong(L, "unknown type '" + n + "'", didYouMean(n, pool));
+        }
+        i = i + 1;
+    }
+}
+
+// The type parameters of `fn f<T, U>(…)`, `struct S<T>`: `|T||U|`.
+fn typeParams(Low L, int a, int b) -> string ={
+    string s = "";
+    int i = a;
+    while (i < b) {
+        if (L.tt[i] == "IDENT") { s = s + fact(L.tv[i]); }
+        i = i + 1;
+    }
+    return s;
+}

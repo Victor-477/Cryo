@@ -199,6 +199,17 @@ fn span(string[] cs, int start, int n) -> string ={
 
 // tokenizes src filling tt (types) and tv (values); ends with "EOF"
 fn lex(string text, string[] tt, string[] tv) -> void ={
+    int[] tl = [];
+    lexLines(text, tt, tv, tl);
+}
+
+fn breaksIn(string s) -> int ={
+    if (!contains(s, "\n")) { return 0; }
+    return len(split(s, "\n")) - 1;
+}
+
+// …and tl with the line each token starts at, for the messages.
+fn lexLines(string text, string[] tt, string[] tv, int[] tl) -> void ={
     // One element for each character. Indexing the text itself starts from its
     // first byte every time when anything in it is not ASCII: the compiler took
     // half a minute to read its own source.
@@ -206,11 +217,18 @@ fn lex(string text, string[] tt, string[] tv) -> void ={
     int n = len(src);
     int i = 0;
     int angle = 0;
+    int line = 1;
+    int skipped = 0;                    // line breaks inside the token just read
     while (i < n) {
         string c = src[i];
+        if (len(tl) < len(tt)) { tl.push(line); line = line + skipped; skipped = 0; }
 
         // whitespace
-        if (isSpace(c)) { i = i + 1; continue; }
+        if (isSpace(c)) {
+            if (c == "\n") { line = line + 1; }
+            i = i + 1;
+            continue;
+        }
 
         // next character (lookahead)
         string d = "";
@@ -230,24 +248,56 @@ fn lex(string text, string[] tt, string[] tv) -> void ={
         // block comment
         if (c == "/" && d == "*") {
             i = i + 2;
-            while (i + 1 < n && !(src[i] == "*" && src[i + 1] == "/")) { i = i + 1; }
+            while (i + 1 < n && !(src[i] == "*" && src[i + 1] == "/")) {
+                if (src[i] == "\n") { line = line + 1; }
+                i = i + 1;
+            }
             i = i + 2;
             continue;
         }
 
-        // string literal: "…", or """…""" over several lines
-        if (c == "\"") {
-            bool block = d == "\"" && e == "\"";
+        // Code of another language: `>c( … )` is one token, whatever is inside,
+        // and `>math<` a name. As in lexer.py, the word touches the `>`.
+        if (c == ">" && angle == 0 && isAlpha(d)) {
+            int k = i + 1;
+            bool lib = len(tt) > 0 && tt[len(tt) - 1] == "LIBRARY";
+            while (k < n && (isAlnum(src[k]) || contains(":+#./-", src[k]) || (lib && src[k] == " "))) { k = k + 1; }
+            if (k < n && src[k] == "<") {
+                pushTok(tt, tv, "LANG_TAG", trim(span(src, i + 1, k - i - 1)));
+                i = k + 1;
+                continue;
+            }
+            if (k < n && src[k] == "(") {
+                int depth = 1;
+                int start = k + 1;
+                int end = start;
+                while (end < n) {
+                    if (src[end] == "(") { depth = depth + 1; }
+                    if (src[end] == ")") { depth = depth - 1; if (depth == 0) { break; } }
+                    end = end + 1;
+                }
+                string code = span(src, start, end - start);
+                skipped = breaksIn(code);
+                pushTok(tt, tv, "LANG_BLOCK", trim(span(src, i + 1, k - i - 1)) + ":" + code);
+                i = end + 1;
+                continue;
+            }
+        }
+
+        // string literal: "…", '…', or """…""" over several lines
+        if (c == "\"" || c == "'") {
+            bool block = c == "\"" && d == "\"" && e == "\"";
             int start = i + 1;
             if (block) { start = i + 3; }
             int end = start;
             while (end < n) {
                 if (src[end] == "\\") { end = end + 2; continue; }
-                if (src[end] == "\"" && (!block || (end + 2 < n && src[end + 1] == "\"" && src[end + 2] == "\""))) { break; }
+                if (src[end] == c && (!block || (end + 2 < n && src[end + 1] == "\"" && src[end + 2] == "\""))) { break; }
                 end = end + 1;
             }
             if (end > n) { end = n; }
             string raw = span(src, start, end - start);
+            skipped = breaksIn(raw);
             i = end + 1;
             if (block) { raw = blockText(raw); i = end + 3; }
             pushTok(tt, tv, "STR_LIT", unescape(raw));
@@ -398,5 +448,7 @@ fn lex(string text, string[] tt, string[] tv) -> void ={
         // unknown: skip
         i = i + 1;
     }
+    if (len(tl) < len(tt)) { tl.push(line); }
     pushTok(tt, tv, "EOF", "");
+    tl.push(line + skipped);
 }

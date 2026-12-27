@@ -114,7 +114,9 @@ fn afterImport(string trimmed) -> string ={
     return trim(substr(rest, semi + 1, len(rest) - semi - 1));
 }
 
-fn resolveModuleRec(string path, string[] visited) -> string ={
+// `from` gets, for each line of the text returned, the file and the line it was
+// written on ("a.cryo\t12"): an error is shown where the user wrote it.
+fn resolveModuleRec(string path, string[] visited, string[] from) -> string ={
     string np = normPath(path);
     if (strInList(visited, np)) { return ""; }
     visited.push(np);
@@ -131,7 +133,8 @@ fn resolveModuleRec(string path, string[] visited) -> string ={
         string ln = lines[i];
         string tr = trim(ln);
         string imp = extractImportTarget(tr);
-        if (imp == "") { out.push(ln); }
+        string here = np + "\t" + to_string(i + 1);
+        if (imp == "") { out.push(ln); from.push(here); }
         while (imp != "") {
             string subPath = "";
             if (starts_with(imp, "@std/")) {
@@ -143,11 +146,12 @@ fn resolveModuleRec(string path, string[] visited) -> string ={
             } else {
                 subPath = joinPath(baseDir, imp);
             }
-            string subSrc = resolveModuleRec(subPath, visited);
-            if (subSrc != "") { out.push(subSrc); }
+            int before = len(from);
+            string subSrc = resolveModuleRec(subPath, visited, from);
+            if (len(from) > before) { out.push(subSrc); }
             tr = afterImport(tr);
             imp = extractImportTarget(tr);
-            if (imp == "" && tr != "") { out.push(tr); }
+            if (imp == "" && tr != "") { out.push(tr); from.push(here); }
         }
         i = i + 1;
     }
@@ -155,8 +159,12 @@ fn resolveModuleRec(string path, string[] visited) -> string ={
 }
 
 fn loadResolvedSource(string path) -> string ={
+    string[] from = [];
+    return loadWithOrigin(path, from);
+}
+fn loadWithOrigin(string path, string[] from) -> string ={
     string[] visited = [];
-    return resolveModuleRec(path, visited);
+    return resolveModuleRec(path, visited, from);
 }
 
 // ── Native standalone executable bundler (`PYROBND1`) ────────
@@ -770,7 +778,8 @@ fn printUsage() -> void ={
 // SHA-256 incremental Cryo build helper: returns true on cache HIT
 fn compileCryoCached(string inPath, string outPath, bool useCache, bool showTime, map<string, any> cfg) -> bool ={
     int t0 = monotonic_us();
-    string src = loadResolvedSource(inPath);
+    string[] from = [];
+    string src = loadWithOrigin(inPath, from);
     int tRes = monotonic_us();
     string cdir = "";
     string cachedPyro = "";
@@ -800,7 +809,7 @@ fn compileCryoCached(string inPath, string outPath, bool useCache, bool showTime
     string[] lt = [];
     string[] lv = [];
     if (!frontEnd(src, lt, lv, errs)) {
-        diagEmitSmartErrors(inPath, src, errs, tt, tv, false);
+        diagEmitSmartErrors(inPath, src, from, errs, tt, tv, false);
         throw("[burnout] build failed with " + to_string(len(errs)) + " error(s) in " + inPath);
     }
     int tSem = monotonic_us();
@@ -936,7 +945,8 @@ fn mainCli() -> void ={
             univExecUniversal(lg, "check", inPath, "", [], cfg, false);
             return;
         }
-        string src = loadResolvedSource(inPath);
+        string[] from = [];
+        string src = loadWithOrigin(inPath, from);
         string[] tt = [];
         string[] tv = [];
         lex(src, tt, tv);
@@ -945,7 +955,7 @@ fn mainCli() -> void ={
         string[] lv = [];
         bool ok = frontEnd(src, lt, lv, errs);
         if (!ok) {
-            diagEmitSmartErrors(inPath, src, errs, tt, tv, asJson);
+            diagEmitSmartErrors(inPath, src, from, errs, tt, tv, asJson);
             throw("[burnout] semantic check failed (" + to_string(len(errs)) + " error(s))");
         }
         if (asJson) {

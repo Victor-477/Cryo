@@ -1461,7 +1461,9 @@ class Parser:
                 raise ParseError(
                     f"[Syntax Error] Line {line}: empty interpolation '${{}}'")
             frag, spec = self._split_fmt_spec(frag, line)
-            sub = Parser(_Lexer(frag).tokenize())
+            lexer = _Lexer(frag)
+            lexer.line = line       # an error in here is on the string's line
+            sub = Parser(lexer.tokenize())
             expr = sub._expr()
             # _expr() stops at the first thing it cannot use and does not care
             # what follows, so "${x y}" used to compile as plain `x` with the

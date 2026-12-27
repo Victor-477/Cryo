@@ -456,7 +456,7 @@ class _Rewriter:
             return TryCatch([self.stmt(s) for s in node.try_body],
                             node.catch_type, node.catch_name,
                             [self.stmt(s) for s in node.catch_body]
-                            if node.catch_body else None,
+                            if node.catch_body is not None else None,
                             [self.stmt(s) for s in node.finally_body]
                             if node.finally_body else None)
         if isinstance(node, Switch):

@@ -292,7 +292,9 @@ class Checker:
         self.collect()
         for i, n in enumerate(self.program.statements):
             self.file = getattr(n, 'src_file', None)
-            self.nonnull = set()
+            # What a statement of the module proves holds for the next ones, as
+            # inside a function: `if (x == null) { throw(…); }  int y = x;`.
+            # self.function() starts each function knowing nothing.
             if isinstance(n, FunctionDecl):
                 self.function(n)
             elif isinstance(n, ImplDecl):
@@ -350,6 +352,8 @@ class Checker:
 
     @staticmethod
     def pretty(name):
+        if name.startswith('__cryo_'):          # `parse_int`, as the program wrote it
+            return name[len('__cryo_'):]
         return name.replace('__', '::') if not name.startswith('__') else name
 
     # ── control flow ────────────────────────────────────────
@@ -385,8 +389,9 @@ class Checker:
                                               or self.ends(s.catch_body))
         if isinstance(s, Switch):
             bodies = [c.body for c in s.cases] + [s.default_body or []]
+            # `case 1: case 2: return 0;` — an empty case goes on into the next
             return bool(s.default_body) and all(
-                self.ends(b) and not _breaks(b) for b in bodies)
+                (not b or self.ends(b)) and not _breaks(b) for b in bodies)
         if isinstance(s, MatchStatement):   # exhaustive, or semantic refused it
             return bool(s.cases) and all(self.ends(c.body) for c in s.cases)
         return False
@@ -424,6 +429,8 @@ class Checker:
         elif isinstance(n, CompoundAssignment):
             n.value, vt = self.expr(n.value)
             t = self.lookup(n.name)
+            if t and t[0] == 'opt' and n.name in self.nonnull:
+                t = t[1]                        # `if (x != null) { x += 1; }`
             rt = self.binop(n.op[:-1], t, vt, n)
             if _strip(t) == INT and rt == NUM:
                 self.err(f"'{n.name} {n.op}' would store a number in '{n.name}', "

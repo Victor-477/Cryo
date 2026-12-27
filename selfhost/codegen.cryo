@@ -1402,6 +1402,11 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
                 if (cpt(tt, pos) == "IDENT" && pat == "_") {
                     cadv(pos);
                     always = true;
+                } else if (cpt(tt, pos) == "BIND") {
+                    cadv(pos);                      // `n if n < 0`: n is the value
+                    emLoad(code, mSlot);
+                    emStore(code, slotOf(sl, pat));
+                    always = true;
                 } else if (cpt(tt, pos) == "IDENT") {
                     cadv(pos);
                     emLoad(code, mSlot);
@@ -1724,10 +1729,28 @@ fn compileFunction(string[] tt, string[] tv, int[] pos, int[] fcode, string[] cp
 fn frontEnd(string src, string[] tt, string[] tv, string[] errs) -> bool ={
     string[] rt = [];
     string[] rv = [];
-    lex(src, rt, rv);
-    lowerTokens(rt, rv, tt, tv, errs);
-    if (len(errs) > 0) { return false; }
-    return analyze(tt, tv, errs);
+    int[] rl = [];
+    lexLines(src, rt, rv, rl);
+    if (!lowerTokens(rt, rv, rl, tt, tv, errs)) { return false; }
+    // Both passes know that a struct has no such field.
+    string[] more = [];
+    string[] refused = [];
+    int i = 0;
+    while (i < len(errs)) {
+        string[] w = split(errs[i], ": unknown type '");
+        if (len(w) == 2) { refused.push(split(w[1], "'")[0]); }
+        i = i + 1;
+    }
+    analyze(tt, tv, refused, more);
+    i = 0;
+    while (i < len(more)) {
+        bool said = false;
+        int k = 0;
+        while (k < len(errs)) { if (contains(errs[k], more[i])) { said = true; } k = k + 1; }
+        if (!said) { errs.push(more[i]); }
+        i = i + 1;
+    }
+    return len(errs) == 0;
 }
 
 // ── entry: compile `src` and write the .pyro to outPath ───────

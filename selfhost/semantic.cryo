@@ -107,8 +107,54 @@ fn isBuiltin(string n) -> bool ={
     // name LlmOk/LlmFailed without declaring anything.
     if (n == "enumerate" || n == "pairs" || n == "map" || n == "filter") { return true; }
     if (n == "reduce" || n == "range" || n == "zip") { return true; }
-    if (n == "LlmOk" || n == "LlmFailed") { return true; }
-    return false;
+    if (n == "LlmOk" || n == "LlmFailed" || n == "or_else" || n == "any" || n == "all") { return true; }
+    return helperSig(n) != "";
+}
+
+// The helpers the reference writes into the program that calls them, and what
+// each takes and returns (_STR_HELPERS in parser.py). This compiler does not write them
+// yet: it knows them so that calling one is "not implemented", never "unknown".
+fn helperSig(string n) -> string ={
+    string w = " " + n + " ";
+    if (contains(" fb_new ", w)) { return "fn(int,int,int)->int[]"; }
+    if (contains(" fb_set ", w)) { return "fn(int[],int,int,int,int)->void"; }
+    if (contains(" fb_get ", w)) { return "fn(int[],int,int,int)->int"; }
+    if (contains(" fb_fill ", w)) { return "fn(int[],int)->void"; }
+    if (contains(" fb_rect fb_line ", w)) { return "fn(int[],int,int,int,int,int,int)->void"; }
+    if (contains(" fb_ppm ", w)) { return "fn(int[],int,int)->string"; }
+    if (contains(" rgb days_between ", w)) { return "fn(int,int,int)->int"; }
+    if (contains(" rgba ", w)) { return "fn(int,int,int,int)->int"; }
+    if (contains(" color_a color_r color_g color_b dec_from_int popcount ", w)) { return "fn(int)->int"; }
+    if (contains(" lerp smoothstep ", w)) { return "fn(number,number,number)->number"; }
+    if (contains(" clamp01 to_radians to_degrees ", w)) { return "fn(number)->number"; }
+    if (contains(" dist ", w)) { return "fn(number,number,number,number)->number"; }
+    if (contains(" char_len word_count dec ", w)) { return "fn(string)->int"; }
+    if (contains(" char_at ", w)) { return "fn(string,int)->string"; }
+    if (contains(" char_slice ", w)) { return "fn(string,int,int)->string"; }
+    if (contains(" checked_add checked_sub checked_mul ", w)) { return "fn(int,int)->int?"; }
+    if (contains(" parse_int parse_datetime dec_parse ", w)) { return "fn(string)->int?"; }
+    if (contains(" json_valid is_blank is_digit is_alpha is_alnum is_space ", w)) { return "fn(string)->bool"; }
+    if (contains(" parse_number ", w)) { return "fn(string)->number?"; }
+    if (contains(" strip_prefix strip_suffix common_prefix ", w)) { return "fn(string,string)->string"; }
+    if (contains(" capitalize reverse_str title_case trim_start trim_end ", w)) { return "fn(string)->string"; }
+    if (contains(" equals_ignore_case constant_time_eq ", w)) { return "fn(string,string)->bool"; }
+    if (contains(" replace_last replace_first ", w)) { return "fn(string,string,string)->string"; }
+    if (contains(" count_of last_index_of ", w)) { return "fn(string,string)->int"; }
+    if (contains(" lines chars ", w)) { return "fn(string)->string[]"; }
+    if (contains(" date_from_ms ", w)) { return "fn(int,int)->int[]"; }
+    if (contains(" ms_from_date ", w)) { return "fn(int,int,int,int,int,int,int)->int"; }
+    if (contains(" format_datetime ", w)) { return "fn(int,int,string)->string"; }
+    if (contains(" day_of_week dec_add dec_sub dec_mul dec_div dec_round dec_round_even rotl32 rotr32 ", w)) { return "fn(int,int)->int"; }
+    if (contains(" dec_to_string ", w)) { return "fn(int,int)->string"; }
+    if (contains(" in_range ", w)) { return "fn(int,int,int)->bool"; }
+    if (contains(" implies xor_bool ", w)) { return "fn(bool,bool)->bool"; }
+    if (contains(" thread_join_all ", w)) { return "fn(int[])->any[]"; }
+    if (contains(" with_lock retry ", w)) { return "fn(int,fn()->any)->any"; }
+    if (contains(" map_merge ", w)) { return "fn(map<string,any>,map<string,any>)->map<string,any>"; }
+    if (contains(" take drop chunk ", w)) { return "fn(any[],int)->any[]"; }
+    if (contains(" unique flatten ", w)) { return "fn(any[])->any[]"; }
+    if (contains(" zip_arr ", w)) { return "fn(any[],any[])->any[]"; }
+    return "";
 }
 
 fn isTypeTokS(string t) -> bool ={
@@ -254,19 +300,46 @@ fn scanDecls(string[] tt, string[] tv, string[] fnNames, int[] fnArity,
     }
 }
 
+// Declares `name`; the caller counts the variable. Returns the scope's length.
+fn declareIn(string[] scope, int scopeN, string[] varNames, string[] varTypes, int varN, string name, string ty) -> int ={
+    pushAt(varNames, varN, name);
+    pushAt(varTypes, varN, ty);
+    return pushAt(scope, scopeN, name);
+}
+
+// The token after the block whose brace is at `open`.
+fn braceEnd(string[] tt, int open) -> int ={
+    int i = open;
+    int d = 0;
+    while (i < len(tt) && tt[i] != "EOF") {
+        if (tt[i] == "LBRACE") { d = d + 1; }
+        if (tt[i] == "RBRACE") { d = d - 1; if (d == 0) { return i + 1; } }
+        i = i + 1;
+    }
+    return i;
+}
+
 // ── the pass ────────────────────────────────────────────────
 //
 // `scope` holds declared variable names; `mark` records the size of the
 // scope at each open brace, so closing one truncates back to it.
-fn analyze(string[] tt, string[] tv, string[] errs) -> bool ={
+//
+// `refused` are the types the checker already said do not exist: `Ordr o = x;`
+// still declares an o, and one message about it is enough.
+fn analyze(string[] tt, string[] tv, string[] refused, string[] errs) -> bool ={
     string[] fnNames = [];
     int[] fnArity = [];
     string[] typeNames = [];
     typeNames.push("any");
+    typeNames.push("Skill");
+    typeNames.push("Tool");
+    int ri = 0;
+    while (ri < len(refused)) { typeNames.push(refused[ri]); ri = ri + 1; }
     string[] members = [];
     string[] structFields = [];
     scanDecls(tt, tv, fnNames, fnArity, typeNames, members, structFields);
 
+    string[] found = [];
     string[] scope = [];
     int scopeN = 0;                 // live length of `scope`
     int[] mark = [];
@@ -278,6 +351,8 @@ fn analyze(string[] tt, string[] tv, string[] errs) -> bool ={
     int loopDepth = 0;
     int[] loopMark = [];
     int loopN = 0;
+    int[] later = [];               // errors that a module variable declared
+    string[] laterName = [];        // further down takes back
     int fnMark = -1;                // the function being read: its depth, and
     int fnScope = 0;                // how much of each list is the module's
     int fnVar = 0;
@@ -287,6 +362,41 @@ fn analyze(string[] tt, string[] tv, string[] errs) -> bool ={
         string t = tt[i];
         string v = tv[i];
 
+        if (t == "LBRACE" && i + 1 < len(tt) && (isTypeTokS(tt[i + 1]) || tt[i + 1] == "IDENT" || tt[i + 1] == "STR_LIT")) {
+            // `{string name, int age: years} = u;` declares name and years;
+            // `{ k: v for (k, v in m) }` uses k and v before it says what they are
+            int j = i + 1;
+            int d = 1;
+            int loop = -1;
+            while (j < len(tt) && d > 0 && tt[j] != "SEMICOLON" && tt[j] != "EOF") {
+                if (tt[j] == "LBRACKET" || tt[j] == "LPAREN" || tt[j] == "LBRACE") { d = d + 1; }
+                if (tt[j] == "RBRACKET" || tt[j] == "RPAREN" || tt[j] == "RBRACE") { d = d - 1; }
+                if (d == 1 && tt[j] == "FOR") { loop = j; }
+                j = j + 1;
+            }
+            if (d == 0 && j < len(tt) && tt[j] == "ASSIGN") {
+                int k = i + 1;
+                while (k < j) {
+                    if (tt[k] == "IDENT" && (tt[k + 1] == "COMMA" || tt[k + 1] == "RBRACE")) {
+                        scopeN = declareIn(scope, scopeN, varNames, varTypes, varN, tv[k], "");
+                        varN = varN + 1;
+                    }
+                    k = k + 1;
+                }
+                i = j;
+                continue;
+            }
+            if (d == 0 && loop > 0) {
+                int k = loop + 1;
+                while (k < j && tt[k] != "IN") {
+                    if (tt[k] == "IDENT" && (tt[k + 1] == "COMMA" || tt[k + 1] == "IN" || tt[k + 1] == "RPAREN")) {
+                        scopeN = declareIn(scope, scopeN, varNames, varTypes, varN, tv[k], "");
+                        varN = varN + 1;
+                    }
+                    k = k + 1;
+                }
+            }
+        }
         if (t == "LBRACE") {
             if (markN < len(mark)) { mark[markN] = scopeN; } else { mark.push(scopeN); }
             if (markN < len(varMark)) { varMark[markN] = varN; } else { varMark.push(varN); }
@@ -324,11 +434,27 @@ fn analyze(string[] tt, string[] tv, string[] errs) -> bool ={
             if (loopN < len(loopMark)) { loopMark[loopN] = markN; } else { loopMark.push(markN); }
             loopN = loopN + 1;
             i = i + 1;
+            if (t == "FOR" && i < len(tt) && tt[i] == "LPAREN") {
+                // `for (x in xs)`, `for (k, v in m)`: names without a type
+                int j = i + 1;
+                while (j < len(tt) && tt[j] != "IN" && tt[j] != "SEMICOLON" && tt[j] != "ASSIGN" && tt[j] != "LBRACE") { j = j + 1; }
+                if (j < len(tt) && tt[j] == "IN") {
+                    int k = i + 1;
+                    while (k < j) {
+                        if (tt[k] == "IDENT" && (tt[k + 1] == "COMMA" || tt[k + 1] == "RPAREN" || tt[k + 1] == "IN")) {
+                            scopeN = declareIn(scope, scopeN, varNames, varTypes, varN, tv[k], "");
+                            varN = varN + 1;
+                        }
+                        k = k + 1;
+                    }
+                    i = j + 1;
+                }
+            }
             continue;
         }
         if (t == "BREAK" || t == "CONTINUE") {
             if (loopDepth <= 0) {
-                errs.push("'" + lower(t) + "' outside loop/switch");
+                found.push("'" + lower(t) + "' outside loop/switch");
             }
             i = i + 1;
             continue;
@@ -361,6 +487,28 @@ fn analyze(string[] tt, string[] tv, string[] errs) -> bool ={
                 }
             }
             i = j;
+            continue;
+        }
+
+        // `n if n < 0 =>`: lower.cryo says which names of a pattern are new
+        if (t == "BIND") { scopeN = declareIn(scope, scopeN, varNames, varTypes, varN, v, ""); varN = varN + 1; i = i + 1; continue; }
+
+        // `>c( … )<n = total>`: n is a name of the other side
+        if (t == "LANG_BLOCK") {
+            i = i + 1;
+            if (i + 2 < len(tt) && tt[i] == "LT" && (tt[i + 1] == "GT" || tt[i + 2] == "ASSIGN")) {
+                while (i < len(tt) && tt[i] != "GT" && tt[i] != "EOF") { i = i + 1; }
+                i = i + 1;
+            }
+            continue;
+        }
+
+        // `test fn name()`, `skill s { … }`, `permissions { … }`: words of the
+        // language, and in the last two keys that are no variables
+        if (t == "IDENT" && v == "test" && i + 1 < len(tt) && tt[i + 1] == "FN") { i = i + 1; continue; }
+        if (t == "SKILL" || t == "PERMISSIONS") {
+            while (i < len(tt) && tt[i] != "LBRACE" && tt[i] != "EOF") { i = i + 1; }
+            i = braceEnd(tt, i);
             continue;
         }
 
@@ -469,10 +617,14 @@ fn analyze(string[] tt, string[] tv, string[] errs) -> bool ={
                 if (tt[j] == "LBRACKET" || tt[j] == "LPAREN" || tt[j] == "LBRACE") { d = d + 1; }
                 if (tt[j] == "RBRACKET" || tt[j] == "RPAREN" || tt[j] == "RBRACE") { d = d - 1; }
                 if (d == 1 && tt[j] == "FOR") {
-                    while (j + 1 < len(tt) && tt[j + 1] != "IN" && tt[j + 1] != "EOF") { j = j + 1; }
-                    scopeN = pushAt(scope, scopeN, tv[j]);
-                    pushAt(varNames, varN, tv[j]);
-                    varN = pushAt(varTypes, varN, "");
+                    while (j + 1 < len(tt) && tt[j] != "IN" && tt[j + 1] != "EOF") {
+                        if (tt[j] == "IDENT" && (tt[j + 1] == "COMMA" || tt[j + 1] == "IN" || tt[j + 1] == "RPAREN")) {
+                            scopeN = declareIn(scope, scopeN, varNames, varTypes, varN, tv[j], "");
+                            varN = varN + 1;
+                        }
+                        j = j + 1;
+                    }
+                    d = 1;
                 }
                 j = j + 1;
             }
@@ -536,7 +688,7 @@ fn analyze(string[] tt, string[] tv, string[] errs) -> bool ={
                 k = k + 1;
             }
             if (k + 1 < len(tt) && tt[k + 1] == "ASSIGN") {
-                errs.push("strings are immutable; cannot assign through an index");
+                found.push("strings are immutable; cannot assign through an index");
             }
         }
 
@@ -551,7 +703,7 @@ fn analyze(string[] tt, string[] tv, string[] errs) -> bool ={
                     k = k + 1;
                 }
                 if (k + 1 < len(tt) && tt[k + 1] == "ASSIGN") {
-                    errs.push("strings are immutable; cannot assign through an index");
+                    found.push("strings are immutable; cannot assign through an index");
                 }
             }
             // `xs.push(1)` is a METHOD, not a function: the name after a
@@ -572,10 +724,10 @@ fn analyze(string[] tt, string[] tv, string[] errs) -> bool ={
                         string fldName = tv[i + 2];
                         if (indexOfStr(typeNames, vty) >= 0) {
                             if (indexOfStr(structFields, vty + "." + fldName) < 0) {
-                                errs.push("struct '" + vty + "' has no field '" + fldName + "'");
+                                found.push("struct '" + vty + "' has no field '" + fldName + "'");
                             }
                         } else {
-                            errs.push("cannot assign to field '" + fldName + "' on non-struct type '" + vty + "'");
+                            found.push("cannot assign to field '" + fldName + "' on non-struct type '" + vty + "'");
                         }
                     }
                 }
@@ -585,7 +737,7 @@ fn analyze(string[] tt, string[] tv, string[] errs) -> bool ={
                 int fi = indexOfStr(fnNames, v);
                 if (fi < 0 && !isBuiltin(v) && indexOfStr(members, v) < 0
                     && indexOfStr(typeNames, v) < 0 && indexOfStrN(scope, v, scopeN) < 0) {
-                    errs.push("unknown function '" + v + "'");
+                    found.push("unknown function '" + v + "'");
                 } else {
                     // `x |> f(2)`: the first argument is on the left
                     if (fi >= 0 && (i == 0 || tt[i - 1] != "PIPE_GT")) {
@@ -610,7 +762,7 @@ fn analyze(string[] tt, string[] tv, string[] errs) -> bool ={
                         }
                         if (saw) { argc = argc + 1; }
                         if (argc != fnArity[fi]) {
-                            errs.push("function '" + v + "' expects "
+                            found.push("function '" + v + "' expects "
                                       + to_string(fnArity[fi]) + " argument(s), got "
                                       + to_string(argc));
                         }
@@ -636,15 +788,28 @@ fn analyze(string[] tt, string[] tv, string[] errs) -> bool ={
                       || isBuiltin(v);
             if (!known) {
                 if (i + 1 < len(tt) && tt[i + 1] == "ASSIGN") {
-                    errs.push("assignment to undeclared variable '" + v + "'");
+                    found.push("assignment to undeclared variable '" + v + "'");
                 } else {
                     // a field name after '.' is not a variable
                     if (i > 0 && tt[i - 1] == "DOT") { }
-                    else { errs.push("undeclared variable '" + v + "'"); }
+                    else if (fnMark >= 0) { found.push("undeclared variable '" + v + "'"); later.push(len(found) - 1); laterName.push(v); }
+                    else { found.push("undeclared variable '" + v + "'"); }
                 }
             }
         }
         i = i + 1;
     }
-    return len(errs) == 0;
+    int k = 0;
+    int said = 0;
+    i = 0;
+    while (i < len(found)) {
+        bool drop = false;
+        if (k < len(later) && later[k] == i) {
+            drop = indexOfStrN(scope, laterName[k], scopeN) >= 0;
+            k = k + 1;
+        }
+        if (!drop) { errs.push(found[i]); said = said + 1; }
+        i = i + 1;
+    }
+    return said == 0;
 }

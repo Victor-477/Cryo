@@ -44,7 +44,7 @@
 | 📄 [`foreign.py`](foreign.py) | **Foreign Verifier** | Enforces `import >Lang<` before a `>Lang( ... )` block, and resolves the `<k = v>` structure parameters that wire a block to the rest of the program. |
 | 📄 [`frontend.py`](frontend.py) | **Front-End Pages** | Composes `>html(`/`>javascript(`/`>CSS(` blocks into a document — a pure AST→text pass behind `--backend frontend`. |
 | 📄 [`backends.py`](backends.py) | **Backend Selection** | Analyzes the AST to pick the lightest backend covering the features a program uses (`--backend auto`). |
-| 📁 [`selfhost/`](selfhost/) | **The Compiler, in Cryo** | `lexer.cryo`, `parser.cryo`, `lower.cryo`, `semantic.cryo`, `codegen.cryo` and the `pyroc.cryo` CLI — a Cryo→Pyro compiler written in Cryo. It runs on the Pyro VM (no Python) and reaches a fixed point: the bytecode it emits is byte-identical whether it was built by the Python front-end or by itself. |
+| 📁 [`selfhost/`](selfhost/) | **The Compiler, in Cryo** | `lexer.cryo`, `parser.cryo`, `lower.cryo`, `check.cryo`, `semantic.cryo`, `codegen.cryo` and the `pyroc.cryo` CLI — a Cryo→Pyro compiler written in Cryo. It runs on the Pyro VM (no Python) and reaches a fixed point: the bytecode it emits is byte-identical whether it was built by the Python front-end or by itself. |
 | 📁 [`examples/`](examples/) | **Examples & Demos** | Interactive examples illustrating enums, networking, calculators, Windows update simulations, and real-time graphics. |
 | 📁 [`examples/fullstack/`](examples/fullstack/) | **Full-Stack Demo** | One app, Cryo on both ends: a server using the `http_serve` builtin and a browser client compiled to WebAssembly. |
 | 📁 [`examples/frontend/`](examples/frontend/) | **Front-End Demo** | A web page written entirely in Cryo — html/javascript/CSS blocks composed by name, built as one vanilla file or as `.html` + `app.wasm`. |
@@ -217,5 +217,5 @@ Contributions to the frontend grammar, AST nodes, or semantic verification rules
 python Burnout/tests/test_smoke.py      # fast
 python Burnout/tests/run_all.py         # every suite, with a summary
 ```
-A change to `lexer.py` or `parser.py` must be mirrored in [`selfhost/`](selfhost/): `test_selfhost.py` compares the two token streams and ASTs, and `test_bootstrap.py` the bytecode.
+A change to `lexer.py` or `parser.py` must be mirrored in [`selfhost/`](selfhost/): `test_selfhost.py` compares the two token streams and ASTs, and `test_bootstrap.py` the bytecode. A new rule in `typecheck.py`, or a new entry in the parser's `_STR_HELPERS`, goes in `selfhost/check.cryo` or `helperSig` (`semantic.cryo`) too: `test_selfhost_types.py` compares the two checkers.
 All frontend files must remain 100% compliant with standard Python 3 execution.
