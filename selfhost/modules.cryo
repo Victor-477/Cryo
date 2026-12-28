@@ -1,0 +1,637 @@
+// ============================================================
+//  Cryo self-hosted module names
+//
+//  The resolver (pyroc.cryo) writes the program and what it imports into one
+//  text. Two modules may each have a function `f` there, so each module gets
+//  names of its own: what `import "g.cryo" as g;` brings is `g__f` in the
+//  program, wherever it is written — `g::f` outside, plain `f` inside g.cryo.
+//  The reference does the same on its tree (Cryo/modules.py), and these are
+//  its rules and its messages:
+//
+//    · every declaration of a module with an alias is renamed, `pub` or not;
+//      `g::f` is refused when `f` is not `pub`;
+//    · a name the function declares itself is the function's, not the module's;
+//    · of a module only the declarations count: its statements do not run.
+//
+//  A module arrives as a region of the text, between two comments that
+//  lexLines turns into tokens: MODULE (alias, tab, file) and MODULE_END.
+//  Without an alias its names are the program's, and only one can have each.
+//
+//  The helpers that read a type or find the closing bracket are lower.cryo's,
+//  which imports this file.
+// ============================================================
+import "lexer.cryo"
+
+struct Mods {
+    string[] tt;  string[] tv;  int[] tl;     // the tokens read
+    string[] ot;  string[] ov;  int[] ol;     // …and the ones written
+    string[] errs;
+    map<string,string> pubs;                  // "g::f" -> "g__f"
+    map<string,int> hidden;                   // "g::f", when it is not `pub`
+    map<string,string>[] names;               // per region: its names -> the program's
+    map<string,int>[] types;                  // …and which of them are types
+    map<string,int>[] members;                // …and which are members of an enum
+    map<string,string> home;                  // a name of the program -> the file it is from
+    map<string,int> bound;                    // names of the function being read: 1; type parameters: 2
+    string[] ownName;  int[] ownFrom;  int[] ownTo;       // …and between which tokens each is a variable
+    int at;                                   // the region being read
+    int seen;                                 // regions met so far
+}
+
+// Does a statement begin at `i`, the one before it having no `;`? It takes two
+// tokens that cannot follow each other inside one.
+fn startsStmt(string[] tt, int i, bool value) -> bool ={
+    string p = tt[i - 1];
+    if (p != "IDENT" && p != "RPAREN" && p != "RBRACKET" && p != "RBRACE" && p != "NULL" && !ends_with(p, "_LIT")) { return false; }
+    string t = tt[i];
+    if (t == "IDENT") { return value; }
+    if (t == "RETURN" || t == "IF" || t == "MATCH" || t == "SWITCH" || t == "TRY" || t == "BREAK" || t == "CONTINUE" || t == "DO") { return value; }
+    return t == "TYPE_INT" || t == "TYPE_STRING" || t == "TYPE_BOOL" || t == "TYPE_NUMBER" || t == "CONST" || t == "PUB"
+        || t == "STRUCT" || t == "ENUM" || ((t == "FOR" || t == "WHILE") && tt[i + 1] == "LPAREN") || (t == "FN" && value);
+}
+
+// Index past the statement that begins at `from`, outside any function.
+fn pastStmt(string[] tt, int from) -> int ={
+    string t = tt[from];
+    bool block = t == "STRUCT" || t == "SCHEMA" || t == "ENUM" || t == "TRAIT" || t == "IMPL"
+        || t == "IF" || t == "WHILE" || t == "FOR" || t == "DO" || t == "SWITCH" || t == "MATCH" || t == "TRY"
+        || t == "SAFE" || t == "UNSAFE" || t == "PERMISSIONS" || t == "SKILL"
+        || (t == "FN" && tt[from + 1] == "IDENT")
+        || (t == "LBRACE" && tt[pastClose(tt, from)] != "ASSIGN");
+    int i = from;
+    bool value = false;                       // past the `=` of the statement
+    while (tt[i] != "EOF" && tt[i] != "MODULE" && tt[i] != "MODULE_END") {
+        t = tt[i];
+        if (i > from && startsStmt(tt, i, value)) { return i; }
+        if (t == "ASSIGN") { value = true; }
+        if (t == "LPAREN" || t == "LBRACKET") { i = pastClose(tt, i); continue; }
+        if (t == "LBRACE") {
+            i = pastClose(tt, i);
+            if (!block || tt[i] == "ELSE" || tt[i] == "CATCH" || tt[i] == "FINALLY") { continue; }
+            if (tt[from] == "DO" && tt[i] == "WHILE") { block = false; continue; }
+            return i;
+        }
+        i = i + 1;
+        if (t == "SEMICOLON" && tt[i] != "ELSE") { return i; }
+    }
+    return i;
+}
+
+// What the statement at `i` declares: the token of its name, or -1. The words
+// before the declaration itself (`pub`, `tool`, `test`) were skipped.
+fn declared(string[] tt, string[] tv, int i) -> int ={
+    string t = tt[i];
+    if ((t == "FN" || t == "STRUCT" || t == "SCHEMA" || t == "ENUM" || t == "TRAIT" || t == "SKILL") && tt[i + 1] == "IDENT") { return i + 1; }
+    if (t == "IDENT" && tv[i] == "type" && tt[i + 1] == "IDENT" && tt[i + 2] == "ASSIGN") { return i + 1; }
+    if (t == "CONST") {
+        if (tt[i + 1] == "IDENT" && tt[i + 2] == "ASSIGN") { return i + 1; }
+        return declAhead(tt, i + 1);
+    }
+    int e = declAhead(tt, i);
+    if (e > 0 && (tt[e + 1] == "ASSIGN" || tt[e + 1] == "SEMICOLON")) { return e; }
+    return -1;
+}
+fn isMark(string[] tt, string[] tv, int i) -> bool ={
+    return tt[i] == "PUB" || tt[i] == "TOOL" || (tt[i] == "IDENT" && tv[i] == "test" && tt[i + 1] == "FN");
+}
+// Kept without a name of its own: `impl T { }`, `library >math<;`
+fn isLoose(string t) -> bool ={
+    return t == "IMPL" || t == "IMPORT" || t == "LIBRARY";
+}
+
+fn modError(Mods M, int i, string msg) -> void ={
+    M.errs.push("Line " + to_string(lineAt(M.tl, i)) + ": " + msg);
+}
+
+// The first reading: what each module declares.
+fn listModules(Mods M) -> void ={
+    string[] tt = M.tt;
+    string[] tv = M.tv;
+    int[] open = [0];                         // regions around this place, innermost last
+    int depth = 0;
+    string[] alias = [""];
+    string[] file = [""];
+    map<string,string> none = {};
+    map<string,int> nont = {};
+    map<string,int> nonm = {};
+    M.names.push(none);
+    M.types.push(nont);
+    M.members.push(nonm);
+    map<string,string> pubs = M.pubs;
+    map<string,int> hidden = M.hidden;
+    map<string,string> home = M.home;
+    int i = 0;
+    while (tt[i] != "EOF") {
+        if (tt[i] == "MODULE") {
+            string[] w = split(tv[i], "\t");
+            map<string,string> names = {};
+            map<string,int> types = {};
+            map<string,int> members = {};
+            depth = depth + 1;
+            if (depth < len(open)) { open[depth] = len(alias); } else { open.push(len(alias)); }
+            alias.push(w[0]);
+            file.push(w[1]);
+            M.names.push(names);
+            M.types.push(types);
+            M.members.push(members);
+            i = i + 1;
+            continue;
+        }
+        if (tt[i] == "MODULE_END") { depth = depth - 1; i = i + 1; continue; }
+        bool open_ = false;
+        while (isMark(tt, tv, i)) { if (tt[i] == "PUB") { open_ = true; } i = i + 1; }
+        int r = open[depth];
+        int e = declared(tt, tv, i);
+        int end = pastStmt(tt, i);
+        if (e < 0 || starts_with(tv[e], "__cryo_")) {
+            if (end == i) { end = i + 1; }
+            i = end;
+            continue;
+        }
+        string name = tv[e];
+        if (alias[r] == "") {
+            // one place for them all: the program's
+            if (has(home, name) && home[name] != file[r]) {
+                string here = file[r];
+                if (r == 0) { here = "the main program"; }
+                string first = home[name];
+                if (first == "") { first = "the main program"; }
+                modError(M, e, "duplicate declaration '" + name + "': defined in " + first + " and in " + here);
+            }
+            home[name] = file[r];
+            i = end;
+            continue;
+        }
+        string full = alias[r] + "__" + name;
+        string at = alias[r] + "::" + name;
+        map<string,string> names = M.names[r];
+        map<string,int> types = M.types[r];
+        map<string,int> members = M.members[r];
+        names[name] = full;
+        pubs[at] = full;
+        if (open_) { hidden[at] = 0; } else { hidden[at] = 1; }
+        if (tt[i] == "STRUCT" || tt[i] == "SCHEMA" || tt[i] == "ENUM" || tt[i] == "TRAIT" || (tt[i] == "IDENT" && tv[i] == "type")) { types[name] = 1; }
+        if (tt[i] == "ENUM") {
+            int j = e + 1;
+            while (tt[j] != "LBRACE") { j = j + 1; }
+            j = j + 1;
+            while (j < end - 1) {
+                if (tt[j] == "LPAREN") { j = pastClose(tt, j); continue; }
+                if (tt[j] == "IDENT") {
+                    string m = tv[j];
+                    string long = name + "_" + m;
+                    if (has(members, m)) { members[m] = 2; } else { members[m] = 1; }
+                    if (!has(names, long)) { names[long] = full + "_" + m; members[long] = 1; }
+                    if (!has(names, m)) { names[m] = full + "_" + m; }
+                    if (!has(pubs, alias[r] + "::" + m)) { pubs[alias[r] + "::" + m] = full + "_" + m; hidden[alias[r] + "::" + m] = hidden[at]; }
+                    if (!has(pubs, alias[r] + "::" + long)) { pubs[alias[r] + "::" + long] = full + "_" + m; hidden[alias[r] + "::" + long] = hidden[at]; }
+                }
+                j = j + 1;
+            }
+        }
+        i = end;
+    }
+}
+
+// ── the names a function has of its own ─────────────────────
+
+// `<T, U: Show>`: the parameters are in its scope, what limits them is not.
+fn ownParams(Mods M, int i, int end) -> void ={
+    map<string,int> b = M.bound;
+    int j = i;
+    while (j < end) {
+        if (M.tt[j] == "IDENT" && (M.tt[j - 1] == "LT" || M.tt[j - 1] == "COMMA")) { b[M.tv[j]] = 2; }
+        j = j + 1;
+    }
+}
+// The variable `name` is seen from token `from` up to `to`.
+fn own(Mods M, string name, int from, int to) -> void ={
+    map<string,int> b = M.bound;
+    if (!has(b, name)) { b[name] = 1; }
+    M.ownName.push(name);
+    M.ownFrom.push(from);
+    M.ownTo.push(to);
+}
+fn owned(Mods M, string name, int i) -> bool ={
+    int k = len(M.ownName) - 1;
+    while (k >= 0) {
+        if (M.ownName[k] == name && i >= M.ownFrom[k] && i < M.ownTo[k]) { return true; }
+        k = k - 1;
+    }
+    return false;
+}
+
+// The end of the value at `from`, in a statement that may have no `;`.
+fn valueEnd(string[] tt, int from) -> int ={
+    int i = from;
+    int end = exprEnd(tt, from);
+    while (i < end) {
+        if (i > from && startsStmt(tt, i, true)) { return i; }
+        if (tt[i] == "LPAREN" || tt[i] == "LBRACKET" || tt[i] == "LBRACE") { i = pastClose(tt, i); } else { i = i + 1; }
+    }
+    return end;
+}
+// The end of what is at `i`: a block, or an expression.
+fn bodyEnd(string[] tt, int i) -> int ={
+    if (tt[i] == "LBRACE") { return pastClose(tt, i); }
+    return exprEnd(tt, i) + 1;
+}
+
+// Where the name declared at `e` is seen. `opens` are the brackets around it.
+fn ownAt(Mods M, int e, int[] opens, int depth, int a, int b) -> void ={
+    string[] tt = M.tt;
+    string name = M.tv[e];
+    own(M, name, e, e + 1);
+    if (depth == 0) { own(M, name, a, b); return; }
+    int o = opens[depth - 1];
+    int end = pastClose(tt, o);
+    if (tt[o] == "LPAREN") {
+        if (o == a) { own(M, name, a, b); return; }                                   // a parameter
+        if (tt[end] == "FAT_ARROW") { own(M, name, end, bodyEnd(tt, end + 1)); return; }      // of a lambda
+        if ((tt[o - 1] == "FOR" || tt[o - 1] == "CATCH") && tt[end] == "LBRACE") {
+            int from = end;
+            if (tt[e + 1] == "ASSIGN") { from = valueEnd(tt, e + 2); }                // `for (int i = 0; …)`
+            own(M, name, from, bodyEnd(tt, end));
+            return;
+        }
+        if (depth > 1) { ownAt(M, e, opens, depth - 1, a, b); }                       // `[… for (int x in xs)]`
+        return;
+    }
+    if (tt[end] == "ASSIGN" && depth > 1) {                                           // `[int a, int b] = xs;`
+        own(M, name, valueEnd(tt, end + 1), pastClose(tt, opens[depth - 2]));
+        return;
+    }
+    if (tt[o] == "LBRACKET" || mapCompAt(tt, o) > e) { own(M, name, o, end); return; }        // a comprehension
+    int from = e + 1;
+    if (tt[from] == "ASSIGN") { from = valueEnd(tt, from + 1); }                      // which does not see it
+    int i = from;
+    while (i < end) {                                                                 // each `case` is a block
+        if (tt[i] == "CASE" || tt[i] == "DEFAULT") { end = i; }
+        else if (tt[i] == "LPAREN" || tt[i] == "LBRACKET" || tt[i] == "LBRACE") { i = pastClose(tt, i); }
+        else { i = i + 1; }
+    }
+    own(M, name, from, end);
+}
+
+// Every name declared from `a`, the '(' of the parameters, to `b`: parameters,
+// variables, those of `for`, `catch`, a lambda, a pattern.
+fn ownAll(Mods M, int a, int b) -> void ={
+    string[] tt = M.tt;
+    string[] tv = M.tv;
+    map<string,int> members = M.members[M.at];
+    int[] opens = [];
+    int depth = 0;
+    int i = a;
+    while (i < b) {
+        string t = tt[i];
+        string prev = "";
+        if (i > 0) { prev = tt[i - 1]; }
+        if (prev == "SEMICOLON" || prev == "LBRACE" || prev == "RBRACE" || prev == "LPAREN" || prev == "COMMA"
+            || prev == "LBRACKET" || prev == "CONST" || prev == "FAT_ARROW" || prev == "COLON" || prev == "DOT"
+            || prev == "FOR" || prev == "RPAREN" || startsStmt(tt, i, true)) {
+            int e = declAhead(tt, i);
+            if (e > 0) {
+                string n = tt[e + 1];
+                if (n == "COLON" && tt[e + 2] == "IDENT") { ownAt(M, e + 2, opens, depth, a, b); }     // `{int age: years} = u;`
+                else if (n == "ASSIGN" || n == "SEMICOLON" || n == "IN" || n == "COMMA" || n == "RPAREN" || n == "RBRACKET"
+                    || n == "RBRACE" || n == "COLON") { ownAt(M, e, opens, depth, a, b); }
+            }
+            if (t == "IDENT" && (tt[i + 1] == "IN" || (prev == "CONST" && tt[i + 1] == "ASSIGN"))) { ownAt(M, i, opens, depth, a, b); }
+        }
+        if (t == "LPAREN" || t == "LBRACKET" || t == "LBRACE") {
+            if (depth < len(opens)) { opens[depth] = i; } else { opens.push(i); }
+            depth = depth + 1;
+        }
+        if ((t == "RPAREN" || t == "RBRACKET" || t == "RBRACE") && depth > 0) { depth = depth - 1; }
+        if (t == "FAT_ARROW" && i > a) {
+            // the pattern before it: `Ok(v)`, `A(x) | B(x)`, `n if n > 0`
+            int j = i - 1;
+            int d = 0;
+            while (j > a) {
+                if (tt[j] == "RPAREN" || tt[j] == "RBRACKET" || tt[j] == "RBRACE") { d = d + 1; }
+                if (tt[j] == "LPAREN" || tt[j] == "LBRACKET" || tt[j] == "LBRACE") { d = d - 1; }
+                if (d < 0 || (d == 0 && (tt[j] == "COMMA" || tt[j] == "SEMICOLON" || tt[j] == "FAT_ARROW"))) { break; }
+                j = j - 1;
+            }
+            // from the arm's start on: a name before `(`, `|`, `if` or `=>`
+            int k = j;
+            int end = bodyEnd(tt, i + 1);
+            while (k < i && tt[k] != "IF") {
+                if (tt[k] == "IDENT" && tt[k + 1] == "LPAREN" && tt[k - 1] != "NEW" && tt[k - 1] != "DOT") {
+                    int close = pastClose(tt, k + 1);
+                    if (tt[close] == "FAT_ARROW" || tt[close] == "PIPE" || tt[close] == "IF") {
+                        k = k + 2;
+                        while (k < close) { if (tt[k] == "IDENT") { own(M, tv[k], k, end); } k = k + 1; }
+                        continue;
+                    }
+                }
+                if (tt[k] == "IDENT" && !has(members, tv[k]) && (tt[k + 1] == "FAT_ARROW" || tt[k + 1] == "IF")) { own(M, tv[k], k, end); }
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// ── the second reading: the names written ───────────────────
+
+fn modPut(Mods M, int i, string v) -> void ={
+    M.ot.push(M.tt[i]);
+    M.ov.push(v);
+    M.ol.push(lineAt(M.tl, i));
+}
+
+// `g::f`, or "" when there is no such thing to use.
+fn outside(Mods M, string ns, string name, string what, int i) -> string ={
+    string at = ns + "::" + name;
+    if (!has(M.pubs, at)) {
+        modError(M, i, "unknown " + what + " '" + name + "' in module '" + ns + "'");
+        return "";
+    }
+    if (M.hidden[at] == 1) {
+        modError(M, i, "'" + name + "' is not pub in module '" + ns + "'");
+        return "";
+    }
+    return M.pubs[at];
+}
+
+// What the bare name `v` of this module is called in the program. `typed`: it
+// is where only a type can be.
+fn inside(Mods M, string v, bool typed, int i) -> string ={
+    map<string,string> names = M.names[M.at];
+    if (!has(names, v)) { return v; }
+    map<string,int> members = M.members[M.at];
+    if (has(members, v) && members[v] == 2) { return v; }     // of two enums: its type says which
+    if (has(M.bound, v)) {
+        if (M.bound[v] == 2) { return v; }
+        if ((!typed || !has(M.types[M.at], v)) && owned(M, v, i)) { return v; }
+    }
+    return names[v];
+}
+
+fn isWord(string c, bool first) -> bool ={
+    return isAlpha(c) || (!first && isDigit(c));
+}
+
+// The `${…}` of a string: its text, with the names in it renamed.
+fn modString(Mods M, string s, int at) -> string ={
+    if (find(s, "\${") < 0) { return s; }
+    string[] c = split(s, "");
+    int n = len(c);
+    string[] out = [];
+    int depth = 0;                            // braces open inside a `${`
+    string prev = "";                         // the last character that is not a space
+    int i = 0;
+    while (i < n) {
+        if (depth == 0) {
+            if (c[i] == "$" && i + 1 < n && c[i + 1] == "{") { out.push("\${"); i = i + 2; depth = 1; prev = "("; continue; }
+            out.push(c[i]);
+            i = i + 1;
+            continue;
+        }
+        if (c[i] == "\"" || c[i] == "'") {    // a string in there is not a name
+            string q = c[i];
+            int e = i + 1;
+            while (e < n && c[e] != q) { if (c[e] == "\\") { e = e + 1; } e = e + 1; }
+            while (i <= e && i < n) { out.push(c[i]); i = i + 1; }
+            prev = q;
+            continue;
+        }
+        if (isWord(c[i], true)) {
+            int e = i;
+            string w = "";
+            while (e < n && isWord(c[e], false)) { w = w + c[e]; e = e + 1; }
+            int k = e;
+            while (k < n && c[k] == " ") { k = k + 1; }
+            if (k + 1 < n && c[k] == ":" && c[k + 1] == ":") {
+                k = k + 2;
+                while (k < n && c[k] == " ") { k = k + 1; }
+                string x = "";
+                while (k < n && isWord(c[k], false)) { x = x + c[k]; k = k + 1; }
+                string what = "symbol";
+                if (k < n && c[k] == "(") { what = "function"; }
+                out.push(outside(M, w, x, what, at));
+                i = k;
+            } else {
+                bool key = k < n && c[k] == ":" && (prev == "," || prev == "(" || prev == "{");
+                if (prev != "." && !key) { w = inside(M, w, false, at); }
+                out.push(w);
+                i = e;
+            }
+            prev = "a";
+            continue;
+        }
+        if (isDigit(c[i])) {                  // `1e5`, `0xff`: not a name either
+            while (i < n && (isWord(c[i], false) || c[i] == ".")) { out.push(c[i]); i = i + 1; }
+            prev = "0";
+            continue;
+        }
+        if (c[i] == "{") { depth = depth + 1; }
+        if (c[i] == "}") { depth = depth - 1; }
+        if (c[i] != " ") { prev = c[i]; }
+        out.push(c[i]);
+        i = i + 1;
+    }
+    return join(out, "");
+}
+
+// Tokens `a` to `b`, with each name written as the program has it.
+fn modWalk(Mods M, int a, int b) -> void ={
+    string[] tt = M.tt;
+    string[] tv = M.tv;
+    bool[] fields = [false];                  // per bracket open: a struct literal's, or a call's
+    int depth = 0;
+    int types = 0;                            // up to here it is a type
+    int i = a;
+    while (i < b) {
+        string t = tt[i];
+        string prev = "";
+        if (i > 0) { prev = tt[i - 1]; }
+        if (t == "LBRACE" || t == "LPAREN" || t == "LBRACKET") {
+            bool f = t == "LPAREN" || (t == "LBRACE" && (prev == "IDENT" || prev == "GT" || prev == "SKILL") && fieldsAhead(tt, i));
+            depth = depth + 1;
+            if (depth < len(fields)) { fields[depth] = f; } else { fields.push(f); }
+        }
+        if ((t == "RBRACE" || t == "RPAREN" || t == "RBRACKET") && depth > 0) { depth = depth - 1; }
+        if (i >= types) {
+            if ((t == "MAP" || t == "FUTURE") && tt[i + 1] == "LT") { types = closeAngle(tt, i + 1); }
+            if (t == "FN" && tt[i + 1] == "LPAREN") { types = typeEnd(tt, i); }
+        }
+        if (t == "STR_LIT") { modPut(M, i, modString(M, tv[i], i)); i = i + 1; continue; }
+        if (t == "IDENT" && tt[i + 1] == "COLON_COLON" && tt[i + 2] == "IDENT") {
+            string what = "symbol";
+            if (i < types || typePlace(tt, i + 2)) { what = "type"; }
+            if (fieldsAhead(tt, i + 3) && prev != "MATCH" && prev != "IN") { what = "struct"; }
+            if (tt[i + 3] == "LPAREN") { what = "function"; }
+            modPut(M, i, outside(M, tv[i], tv[i + 2], what, i));
+            i = i + 3;
+            if (tt[i] == "COLON_COLON") { modError(M, i, "Unexpected token COLON_COLON ('::')"); i = b; }
+            continue;
+        }
+        if (t == "IDENT") {
+            bool dot = prev == "QUESTION_DOT" || (prev == "DOT" && !(i > 1 && tt[i - 2] == "RANGE"));     // not `...base`
+            bool key = tt[i + 1] == "COLON" && fields[depth] && (prev == "LBRACE" || prev == "LPAREN" || prev == "COMMA");
+            if (dot || key || prev == "FN") { modPut(M, i, tv[i]); }
+            else { modPut(M, i, inside(M, tv[i], i < types || typePlace(tt, i), i)); }
+            i = i + 1;
+            continue;
+        }
+        if (t == "LANG_BLOCK") {
+            // `>c(…)<n = total>`: n is a name in there
+            int end = blockEnd(tt, i);
+            while (i < end) {
+                if (tt[i] == "IDENT" && tt[i - 1] == "ASSIGN") { modPut(M, i, inside(M, tv[i], false, i)); } else { modPut(M, i, tv[i]); }
+                i = i + 1;
+            }
+            continue;
+        }
+        modPut(M, i, tv[i]);
+        i = i + 1;
+    }
+}
+
+fn nothingOwn(Mods M) -> void ={
+    map<string,int> b = {};
+    M.bound = b;
+    string[] n = [];
+    int[] f = [];
+    int[] t = [];
+    M.ownName = n;
+    M.ownFrom = f;
+    M.ownTo = t;
+}
+
+// `fn name…`, up to `end`.
+fn modFn(Mods M, int i, int end, bool method) -> void ={
+    nothingOwn(M);
+    modPut(M, i, M.tv[i]);
+    if (method) { modPut(M, i + 1, M.tv[i + 1]); }
+    else { modPut(M, i + 1, inside(M, M.tv[i + 1], false, i + 1)); }
+    int j = i + 2;
+    if (M.tt[j] == "LT" && closeAngle(M.tt, j) > 0) { ownParams(M, j, closeAngle(M.tt, j)); }
+    int open = j;
+    while (M.tt[open] != "LPAREN" && open < end) { open = open + 1; }
+    ownAll(M, open, end);
+    modWalk(M, j, end);
+    nothingOwn(M);
+}
+
+// A declaration of a module that has an alias, from `i` to `end`.
+fn modDecl(Mods M, int i, int e, int end) -> void ={
+    string[] tt = M.tt;
+    string[] tv = M.tv;
+    string t = tt[i];
+    if (t == "FN" && tt[i + 1] == "IDENT") { modFn(M, i, end, false); return; }
+    nothingOwn(M);
+    if (t == "IMPL" || t == "TRAIT") {
+        int j = i;
+        while (tt[j] != "LBRACE" && tt[j] != "EOF") { j = j + 1; }
+        if (tt[i + 1] == "LT") { ownParams(M, i + 1, j); }
+        modWalk(M, i, j + 1);
+        j = j + 1;
+        while (j < end) {
+            if (tt[j] == "FN" && tt[j + 1] == "IDENT") {
+                int k = pastStmt(tt, j);
+                if (k > end) { k = end; }
+                modFn(M, j, k, true);
+                j = k;
+            } else { modPut(M, j, tv[j]); j = j + 1; }
+        }
+        return;
+    }
+    if (t == "STRUCT" || t == "SCHEMA" || t == "ENUM") {
+        int j = e + 1;
+        while (tt[j] != "LBRACE" && tt[j] != "EOF") { j = j + 1; }
+        if (tt[e + 1] == "LT") { ownParams(M, e + 1, j); }
+        modPut(M, i, tv[i]);
+        modPut(M, e, inside(M, tv[e], true, e));
+        modWalk(M, e + 1, j + 1);
+        j = j + 1;
+        while (j < end) {
+            if (t == "ENUM") {
+                // a member is its enum's: only what it holds has names of the module
+                if (tt[j] == "LPAREN") { int k = pastClose(tt, j); modWalk(M, j, k); j = k; }
+                else { modPut(M, j, tv[j]); j = j + 1; }
+                continue;
+            }
+            int f = declAhead(tt, j);
+            if (f < 0) { modWalk(M, j, j + 1); j = j + 1; continue; }
+            int k = f + 1;
+            while (k < end - 1 && tt[k] != "SEMICOLON" && tt[k] != "COMMA") {
+                if (tt[k] == "LPAREN" || tt[k] == "LBRACKET" || tt[k] == "LBRACE") { k = pastClose(tt, k); } else { k = k + 1; }
+            }
+            modWalk(M, j, f);
+            modPut(M, f, tv[f]);
+            modWalk(M, f + 1, k);
+            j = k;
+        }
+        return;
+    }
+    if (e < 0) { modWalk(M, i, end); return; }
+    // a variable, a constant, an alias: its value may have a lambda in it
+    ownAll(M, e + 1, end);
+    modWalk(M, i, e);
+    modPut(M, e, M.names[M.at][tv[e]]);
+    modWalk(M, e + 1, end);
+    nothingOwn(M);
+}
+
+// The whole program, in the names it has once its modules are together. True
+// when nothing was wrong.
+fn joinModules(string[] tt, string[] tv, int[] tl, string[] ot, string[] ov, int[] ol, string[] errs) -> bool ={
+    padEnd(tt, tv);
+    Mods M = new Mods{
+        tt: tt, tv: tv, tl: tl, ot: ot, ov: ov, ol: ol, errs: errs,
+        pubs: {}, hidden: {}, names: [], types: [], members: [], home: {}, bound: {}, ownName: [], ownFrom: [], ownTo: [], at: 0, seen: 0
+    };
+    listModules(M);
+    if (len(errs) > 0) { return false; }
+    map<string,int> made = {};                // the `__cryo_` helpers, which any module may bring
+    int[] open = [0];
+    int depth = 0;
+    int i = 0;
+    while (tt[i] != "EOF") {
+        if (tt[i] == "MODULE") {
+            M.seen = M.seen + 1;
+            M.at = M.seen;
+            depth = depth + 1;
+            if (depth < len(open)) { open[depth] = M.at; } else { open.push(M.at); }
+            i = i + 1;
+            continue;
+        }
+        if (tt[i] == "MODULE_END") { depth = depth - 1; M.at = open[depth]; i = i + 1; continue; }
+        int d = i;
+        while (isMark(tt, tv, d)) { d = d + 1; }
+        int end = pastStmt(tt, d);
+        if (end <= d) { end = d + 1; }
+        int e = declared(tt, tv, d);
+        if (e > 0 && starts_with(tv[e], "__cryo_") && tt[d] == "FN") {
+            if (has(made, tv[e])) { i = end; continue; }
+            made[tv[e]] = 1;
+        }
+        if (M.at > 0 && e < 0 && !isLoose(tt[d])) { i = end; continue; }     // it does not run
+        if (len(keys(M.names[M.at])) == 0) { modWalk(M, i, end); }
+        else {
+            while (i < d) { modPut(M, i, tv[i]); i = i + 1; }
+            modDecl(M, d, e, end);
+        }
+        i = end;
+    }
+    ot.push("EOF");
+    ov.push("");
+    ol.push(lineAt(tl, i));
+    return len(errs) == 0;
+}
+
+// `k__f` is `k::f` to whoever wrote it.
+fn prettyNames(string[] tt, string[] tv, string[] errs) -> void ={
+    int i = 0;
+    while (i < len(tt)) {
+        if (tt[i] == "MODULE") {
+            string alias = split(tv[i], "\t")[0];
+            int k = 0;
+            while (alias != "" && k < len(errs)) { errs[k] = replace(errs[k], alias + "__", alias + "::"); k = k + 1; }
+        }
+        i = i + 1;
+    }
+}

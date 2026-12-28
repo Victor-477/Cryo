@@ -1,0 +1,499 @@
+// ============================================================
+//  Cryo self-hosted names and scopes
+//
+//  The last pass before the code is generated. The generator writes as it reads
+//  and gives a function one slot for each name, so here
+//
+//    · a variable that hides another one gets a name of its own: the `x` of an
+//      inner block and the `x` around it are two variables;
+//    · a lambda becomes a function of the program, whose first parameters are
+//      the variables it uses from around it, by value;
+//    · a comprehension becomes a loop that fills a new array or map;
+//    · `for (k, v in m)` becomes a loop over one thing.
+//
+//  It runs after the checks, on tokens they accepted, so that a message is about
+//  what the user wrote. What it writes that no program can (`x~2`, CLOSURE,
+//  COMP) is for codegen.cryo alone.
+// ============================================================
+import "lexer.cryo"
+
+struct Scope {
+    string[] tt;  string[] tv;            // the tokens being read
+    string[] ot;  string[] ov;            // the tokens written
+    string[] xt;  string[] xv;            // the functions made out of lambdas
+    string[] name;                        // variables in scope: [base, n) is live
+    string[] call;                        // what each one is called now
+    int[] id;                             // which variable it is, among all
+    int n;  int base;
+    int around;                           // the ones below this are of the function around the lambda
+    int[] caps;                           // …and these are the ones it uses
+    bool[] written;                       // per id: assigned after it was declared
+    int[] held;                           // ids that a lambda holds a copy of
+    string[] heldName;
+    map<string,int> globals;              // the variables of the module
+    int made;                             // names made up so far
+}
+
+fn scPut(Scope S, string t, string v) -> void ={
+    S.ot.push(t);
+    S.ov.push(v);
+}
+fn scKeep(Scope S, int i) -> void ={ scPut(S, S.tt[i], S.tv[i]); }
+fn scKeepTo(Scope S, int a, int b) -> void ={
+    int i = a;
+    while (i < b) { scKeep(S, i); i = i + 1; }
+}
+// Code written as text.
+fn scText(Scope S, string src) -> void ={
+    string[] t = [];
+    string[] v = [];
+    lex(src, t, v);
+    int i = 0;
+    while (t[i] != "EOF") { scPut(S, t[i], v[i]); i = i + 1; }
+}
+fn scFresh(Scope S, string stem) -> string ={
+    S.made = S.made + 1;
+    return stem + to_string(S.made);
+}
+
+fn scFind(Scope S, string name) -> int ={
+    int i = S.n - 1;
+    while (i >= S.base) {
+        if (S.name[i] == name) { return i; }
+        i = i - 1;
+    }
+    return -1;
+}
+// What a variable declared here as `name` will be called.
+fn scName(Scope S, string name) -> string ={
+    if (scFind(S, name) < 0 && !has(S.globals, name)) { return name; }
+    return scFresh(S, name + "~");
+}
+fn scBind(Scope S, string name, string now) -> void ={
+    if (S.n < len(S.name)) { S.name[S.n] = name; S.call[S.n] = now; S.id[S.n] = len(S.written); }
+    else { S.name.push(name); S.call.push(now); S.id.push(len(S.written)); }
+    S.written.push(false);
+    S.n = S.n + 1;
+}
+// The name at `i`, used: a variable, or something else of the program.
+fn scUse(Scope S, int i) -> void ={
+    int at = scFind(S, S.tv[i]);
+    if (at < 0) { scKeep(S, i); return; }
+    if (at < S.around) { scHold(S, at); }
+    string n = S.tt[i + 1];
+    if (n == "ASSIGN" || n == "PLUS_ASSIGN" || n == "MINUS_ASSIGN" || n == "STAR_ASSIGN" || n == "SLASH_ASSIGN"
+        || n == "PERCENT_ASSIGN" || n == "PLUS_PLUS" || n == "MINUS_MINUS") { S.written[S.id[at]] = true; }
+    scPut(S, "IDENT", S.call[at]);
+}
+fn scHold(Scope S, int at) -> void ={
+    int k = 0;
+    while (k < len(S.caps)) { if (S.caps[k] == at) { return; } k = k + 1; }
+    S.caps.push(at);
+}
+
+// ── the constructs that declare names ───────────────────────
+
+// `for (…) {`, whose names are at [a, in_) and what it walks at [in_ + 1, b).
+// The names are in scope from here on.
+fn scEach(Scope S, int a, int in_, int b) -> void ={
+    string[] tt = S.tt;
+    string[] names = [];
+    int i = a;
+    int e = -1;
+    while (i < in_) {
+        e = declAhead(tt, i);
+        if (e < 0 && tt[i] == "IDENT") { e = i; }
+        if (e < 0) { i = i + 1; continue; }
+        names.push(S.tv[e]);
+        i = e + 1;
+    }
+    if (len(names) == 1) {
+        scPut(S, "FOR", "for");
+        scPut(S, "LPAREN", "(");
+        string now = scName(S, names[0]);
+        scPut(S, "IDENT", "any");
+        scPut(S, "IDENT", now);
+        scPut(S, "IN", "in");
+        scWalk(S, in_ + 1, b);
+        scPut(S, "RPAREN", ")");
+        scPut(S, "LBRACE", "{");
+        scBind(S, names[0], now);
+        return;
+    }
+    // what it walks is read once
+    string over = scFresh(S, "__over");
+    string at = scFresh(S, "__at");
+    int from = in_ + 1;
+    int to = b;
+    bool count = false;
+    bool call = tt[from] == "IDENT" && tt[from + 1] == "LPAREN" && pastClose(tt, from + 1) == b;
+    if (call && (S.tv[from] == "enumerate" || S.tv[from] == "pairs")) {
+        count = S.tv[from] == "enumerate";
+        from = from + 2;
+        to = b - 1;
+    }
+    scText(S, "any " + over + " = ");
+    scWalk(S, from, to);
+    scPut(S, "SEMICOLON", ";");
+    string[] value = [];
+    if (count) {
+        scText(S, "for (int " + at + " = 0; " + at + " < len(" + over + "); " + at + " = " + at + " + 1) {");
+        value = [at, over + "[" + at + "]"];
+    } else if (len(names) == 2) {
+        scText(S, "for (any " + at + " in keys(" + over + ")) {");
+        value = [at, over + "[" + at + "]"];
+    } else {
+        scText(S, "for (any " + at + " in " + over + ") {");
+        int k = 0;
+        while (k < len(names)) { value.push(at + "[" + to_string(k) + "]"); k = k + 1; }
+    }
+    int k = 0;
+    while (k < len(names)) {
+        string now = scName(S, names[k]);
+        scPut(S, "IDENT", "any");
+        scPut(S, "IDENT", now);
+        scText(S, "= " + value[k] + ";");
+        scBind(S, names[k], now);
+        k = k + 1;
+    }
+}
+
+fn scFor(Scope S, int from) -> int ={
+    string[] tt = S.tt;
+    int n = S.n;
+    int head = pastClose(tt, from + 1);       // the body's `{`
+    int end = pastClose(tt, head);
+    int e = declAhead(tt, from + 2);
+    int in_ = severalAt(tt, from + 2);
+    if (in_ < 0 && e > 0 && tt[e + 1] == "IN") { in_ = e + 1; }
+    if (in_ < 0 && tt[from + 2] == "IDENT" && tt[from + 3] == "IN") { in_ = from + 3; }
+    if (in_ > 0) {
+        // in a block, for what it declares before the loop
+        scPut(S, "LBRACE", "{");
+        scEach(S, from + 2, in_, head - 1);
+        scWalk(S, head + 1, end);
+        scPut(S, "RBRACE", "}");
+    } else {
+        scKeepTo(S, from, from + 2);
+        scWalk(S, from + 2, end);
+    }
+    S.n = n;
+    return end;
+}
+
+fn scMatch(Scope S, int from) -> int ={
+    string[] tt = S.tt;
+    int open = from + 1;
+    while (tt[open] != "LBRACE" || tt[pastClose(tt, open)] == "LBRACE") {
+        if (tt[open] == "LPAREN" || tt[open] == "LBRACKET" || tt[open] == "LBRACE") { open = pastClose(tt, open); } else { open = open + 1; }
+    }
+    int end = pastClose(tt, open);
+    int n = S.n;
+    scKeep(S, from);
+    scWalk(S, from + 1, open);
+    scKeep(S, open);
+    int i = open + 1;
+    while (i < end - 1) {
+        while (tt[i] != "FAT_ARROW" && tt[i] != "EOF") {
+            if (tt[i] == "IF") {
+                int k = arrowAt(tt, i);
+                scKeep(S, i);
+                scWalk(S, i + 1, k);
+                i = k;
+            } else if (tt[i] == "BIND") {
+                scPut(S, "BIND", scArmName(S, n, S.tv[i]));
+                i = i + 1;
+            } else if (tt[i] == "IDENT" && tt[i + 1] == "LPAREN") {
+                int k = pastClose(tt, i + 1);
+                scKeepTo(S, i, i + 2);
+                i = i + 2;
+                while (i < k) {
+                    if (tt[i] == "IDENT" && S.tv[i] != "_") { scPut(S, "IDENT", scArmName(S, n, S.tv[i])); } else { scKeep(S, i); }
+                    i = i + 1;
+                }
+            } else { scKeep(S, i); i = i + 1; }
+        }
+        scKeep(S, i);
+        i = i + 1;
+        // an arm of a `match` used as a value, for the code generator to refuse
+        if (tt[i] != "LBRACE") { scKeepTo(S, i, end); S.n = n; return end; }
+        int k = pastClose(tt, i);
+        scWalk(S, i, k);
+        i = k;
+        S.n = n;
+    }
+    scKeepTo(S, i, end);
+    return end;
+}
+// `A(x) | B(x)`: one x for the whole arm
+fn scArmName(Scope S, int n, string name) -> string ={
+    int at = scFind(S, name);
+    if (at >= n) { return S.call[at]; }
+    string now = scName(S, name);
+    scBind(S, name, now);
+    return now;
+}
+
+// `[e for x in xs if c]` ->  COMP  for (…) { if (c) { COMP_PUT e; } }  COMP_END
+fn scComp(Scope S, int from, int at) -> int ={
+    string[] tt = S.tt;
+    int close = pastClose(tt, from) - 1;
+    int n = S.n;
+    int a = at + 1;
+    int b = a;
+    int cond = -1;
+    if (tt[a] == "LPAREN") { b = pastClose(tt, a) - 1; a = a + 1; cond = b + 1; }
+    else {
+        while (b < close && tt[b] != "IF") {
+            if (tt[b] == "LPAREN" || tt[b] == "LBRACKET" || tt[b] == "LBRACE") { b = pastClose(tt, b); } else { b = b + 1; }
+        }
+        cond = b;
+    }
+    int in_ = a;
+    while (tt[in_] != "IN") { in_ = in_ + 1; }
+    string res = scFresh(S, "__made");
+    scPut(S, "COMP", tv1(S, from) + res);
+    scEach(S, a, in_, b);
+    if (tt[cond] == "IF") {
+        scText(S, "if (");
+        scWalk(S, cond + 1, close);
+        scText(S, ") {");
+    }
+    scPut(S, "COMP_PUT", tv1(S, from) + res);
+    scWalk(S, from + 1, at);
+    scPut(S, "SEMICOLON", ";");
+    if (tt[cond] == "IF") { scPut(S, "RBRACE", "}"); }
+    scPut(S, "RBRACE", "}");
+    scPut(S, "COMP_END", res);
+    S.n = n;
+    return close + 1;
+}
+fn tv1(Scope S, int i) -> string ={
+    if (S.tt[i] == "LBRACKET") { return "["; }
+    return "{";
+}
+
+// `(int x) => x + k`  ->  CLOSURE f  k  CLOSURE_END, and
+// `fn f(any k, int x) -> any ={ return x + k; }` at the end of the program.
+fn scLambda(Scope S, int from) -> int ={
+    string[] tt = S.tt;
+    int close = pastClose(tt, from);          // the `=>`
+    string[] ot = S.ot;
+    string[] ov = S.ov;
+    int around = S.around;
+    int[] caps = S.caps;
+    int n = S.n;
+    string[] pt = [];
+    string[] pv = [];
+    string[] bt = [];
+    string[] bv = [];
+    int[] mine = [];
+    S.around = n;
+    S.caps = mine;
+    S.ot = pt;
+    S.ov = pv;
+    int i = from + 1;
+    while (i < close - 1) {
+        int e = declAhead(tt, i);
+        if (e < 0) { scKeep(S, i); i = i + 1; continue; }
+        string now = scName(S, S.tv[e]);
+        scKeepTo(S, i, e);
+        scPut(S, "IDENT", now);
+        scBind(S, S.tv[e], now);
+        i = e + 1;
+    }
+    S.ot = bt;
+    S.ov = bv;
+    i = close + 1;
+    int end = i;
+    if (tt[i] == "LBRACE") { end = pastClose(tt, i); scWalk(S, i, end); }
+    else {
+        end = exprEnd(tt, i);
+        scPut(S, "LBRACE", "{");
+        if (!(tt[i] == "IDENT" && (S.tv[i] == "print" || S.tv[i] == "throw"))) { scPut(S, "RETURN", "return"); }
+        scWalk(S, i, end);
+        scPut(S, "SEMICOLON", ";");
+        scPut(S, "RBRACE", "}");
+    }
+    S.ot = ot;
+    S.ov = ov;
+    S.around = around;
+    S.caps = caps;
+    S.n = n;
+    string f = scFresh(S, "__lambda_");
+    string[] ft = ["FN", "IDENT", "LPAREN"];
+    string[] fv = ["fn", f, "("];
+    scPut(S, "CLOSURE", f);
+    int k = 0;
+    while (k < len(mine)) {
+        int at = mine[k];
+        if (at < around) { scHold(S, at); }
+        S.held.push(S.id[at]);
+        S.heldName.push(S.name[at]);
+        scPut(S, "IDENT", S.call[at]);
+        if (k > 0) { ft.push("COMMA"); fv.push(","); }
+        ft.push("IDENT"); fv.push("any");
+        ft.push("IDENT"); fv.push(S.call[at]);
+        k = k + 1;
+    }
+    scPut(S, "CLOSURE_END", "");
+    if (k > 0 && len(pt) > 0) { ft.push("COMMA"); fv.push(","); }
+    k = 0;
+    while (k < len(ft)) { S.xt.push(ft[k]); S.xv.push(fv[k]); k = k + 1; }
+    k = 0;
+    while (k < len(pt)) { S.xt.push(pt[k]); S.xv.push(pv[k]); k = k + 1; }
+    S.xt.push("RPAREN"); S.xv.push(")");
+    k = 0;
+    while (k < len(bt)) { S.xt.push(bt[k]); S.xv.push(bv[k]); k = k + 1; }
+    return end;
+}
+
+fn scFn(Scope S, int from) -> int ={
+    string[] tt = S.tt;
+    int base = S.base;
+    int around = S.around;
+    int n = S.n;
+    S.base = n;
+    S.around = n;
+    scKeepTo(S, from, from + 2);
+    int i = from + 2;
+    while (tt[i] != "LPAREN") { scKeep(S, i); i = i + 1; }
+    int close = pastClose(tt, i) - 1;
+    scKeep(S, i);
+    i = i + 1;
+    while (i < close) {
+        int e = declAhead(tt, i);
+        if (e < 0) { scKeep(S, i); i = i + 1; continue; }
+        // nothing to tell it from: a parameter hides the module's everywhere
+        scKeepTo(S, i, e + 1);
+        scBind(S, S.tv[e], S.tv[e]);
+        i = e + 1;
+    }
+    while (tt[i] != "LBRACE" && tt[i] != "EOF") { scKeep(S, i); i = i + 1; }
+    int end = pastClose(tt, i);
+    scWalk(S, i, end);
+    S.base = base;
+    S.around = around;
+    S.n = n;
+    return end;
+}
+
+// Tokens [a, b): statements, or an expression.
+fn scWalk(Scope S, int a, int b) -> void ={
+    string[] tt = S.tt;
+    string[] tv = S.tv;
+    int[] mark = [];                          // variables in scope where each `{` opened
+    bool[] fields = [];                       // …and whether it is a struct literal's
+    int depth = 0;
+    int i = a;
+    while (i < b) {
+        string t = tt[i];
+        string prev = "SEMICOLON";
+        if (i > a) { prev = tt[i - 1]; }
+        if (t == "FN" && tt[i + 1] == "IDENT") { i = scFn(S, i); continue; }
+        if (t == "FOR" && tt[i + 1] == "LPAREN") { i = scFor(S, i); continue; }
+        if (t == "MATCH") { i = scMatch(S, i); continue; }
+        if ((t == "STRUCT" || t == "SCHEMA" || t == "ENUM" || t == "TRAIT" || t == "IMPL" || t == "PERMISSIONS" || t == "SKILL")
+            && prev != "NEW") {
+            int j = i;
+            while (tt[j] != "LBRACE" && tt[j] != "EOF") { j = j + 1; }
+            j = pastClose(tt, j);
+            scKeepTo(S, i, j);
+            i = j;
+            continue;
+        }
+        if (t == "CATCH" && tt[i + 1] == "LPAREN") {
+            int close = pastClose(tt, i + 1);
+            int end = pastClose(tt, close);
+            int n = S.n;
+            string now = scName(S, tv[close - 2]);
+            scKeepTo(S, i, close - 2);
+            scPut(S, "IDENT", now);
+            scKeep(S, close - 1);
+            scBind(S, tv[close - 2], now);
+            scWalk(S, close, end);
+            S.n = n;
+            i = end;
+            continue;
+        }
+        if (t == "LPAREN" && pastClose(tt, i) < b && tt[pastClose(tt, i)] == "FAT_ARROW") { i = scLambda(S, i); continue; }
+        if (t == "LBRACKET" && compAt(tt, i) > 0) { i = scComp(S, i, compAt(tt, i)); continue; }
+        if (t == "LBRACE" && mapCompAt(tt, i) > 0) { i = scComp(S, i, mapCompAt(tt, i)); continue; }
+        if (t == "LBRACE") {
+            bool f = (prev == "IDENT" || prev == "GT" || prev == "SKILL") && fieldsAhead(tt, i);
+            if (depth < len(mark)) { mark[depth] = S.n; fields[depth] = f; } else { mark.push(S.n); fields.push(f); }
+            depth = depth + 1;
+        }
+        if (t == "RBRACE" && depth > 0) { depth = depth - 1; S.n = mark[depth]; }
+        if ((t == "CASE" || t == "DEFAULT") && depth > 0) { S.n = mark[depth - 1]; }      // each case is a block
+        if (prev == "SEMICOLON" || prev == "LBRACE" || prev == "RBRACE" || prev == "CONST" || prev == "COLON") {
+            int e = declAhead(tt, i);
+            if (e > 0 && tt[e + 1] == "ASSIGN") {
+                // its value does not see it: `int x = x + 1;` starts from the x outside
+                int end = exprEnd(tt, e + 2);
+                string now = scName(S, tv[e]);
+                scKeepTo(S, i, e);
+                scPut(S, "IDENT", now);
+                scKeep(S, e + 1);
+                scWalk(S, e + 2, end);
+                scBind(S, tv[e], now);
+                i = end;
+                continue;
+            }
+        }
+        if (t == "LANG_BLOCK") {
+            // `>c(…)<n = total>`: only what is after the `=` is ours
+            int end = blockEnd(tt, i);
+            while (i < end) {
+                if (tt[i] == "IDENT" && tt[i - 1] == "ASSIGN") { scUse(S, i); } else { scKeep(S, i); }
+                i = i + 1;
+            }
+            continue;
+        }
+        if (t == "IDENT") {
+            bool dot = prev == "QUESTION_DOT" || (prev == "DOT" && !(i > a + 1 && tt[i - 2] == "RANGE"));
+            bool key = tt[i + 1] == "COLON" && (prev == "LBRACE" || prev == "COMMA") && depth > 0 && fields[depth - 1];
+            if (dot || key) { scKeep(S, i); } else { scUse(S, i); }
+            i = i + 1;
+            continue;
+        }
+        scKeep(S, i);
+        i = i + 1;
+    }
+}
+
+// The program, ready for the code generator. `vars` are the module's variables.
+fn settleNames(string[] tt, string[] tv, string[] vars, string[] ot, string[] ov) -> void ={
+    padEnd(tt, tv);
+    Scope S = new Scope{
+        tt: tt, tv: tv, ot: ot, ov: ov, xt: [], xv: [], name: [], call: [], id: [], n: 0, base: 0, around: 0,
+        caps: [], written: [], held: [], heldName: [], globals: {}, made: 0
+    };
+    map<string,int> globals = S.globals;
+    int i = 0;
+    while (i < len(vars)) { globals[vars[i]] = 1; i = i + 1; }
+    i = 0;
+    while (tt[i] != "EOF") {
+        int end = pastStmt(tt, i);
+        if (end <= i) { end = i + 1; }
+        int e = declAhead(tt, i);
+        if (e > 0 && tt[e + 1] == "ASSIGN" && has(globals, tv[e])) {
+            scKeepTo(S, i, e + 2);            // the module's, which keeps its name
+            scWalk(S, e + 2, end);
+        } else { scWalk(S, i, end); }
+        i = end;
+    }
+    i = 0;
+    while (i < len(S.held)) {
+        // A copy taken before the last assignment would be an old value, and
+        // the other backends share the variable itself.
+        if (S.written[S.held[i]]) {
+            unsupported("a lambda that uses '" + S.heldName[i] + "', which is assigned again in the function around it (copy it into a new variable and use that),");
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < len(S.xt)) { ot.push(S.xt[i]); ov.push(S.xv[i]); i = i + 1; }
+    ot.push("EOF");
+    ov.push("");
+}

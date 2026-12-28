@@ -46,6 +46,11 @@ fn dirOf(string p) -> string ={
     return substr(s, 0, last);
 }
 
+fn baseName(string p) -> string ={
+    string[] w = split(normSlashes(p), "/");
+    return w[len(w) - 1];
+}
+
 fn joinPath(string dir, string rel) -> string ={
     string r = normSlashes(rel);
     if (dir == "") { return r; }
@@ -103,12 +108,25 @@ fn extractImportTarget(string trimmed) -> string ={
     return substr(rest, 0, q2);
 }
 
-// What follows an import on its line: `import "a.cryo" as a; import "b.cryo";`
-fn afterImport(string trimmed) -> string ={
+// What follows the path of an import on its line.
+fn pastTarget(string trimmed) -> string ={
     int q1 = find(trimmed, "\"");
     string rest = substr(trimmed, q1 + 1, len(trimmed) - q1 - 1);
     int q2 = find(rest, "\"");
-    rest = trim(substr(rest, q2 + 1, len(rest) - q2 - 1));
+    return trim(substr(rest, q2 + 1, len(rest) - q2 - 1));
+}
+// The `a` of `import "x.cryo" as a;`, "" when it has none.
+fn importAlias(string trimmed) -> string ={
+    string rest = pastTarget(trimmed);
+    if (!starts_with(rest, "as ")) { return ""; }
+    rest = trim(substr(rest, 3, len(rest) - 3));
+    int n = 0;
+    while (n < len(rest) && isAlnum(rest[n])) { n = n + 1; }
+    return substr(rest, 0, n);
+}
+// What follows an import on its line: `import "a.cryo" as a; import "b.cryo";`
+fn afterImport(string trimmed) -> string ={
+    string rest = pastTarget(trimmed);
     int semi = find(rest, ";");
     if (semi < 0 || (semi > 0 && !starts_with(rest, "as "))) { return ""; }
     return trim(substr(rest, semi + 1, len(rest) - semi - 1));
@@ -116,10 +134,13 @@ fn afterImport(string trimmed) -> string ={
 
 // `from` gets, for each line of the text returned, the file and the line it was
 // written on ("a.cryo\t12"): an error is shown where the user wrote it.
-fn resolveModuleRec(string path, string[] visited, string[] from) -> string ={
+//
+// What a module brings goes between two marks (modules.cryo), which say whose
+// names those are. `visited` has "file\talias": under two aliases a file is two
+// modules, as in the reference. `loading` is how the import got here, and a
+// file that is already in it imports itself.
+fn resolveModuleRec(string path, string[] visited, string[] loading, string[] from) -> string ={
     string np = normPath(path);
-    if (strInList(visited, np)) { return ""; }
-    visited.push(np);
     if (!file_exists(np)) {
         throw("[cryoc_native] file not found: " + np);
     }
@@ -134,6 +155,7 @@ fn resolveModuleRec(string path, string[] visited, string[] from) -> string ={
         string tr = trim(ln);
         string imp = extractImportTarget(tr);
         string here = np + "\t" + to_string(i + 1);
+        if (starts_with(tr, "//@@")) { ln = ""; }           // the marks are the resolver's
         if (imp == "") { out.push(ln); from.push(here); }
         while (imp != "") {
             string subPath = "";
@@ -146,9 +168,23 @@ fn resolveModuleRec(string path, string[] visited, string[] from) -> string ={
             } else {
                 subPath = joinPath(baseDir, imp);
             }
-            int before = len(from);
-            string subSrc = resolveModuleRec(subPath, visited, from);
-            if (len(from) > before) { out.push(subSrc); }
+            string sub = normPath(subPath);
+            string alias = importAlias(tr);
+            if (!strInList(visited, sub + "\t" + alias)) {
+                if (strInList(loading, sub)) {
+                    string[] chain = [];
+                    int k = 0;
+                    while (k < len(loading)) { chain.push(baseName(loading[k])); k = k + 1; }
+                    chain.push(baseName(sub));
+                    throw("[Module Error] import cycle detected: " + join(chain, " -> "));
+                }
+                out.push("//@@module " + alias + "\t" + sub);
+                from.push(here);
+                out.push(resolveModuleRec(sub, visited, concat(loading, [sub]), from));
+                visited.push(sub + "\t" + alias);       // now: until here it is in `loading`
+                out.push("//@@end");
+                from.push(here);
+            }
             tr = afterImport(tr);
             imp = extractImportTarget(tr);
             if (imp == "" && tr != "") { out.push(tr); from.push(here); }
@@ -164,7 +200,8 @@ fn loadResolvedSource(string path) -> string ={
 }
 fn loadWithOrigin(string path, string[] from) -> string ={
     string[] visited = [];
-    return resolveModuleRec(path, visited, from);
+    string[] loading = [];
+    return resolveModuleRec(path, visited, loading, from);
 }
 
 // ── Native standalone executable bundler (`PYROBND1`) ────────
@@ -491,10 +528,15 @@ fn runTestFile(string path) -> int ={
     string src = loadResolvedSource(path);
     string[] tt = [];
     string[] tv = [];
-    lex(src, tt, tv);
+    int[] tl = [];
+    lexLines(src, tt, tv, tl);
     string[] testNames = [];
     int i = 0;
+    int inside = 0;                     // of a module: its tests are for its own file
     while (i + 2 < len(tt)) {
+        if (tt[i] == "MODULE") { inside = inside + 1; }
+        if (tt[i] == "MODULE_END") { inside = inside - 1; }
+        if (inside > 0) { i = i + 1; continue; }
         if (tt[i] == "IDENT" && tv[i] == "test" && tt[i + 1] == "FN" && tt[i + 2] == "IDENT") {
             testNames.push(tv[i + 2]);
         }

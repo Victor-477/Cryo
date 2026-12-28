@@ -378,6 +378,7 @@ class CastExpr(Node):
 class UnwrapExpr(Node):
     """Unwraps an optional: 'x!' (aborts if null)."""
     operand: Node
+    proven: bool = False     # put there by typecheck.unwrap_narrowed, after a test
 
 @dataclass
 class TryExpr(Node):

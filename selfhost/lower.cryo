@@ -27,6 +27,8 @@
 // ============================================================
 import "lexer.cryo"
 import "check.cryo"
+import "modules.cryo"
+import "helpers.cryo"
 
 struct Low {
     string[] tt;  string[] tv;            // the tokens being read
@@ -61,9 +63,10 @@ struct Low {
     bool inFn;
     string esc;                           // what `\$` left in a string (lexer.cryo)
     map<string,int> jsAt;                 // type -> its JSON check
-    bool mods;                            // the program names things `g::X`
     string arg;  string arg2;  string argj;     // types of the last call's arguments: 1st, 2nd, joined
-    int skip;                            // arguments of the next call written before its name: `x |> f(y)`
+    string[] preT;  string[] preV;        // the argument written before the name: `x |> f(y)`
+    int arrow;                            // the `=>` of the arm whose `if` is being read, or -1
+    int skip;                             // arguments of the next call written before its name: `x |> f(y)`
 
     // what the checker keeps (check.cryo)
     int[] tl;  int line;  bool live;      // lines of tt; live = tt is the program, not a fragment
@@ -363,7 +366,7 @@ fn declare(Low L) -> void ={
     map<string,string> kind = {};
     while (i + 1 < len(L.tt)) {
         string t = L.tt[i];
-        if (depth == 0 && !L.mods && L.tt[i + 1] == "IDENT" && (t == "FN" || t == "STRUCT" || t == "SCHEMA" || t == "ENUM")) {
+        if (depth == 0 && L.tt[i + 1] == "IDENT" && (t == "FN" || t == "STRUCT" || t == "SCHEMA" || t == "ENUM")) {
             string k = "function";
             if (t != "FN") { k = replace(lower(t), "schema", "struct"); }
             string n = L.tv[i + 1];
@@ -439,9 +442,10 @@ fn zero(Low L, string ty) -> void ={
 // A whole expression: `a..b` makes an array, and `x |> f(y)` is `f(x, y)`.
 // Whoever reads the `..` itself — a loop, a slice — calls lwTern.
 fn lwExpr(Low L, int from, string want) -> int ={
+    int a = len(L.ot);
     int i = lwRange(L, from, want);
     while (L.tt[i] == "PIPE_GT") {
-        keep(L, i);
+        int b = len(L.ot);
         i = i + 1;
         string left = L.last;
         string f = L.tv[i];
@@ -456,6 +460,24 @@ fn lwExpr(Low L, int from, string want) -> int ={
         }
         string[] ps = paramsOf(sig);
         if (len(ps) > 0) { fit(L, left, ps[0], "pass {0} as argument 1 of '" + f + "', which is {1}"); }
+        if (L.tt[i] == "IDENT" && has(L.fnAt, f) && varAt(L, f) < 0 && !has(L.gvAt, f)
+            && L.tt[i + 1] != "DOT" && L.tt[i + 1] != "LBRACKET"
+            && !(L.tt[i + 1] == "LPAREN" && L.tt[pastClose(L.tt, i + 1)] == "LPAREN")) {
+            // one of the program's functions: its defaults go in too
+            string[] ot = L.ot;
+            string[] ov = L.ov;
+            string[] bt = ["IDENT"];
+            string[] bv = [f];
+            L.preT = slice(ot, a, b);
+            L.preV = slice(ov, a, b);
+            L.ot = bt;
+            L.ov = bv;
+            i = lwCall(L, i + 1, f);
+            L.ot = ot;
+            L.ov = ov;
+            again(L, a, bt, bv);
+            continue;
+        }
         if (L.tt[i] == "IDENT" && L.tt[i + 1] == "LPAREN") {
             // its first argument is the one on the left
             keep(L, i);
@@ -471,16 +493,79 @@ fn lwExpr(Low L, int from, string want) -> int ={
             i = lwRange(L, i, "");
             L.last = resultOf(L.last);
         }
+        piped(L, a, b);
     }
     return i;
 }
 fn lwRange(Low L, int from, string want) -> int ={
+    int a = len(L.ot);
     int i = lwTern(L, from, want);
     if (L.tt[i] != "RANGE" && L.tt[i] != "RANGE_INCL") { return i; }
-    keep(L, i);
+    int b = len(L.ot);
+    bool last = L.tt[i] == "RANGE_INCL";
     i = lwTern(L, i + 1, "int");
+    string[] t = ["IDENT", "LPAREN"];
+    string[] v = ["__cryo_range", "("];
+    t = concat(t, slice(L.ot, a, b));
+    v = concat(v, slice(L.ov, a, b));
+    t.push("COMMA"); v.push(",");
+    t = concat(t, slice(L.ot, b, len(L.ot)));
+    v = concat(v, slice(L.ov, b, len(L.ov)));
+    if (last) { t.push("PLUS"); v.push("+"); t.push("INT_LIT"); v.push("1"); }
+    t.push("RPAREN"); v.push(")");
+    again(L, a, t, v);
+    makeFn(L, "__cryo_range", "fn __cryo_range(int lo, int hi) -> any ={ any out = []; int i = lo; while (i < hi) { out.push(i); i = i + 1; } return out; }");
     L.last = "int[]";
     return i;
+}
+// What was written from `at` on, written as (t, v) instead: never shorter. In
+// place, because others hold the same list.
+fn again(Low L, int at, string[] t, string[] v) -> void ={
+    string[] ot = L.ot;
+    string[] ov = L.ov;
+    int n = len(ot) - at;
+    int k = 0;
+    while (k < len(t)) {
+        if (k < n) { ot[at + k] = t[k]; ov[at + k] = v[k]; } else { ot.push(t[k]); ov.push(v[k]); }
+        k = k + 1;
+    }
+}
+// The tokens of `left |> f`: `left` first among f's arguments.
+fn piped(Low L, int a, int b) -> void ={
+    string[] t = slice(L.ot, b, len(L.ot));
+    string[] v = slice(L.ov, b, len(L.ov));
+    string[] lt = slice(L.ot, a, b);
+    string[] lv = slice(L.ov, a, b);
+    int n = len(t);
+    int past = 0;
+    if (t[0] == "LPAREN") { past = pastClose(t, 0); }
+    bool lambda = past > 0 && past < n && t[past] == "FAT_ARROW";
+    int open = n - 1;                       // the bracket of its last arguments
+    int d = 0;
+    while (open >= 0) {
+        if (t[open] == "RPAREN" || t[open] == "RBRACKET" || t[open] == "RBRACE") { d = d + 1; }
+        if (t[open] == "LPAREN" || t[open] == "LBRACKET" || t[open] == "LBRACE") { d = d - 1; }
+        if (d == 0) { break; }
+        open = open - 1;
+    }
+    if (!lambda && n > 1 && t[n - 1] == "RPAREN" && open > 0 && (t[open - 1] == "IDENT" || t[open - 1] == "MAP" || t[open - 1] == "RPAREN" || t[open - 1] == "RBRACKET")) {
+        string[] xt = concat(slice(t, 0, open + 1), lt);
+        string[] xv = concat(slice(v, 0, open + 1), lv);
+        if (open + 1 < n - 1) { xt.push("COMMA"); xv.push(","); }
+        again(L, a, concat(xt, slice(t, open + 1, n)), concat(xv, slice(v, open + 1, n)));
+        return;
+    }
+    string[] xt = t;
+    string[] xv = v;
+    if (n > 1) {
+        xt = concat(concat(["LPAREN"], t), ["RPAREN"]);
+        xv = concat(concat(["("], v), [")"]);
+    }
+    xt.push("LPAREN"); xv.push("(");
+    xt = concat(xt, lt);
+    xv = concat(xv, lv);
+    xt.push("RPAREN"); xv.push(")");
+    again(L, a, xt, xv);
 }
 
 fn isTo(string t) -> bool ={                // goes on with the value on its left
@@ -745,7 +830,7 @@ fn lwOperand(Low L, int i, string want) -> int ={
     else if (t == "LBRACKET")  { j = lwArray(L, i, want); }
     else if (t == "LBRACE")    { j = lwMap(L, i, want); }
     else if (t == "LPAREN") {
-        if (tt[pastClose(tt, i)] == "FAT_ARROW") { return lwLambda(L, i, want); }
+        if (tt[pastClose(tt, i)] == "FAT_ARROW" && pastClose(tt, i) != L.arrow) { return lwLambda(L, i, want); }
         keep(L, i);
         j = lwExpr(L, i + 1, want);
         if (tt[j] == "RPAREN") { keep(L, j); j = j + 1; }
@@ -960,7 +1045,16 @@ fn lwCall(Low L, int i, string name) -> int ={
     int pos = 0;
     int named = 0;
     int errs0 = len(L.errs);
-    while (L.tt[j] != "RPAREN" && L.tt[j] != "EOF") {
+    bool bare = L.tt[i] != "LPAREN";        // `x |> f`
+    if (bare) { j = i; }
+    if (len(L.preT) > 0) {
+        emitAll(L, L.preT, L.preV, 0, len(L.preT));
+        if (np > 0) { s0[0] = 0; s1[0] = len(bt); } else { s0.push(0); s1.push(len(bt)); }
+        pos = 1;
+        string[] none = [];
+        L.preT = none;
+    }
+    while (!bare && L.tt[j] != "RPAREN" && L.tt[j] != "EOF") {
         int slot = pos;
         if (L.tt[j] == "IDENT" && L.tt[j + 1] == "COLON") {
             string an = L.tv[j];
@@ -986,7 +1080,7 @@ fn lwCall(Low L, int i, string name) -> int ={
         if (L.tt[j] == "COMMA") { j = j + 1; }
         else if (j == at) { j = j + 1; }
     }
-    if (L.tt[j] == "RPAREN") { j = j + 1; }
+    if (!bare && L.tt[j] == "RPAREN") { j = j + 1; }
     L.ot = ot;
     L.ov = ov;
     emit(L, "LPAREN", "(");
@@ -1315,13 +1409,19 @@ fn lwArray(Low L, int from, string want) -> int ={
     L.ot = bt;
     L.ov = bv;
     while (L.tt[i] != "RBRACKET" && L.tt[i] != "EOF") {
-        i = lwInto(L, i, w, "put {0} in an array of {1}");
+        if (L.tt[i] == "RANGE" && L.tt[i + 1] == "DOT") {       // `...xs`: what it holds
+            keepTo(L, i, i + 2);
+            string some = "";
+            if (w != "") { some = withSuffix(w, "[]"); }
+            i = lwInto(L, i + 2, some, "put {0} in an array of {1}");
+            L.last = elemOf(L.last);
+        } else { i = lwInto(L, i, w, "put {0} in an array of {1}"); }
         if (n == 0) { all = L.last; } else { all = joinTypes(all, L.last); }
         ty.push(L.last);
         at.push(len(bt));
         n = n + 1;
         if (L.tt[i] == "COMMA") { i = i + 1; }
-        else if (L.tt[i] != "RBRACKET") {
+        else if (L.tt[i] != "RBRACKET" && !(startsExpr(L.tt[i]) && len(bt) > at[n - 1])) {   // `["a" "b"]` has two
             // not a literal this pass can read: for the code generator to refuse
             int e = pastClose(L.tt, from) - 1;
             keepTo(L, i, e);
@@ -1343,6 +1443,25 @@ fn lwArray(Low L, int from, string want) -> int ={
     return i;
 }
 
+// (at, av) becomes `map_merge(at, bt)`; the first time, with nothing in it yet,
+// just bt. `literal`: bt is a map literal without its last brace.
+fn merged(string[] at, string[] av, string[] bt, string[] bv, bool literal) -> void ={
+    string[] t = slice(at, 0, len(at));
+    string[] v = slice(av, 0, len(av));
+    if (literal) { bt.push("RBRACE"); bv.push("}"); }
+    if (len(t) > 0) {
+        t = concat(concat(["IDENT", "LPAREN"], t), ["COMMA"]);
+        v = concat(concat(["map_merge", "("], v), [","]);
+    }
+    t = concat(t, bt);
+    v = concat(v, bv);
+    if (len(at) > 0) { t.push("RPAREN"); v.push(")"); }
+    int i = 0;
+    while (i < len(t)) {
+        if (i < len(at)) { at[i] = t[i]; av[i] = v[i]; } else { at.push(t[i]); av.push(v[i]); }
+        i = i + 1;
+    }
+}
 fn lwMap(Low L, int from, string want) -> int ={
     int comp = compAt(L.tt, from);
     if (comp > 0) { return lwComp(L, from, comp, want); }
@@ -1354,8 +1473,36 @@ fn lwMap(Low L, int from, string want) -> int ={
     string vs = "";
     int i = from + 1;
     int n = 0;
-    keep(L, from);
+    string[] ot = L.ot;
+    string[] ov = L.ov;
+    string[] at = [];                       // the map so far, when it has a `...m`
+    string[] av = [];
+    string[] bt = ["LBRACE"];               // and the literal being read
+    string[] bv = ["{"];
+    bool some = false;
+    L.ot = bt;
+    L.ov = bv;
     while (L.tt[i] != "RBRACE" && L.tt[i] != "EOF") {
+        if (L.tt[i] == "RANGE" && L.tt[i + 1] == "DOT") {
+            // `{a: 1, ...m, b: 2}`  ->  map_merge(map_merge({a: 1}, m), {b: 2})
+            if (len(bt) > 1 || n == 0) { merged(at, av, bt, bv, true); }
+            string[] mt = [];
+            string[] mv = [];
+            L.ot = mt;
+            L.ov = mv;
+            i = lwInto(L, i + 2, noOpt(want), "put {0} in a map of {1}");
+            if (n == 0) { ks = keyOf(L.last); vs = elemOf(L.last); }
+            else { ks = joinTypes(ks, keyOf(L.last)); vs = joinTypes(vs, elemOf(L.last)); }
+            merged(at, av, mt, mv, false);
+            bt = ["LBRACE"];
+            bv = ["{"];
+            L.ot = bt;
+            L.ov = bv;
+            some = true;
+            n = n + 1;
+            if (L.tt[i] == "COMMA") { i = i + 1; }
+            continue;
+        }
         i = lwInto(L, i, kw_, "use {0} as a key of a map keyed by {1}");
         if (n == 0) { ks = L.last; } else { ks = joinTypes(ks, L.last); }
         if (L.tt[i] == "COLON") { keep(L, i); i = lwInto(L, i + 1, vw, "put {0} in a map of {1}"); }
@@ -1368,7 +1515,14 @@ fn lwMap(Low L, int from, string want) -> int ={
             i = e;
         }
     }
-    if (L.tt[i] == "RBRACE") { keep(L, i); i = i + 1; }
+    if (L.tt[i] == "RBRACE") { i = i + 1; }
+    L.ot = ot;
+    L.ov = ov;
+    if (!some) { emitAll(L, bt, bv, 0, len(bt)); emit(L, "RBRACE", "}"); }
+    else {
+        if (len(bt) > 1) { merged(at, av, bt, bv, true); }
+        emitAll(L, at, av, 0, len(at));
+    }
     L.last = "map<" + orAny(ks) + "," + orAny(vs) + ">";
     if (kw_ != "") { L.last = noOpt(want); }
     return i;
@@ -1512,13 +1666,7 @@ fn lwString(Low L, string s) -> void ={
         if (frag == "") { bad(L, "empty interpolation '\${}'"); }
         string[] ft = [];
         string[] fv = [];
-        string[] rt = [];
-        string[] rv = [];
-        lex(frag, rt, rv);
-        int[] rl = [];
-        int[] fl = [];
-        while (len(rl) < len(rt)) { rl.push(L.line); }
-        dropModules(rt, rv, rl, ft, fv, fl);
+        lex(frag, ft, fv);
         padEnd(ft, fv);
         bool live = L.live;
         L.live = false;
@@ -1551,9 +1699,6 @@ fn which(Low L, string name, string want, int next) -> int ={
     if (L.tt[next] == "EQ" || L.tt[next] == "NEQ") {
         w = noOpt(peekType(L, next + 1)) + "_" + name;
         if (has(L.memAt, w)) { return L.memAt[w]; }
-    }
-    if (L.mods) {
-        bad(L, "'" + name + "' is a member of two enums, and the self-hosted compiler cannot tell which is meant: write " + L.enName[L.mEnum[m]] + "_" + name + ", with the name of its enum");
     }
     return m;
 }
@@ -2274,7 +2419,13 @@ fn lwMatch(Low L, int from, bool value, string want) -> int ={
     while (L.tt[i] != "RBRACE" && L.tt[i] != "EOF") {
         int vn = L.vn;
         while (L.tt[i] != "FAT_ARROW" && L.tt[i] != "RBRACE" && L.tt[i] != "EOF") {
-            if (L.tt[i] == "IF") { keep(L, i); i = lwExpr(L, i + 1, ""); continue; }
+            if (L.tt[i] == "IF") {
+                keep(L, i);
+                L.arrow = arrowAt(L.tt, i);         // `if (v > 1) =>` is no lambda
+                i = lwExpr(L, i + 1, "");
+                L.arrow = -1;
+                continue;
+            }
             if (L.tt[i] == "STR_LIT") { lwString(L, L.tv[i]); i = i + 1; continue; }
             if (L.tv[i] == "_") { other = true; }
             if (L.tt[i] != "IDENT" || L.tv[i] == "_") { keep(L, i); i = i + 1; continue; }
@@ -2409,7 +2560,7 @@ fn lwReturn(Low L, int i) -> int ={
     } else {
         j = lwInto(L, j, L.ret, "return {0} from a function that returns {1}");
     }
-    if (L.tt[j] == "SEMICOLON") { keep(L, j); j = j + 1; }
+    j = semi(L, j);
     L.fin = true;
     return j;
 }
@@ -2489,6 +2640,58 @@ fn lwAssign(Low L, int i, int at) -> int ={
     return j;
 }
 
+// The end of the expression at `i`.
+fn exprEnd(string[] tt, int from) -> int ={
+    int i = from;
+    int asked = 0;                            // `?` whose `:` is to come
+    while (true) {
+        string t = tt[i];
+        if (t == "LPAREN" || t == "LBRACKET" || t == "LBRACE") { i = pastClose(tt, i); continue; }
+        if (t == "INTERP") {
+            int d = 0;
+            while (tt[i] != "INTERP_END" || d > 1) {
+                if (tt[i] == "INTERP") { d = d + 1; }
+                if (tt[i] == "INTERP_END") { d = d - 1; }
+                i = i + 1;
+            }
+        }
+        if (t == "RPAREN" || t == "RBRACKET" || t == "RBRACE" || t == "COMMA" || t == "SEMICOLON" || t == "EOF"
+            || t == "FRAG_END" || t == "FRAG_REST" || (t == "COLON" && asked == 0)) { return i; }
+        if (t == "QUESTION") { asked = asked + 1; }
+        if (t == "COLON") { asked = asked - 1; }
+        i = i + 1;
+    }
+    return i;
+}
+// Does the `{` at `i` open `{k: v for …}`? A block may have a `for` too, but
+// nothing with a `:` before it.
+fn mapCompAt(string[] tt, int i) -> int ={
+    int at = compAt(tt, i);
+    int j = i + 1;
+    while (j < at) {
+        if (tt[j] == "COLON") { return at; }
+        if (tt[j] == "LPAREN" || tt[j] == "LBRACKET" || tt[j] == "LBRACE") { j = pastClose(tt, j); } else { j = j + 1; }
+    }
+    return -1;
+}
+// The `=>` of the arm whose pattern, or its `if`, is at `i`.
+fn arrowAt(string[] tt, int from) -> int ={
+    int i = from;
+    while (tt[i] != "FAT_ARROW" && tt[i] != "EOF") {
+        if (tt[i] == "LPAREN" || tt[i] == "LBRACKET" || tt[i] == "LBRACE") { i = pastClose(tt, i); } else { i = i + 1; }
+    }
+    return i;
+}
+
+// The end of a statement. The `;` may be missing before the next one; from here
+// on it never is.
+fn semi(Low L, int j) -> int ={
+    string t = L.tt[j];
+    if (t == "SEMICOLON") { keep(L, j); return j + 1; }
+    if (t != "RPAREN" && t != "COMMA") { emit(L, "SEMICOLON", ";"); }
+    return j;
+}
+
 // Each statement says in L.fin whether control can run past it.
 fn lwStmt(Low L, int i) -> int ={
     string[] tt = L.tt;
@@ -2504,7 +2707,7 @@ fn lwStmt(Low L, int i) -> int ={
         j = lwExpr(L, end + 1, "");
         string[] none = [];
         bindSeveral(L, i + 1, end - 1, none, noOpt(L.last), t == "LBRACE");
-        if (tt[j] == "SEMICOLON") { keep(L, j); j = j + 1; }
+        j = semi(L, j);
         return j;
     }
     if (t == "FN" && tt[j] == "IDENT") { return lwFn(L, i); }
@@ -2550,13 +2753,12 @@ fn lwStmt(Low L, int i) -> int ={
         L.fin = false;
         return j;
     }
-    if (t == "PUB" || t == "TOOL") { return j; }      // `tool fn`: the .pyroa sheet says so
+    if (t == "PUB" || t == "TOOL" || (t == "IDENT" && L.tv[i] == "test" && tt[j] == "FN")) { return j; }      // `tool fn`: the .pyroa sheet says so
     if (t == "CONST") {
         keep(L, i);
         if (tt[j] != "IDENT" || tt[j + 1] != "ASSIGN") { return lwStmt(L, j); }
         int e = lwInferred(L, j);
-        if (tt[e] == "SEMICOLON") { keep(L, e); e = e + 1; }
-        return e;
+        return semi(L, e);
     }
     if (t == "LBRACE") { return lwBlock(L, i); }
     if (t == "IF") {
@@ -2651,7 +2853,7 @@ fn lwStmt(Low L, int i) -> int ={
     if (t == "BREAK" || t == "CONTINUE") {
         keep(L, i);
         if (t == "BREAK") { L.brk = true; }
-        if (tt[j] == "SEMICOLON") { keep(L, j); j = j + 1; }
+        j = semi(L, j);
         L.fin = true;
         return j;
     }
@@ -2663,7 +2865,7 @@ fn lwStmt(Low L, int i) -> int ={
         bool never = j == c + 1 && tt[c] == "BOOL_LIT" && L.tv[c] == "false";
         if (tt[j] == "COMMA") { keep(L, j); j = lwExpr(L, j + 1, ""); }
         if (tt[j] == "RPAREN") { keep(L, j); j = j + 1; }
-        if (tt[j] == "SEMICOLON") { keep(L, j); j = j + 1; }
+        j = semi(L, j);
         L.nn = L.nn + yes;
         L.fin = never;
         return j;
@@ -2692,7 +2894,7 @@ fn lwStmt(Low L, int i) -> int ={
         return j;
     }
     int e = -1;
-    if (t != "LPAREN" || tt[j] == "FN") { e = declAhead(tt, i); }
+    if (t != "LPAREN" || tt[j] == "FN" || emptyIndex(tt, pastClose(tt, i))) { e = declAhead(tt, i); }
     if (e > 0) { j = lwDecl(L, i, e); }
     else {
         j = lwExpr(L, i, "");
@@ -2701,9 +2903,8 @@ fn lwStmt(Low L, int i) -> int ={
         else if (t == "IDENT" && tt[i + 1] == "LPAREN" && pastClose(tt, i + 1) == j
               && (L.tv[i] == "throw" || L.tv[i] == "pyro_exit") && !has(L.fnAt, L.tv[i])) { L.fin = true; }
     }
-    if (tt[j] == "SEMICOLON") { keep(L, j); return j + 1; }
-    if (j == i) { keep(L, i); return i + 1; }      // never stand still
-    return j;
+    if (j == i && tt[j] != "SEMICOLON") { keep(L, i); return i + 1; }      // never stand still
+    return semi(L, j);
 }
 
 // ── aliases ─────────────────────────────────────────────────
@@ -3060,41 +3261,7 @@ fn padEnd(string[] tt, string[] tv) -> void ={
     while (k < 4) { tt.push("EOF"); tv.push(""); k = k + 1; }
 }
 
-// `g::X` -> `X`: the resolver wrote the modules into one text (pyroc.cryo).
-fn dropModules(string[] tt, string[] tv, int[] tl, string[] ot, string[] ov, int[] ol) -> bool ={
-    bool any_ = false;
-    int i = 0;
-    while (i < len(tt)) {
-        if (tt[i] == "IDENT" && i + 2 < len(tt) && tt[i + 1] == "COLON_COLON") { any_ = true; i = i + 2; continue; }
-        ot.push(tt[i]);
-        ov.push(tv[i]);
-        ol.push(tl[i]);
-        i = i + 1;
-    }
-    return any_;
-}
-
-// Two modules may each have a function `f`, and here there is room for one.
-fn sameNames(string[] tt, string[] tv, string[] errs) -> void ={
-    map<string,int> seen = {};
-    int i = 0;
-    while (tt[i] != "EOF") {
-        if (tt[i] == "IMPL" || tt[i] == "TRAIT") {
-            while (tt[i] != "LBRACE" && tt[i] != "EOF") { i = i + 1; }
-            i = pastClose(tt, i);
-            continue;
-        }
-        if ((tt[i] == "FN" || tt[i] == "STRUCT" || tt[i] == "ENUM") && tt[i + 1] == "IDENT") {
-            if (has(seen, tv[i + 1])) {
-                errs.push("'" + tv[i + 1] + "' is declared in two modules, and the self-hosted compiler puts them all in one place: rename one, or use the reference compiler (Burnout/cryoc.py)");
-            }
-            seen[tv[i + 1]] = 1;
-        }
-        i = i + 1;
-    }
-}
-
-fn newLow(string[] tt, string[] tv, string[] ot, string[] ov, string[] errs, bool mods) -> Low ={
+fn newLow(string[] tt, string[] tv, string[] ot, string[] ov, string[] errs) -> Low ={
     return new Low{
         tt: tt, tv: tv, mt: tt, mv: tv, ot: ot, ov: ov, xt: [], xv: [], errs: errs,
         fnAt: {}, fnRet: [], fnP0: [], fnPN: [], pName: [], pType: [], pDef: [],
@@ -3102,7 +3269,7 @@ fn newLow(string[] tt, string[] tv, string[] ot, string[] ov, string[] errs, boo
         enAt: {}, enName: [], enData: [], enM0: [], enMN: [], memAt: {}, homo: {},
         mName: [], mEnum: [], mP0: [], mPN: [], payT: [],
         vName: [], vType: [], vb: 0, vn: 0, ret: "", last: "", made: {},
-        cnAt: {}, cnType: [], cnTok: [], inFn: false, esc: escDollar(), jsAt: {}, mods: mods, arg: "", arg2: "", argj: "", skip: 0,
+        cnAt: {}, cnType: [], cnTok: [], inFn: false, esc: escDollar(), jsAt: {}, arg: "", arg2: "", argj: "", preT: [], preV: [], arrow: -1, skip: 0,
         tl: [], line: 0, live: false,
         prec: { "OR": 1, "AND": 2, "NULL_COAL": 3, "PIPE": 4, "CARET": 5, "AMP": 6, "EQ": 7, "NEQ": 7,
                 "LT": 8, "GT": 8, "LEQ": 8, "GEQ": 8, "SHL": 9, "SHR": 9, "PLUS": 10, "MINUS": 10,
@@ -3117,7 +3284,7 @@ fn newLow(string[] tt, string[] tv, string[] ot, string[] ov, string[] errs, boo
 // lowerTokens does its own, with names and types.
 fn fillCalls(string[] tt, string[] tv, string[] ot, string[] ov) -> void ={
     string[] none = [];
-    Low L = newLow(tt, tv, ot, ov, none, false);
+    Low L = newLow(tt, tv, ot, ov, none);
     declare(L);
     int[] call = [];                     // per open bracket: the function, or -1
     int[] args = [];
@@ -3232,6 +3399,79 @@ fn balanced(string[] tt, string[] tv, int[] tl, string[] errs) -> bool ={
 }
 
 fn lowerTokens(string[] tt, string[] tv, int[] tl, string[] ot, string[] ov, string[] errs) -> bool ={
+    string[] lt = [];
+    string[] lv = [];
+    if (!lowerProgram(tt, tv, tl, lt, lv, errs)) { return false; }
+    addHelpers(lt, lv);
+    lt.push("EOF");
+    lv.push("");
+    plainTypes(lt, lv, ot, ov);
+    return true;
+}
+
+fn emptyIndex(string[] tt, int i) -> bool ={ return tt[i] == "LBRACKET" && tt[i + 1] == "RBRACKET"; }
+
+// `(int?)[] xs` -> `int?[] xs`. From here on a type is only stepped over, by
+// passes that know a parenthesis as the start of a value. `(…)[]` is always a
+// type, as an index is never empty, and so is `(fn(…) … )`.
+fn plainTypes(string[] tt, string[] tv, string[] ot, string[] ov) -> void ={
+    map<int,int> gone = {};
+    int i = 0;
+    while (i < len(tt)) {
+        bool drop = has(gone, i);
+        if (tt[i] == "LPAREN") {
+            int e = typeEnd(tt, i + 1);
+            if (e > 0 && tt[e] == "RPAREN" && (tt[i + 1] == "FN" || emptyIndex(tt, e + 1))) {
+                gone[e] = 1;
+                drop = true;
+            }
+        }
+        if (!drop) { ot.push(tt[i]); ov.push(tv[i]); }
+        i = i + 1;
+    }
+}
+
+// The builtins written in Cryo that the program calls, and those that they
+// call: `parse_int` is the function `__cryo_parse_int` of the program. One of
+// the program's own of that name is used instead.
+fn addHelpers(string[] ot, string[] ov) -> void ={
+    map<string,int> todo = {};
+    string[] names = split(helperNames(), " ");
+    int i = 0;
+    while (i < len(names)) { todo[names[i]] = 1; i = i + 1; }
+    names = split(throughNames(), " ");
+    i = 0;
+    while (i < len(names)) { todo[names[i]] = 2; i = i + 1; }
+    i = 1;
+    while (i < len(ot)) {
+        if (ot[i] == "MAP" && ot[i + 1] == "LPAREN") { ot[i] = "IDENT"; ov[i] = "map"; }
+        // 0: the program has a function of that name; 2: a variable, so that
+        // only a call is the builtin
+        if (ot[i] == "IDENT" && has(todo, ov[i])) {
+            string p = ot[i - 1];
+            if (p == "FN") { todo[ov[i]] = 0; }
+            if (todo[ov[i]] == 1 && (p == "IDENT" || p == "RBRACKET" || p == "GT" || p == "QUESTION" || starts_with(p, "TYPE_"))) { todo[ov[i]] = 2; }
+        }
+        i = i + 1;
+    }
+    i = 1;
+    while (i < len(ot)) {                   // it grows on the way
+        if (ot[i] == "IDENT" && has(todo, ov[i]) && ot[i - 1] != "DOT"
+            && ((todo[ov[i]] > 0 && ot[i + 1] == "LPAREN") || todo[ov[i]] == 1)) {
+            todo[ov[i]] = 0;
+            string[] tt = [];
+            string[] tv = [];
+            int[] tl = [];
+            string[] none = [];
+            lexLines(helperSrc(ov[i]), tt, tv, tl);
+            lowerProgram(tt, tv, tl, ot, ov, none);
+        }
+        i = i + 1;
+    }
+}
+
+// …without its last token, the end.
+fn lowerProgram(string[] tt, string[] tv, int[] tl, string[] ot, string[] ov, string[] errs) -> bool ={
     if (!balanced(tt, tv, tl, errs)) { return false; }
     string[] at = [];
     string[] av = [];
@@ -3239,10 +3479,9 @@ fn lowerTokens(string[] tt, string[] tv, int[] tl, string[] ot, string[] ov, str
     string[] nt = [];
     string[] nv = [];
     int[] nl = [];
-    bool mods = dropModules(tt, tv, tl, nt, nv, nl);
+    if (!joinModules(tt, tv, tl, nt, nv, nl, errs)) { return false; }
     ownTypes(nt, nv);
     padEnd(nt, nv);
-    if (mods) { sameNames(nt, nv, errs); }
     expandAliases(nt, nv, nl, at, av, al, errs);
     if (len(errs) > 0) { return false; }
     if (hasLabels(at)) {
@@ -3257,7 +3496,7 @@ fn lowerTokens(string[] tt, string[] tv, int[] tl, string[] ot, string[] ov, str
     }
     if (len(errs) > 0) { return false; }
     fill(al, at, lineAt(al, len(al)));
-    Low L = newLow(at, av, ot, ov, errs, mods);
+    Low L = newLow(at, av, ot, ov, errs);
     L.tl = al;
     L.live = true;
     declare(L);
@@ -3265,7 +3504,5 @@ fn lowerTokens(string[] tt, string[] tv, int[] tl, string[] ot, string[] ov, str
     while (L.tt[i] != "EOF") { i = lwStmt(L, i); }
     i = 0;
     while (i < len(L.xt)) { ot.push(L.xt[i]); ov.push(L.xv[i]); i = i + 1; }
-    ot.push("EOF");
-    ov.push("");
     return !L.broken;
 }

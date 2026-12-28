@@ -40,6 +40,7 @@ them.
 """
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from scopes import separate
 from ast_nodes import (
     Program, Node, FunctionDecl, VarDecl, ConstDecl, Assignment,
     CompoundAssignment, IndexAssignment, FieldAssignment, Increment, Return, If, While, For,
@@ -96,11 +97,12 @@ def _is_pure(node) -> bool:
     """True if evaluating `node` cannot be observed.
 
     A call is assumed impure: it may print, write a file or mutate module
-    state (11.1), and dropping it would change the program.
+    state (11.1), and dropping it would change the program. `x!` stops the
+    program when x is null: moved above the test for null, it always would.
     """
     for n in _walk(node):
         if isinstance(n, (CallExpr, MethodCallExpr, CallValueExpr, SpawnExpr,
-                          AwaitExpr, ForeignBlock, TryExpr)):
+                          AwaitExpr, ForeignBlock, TryExpr, UnwrapExpr)):
             return False
     return True
 
@@ -374,7 +376,7 @@ class _Rewriter:
         if isinstance(node, CastExpr):
             return CastExpr(self.expr(node.expr), node.target_type)
         if isinstance(node, UnwrapExpr):
-            return UnwrapExpr(self.expr(node.operand))
+            return UnwrapExpr(self.expr(node.operand), node.proven)
         if isinstance(node, TryExpr):
             return TryExpr(self.expr(node.operand), node.line)
         if isinstance(node, SpawnExpr):
@@ -803,7 +805,6 @@ def _licm_block(body: List[Node], module_names: Set[str],
 def _prune_branches(body: List[Node], report: Optional[List[Dict[str, Any]]] = None,
                     hits: Optional[List[int]] = None) -> List[Node]:
     """Eliminate dead branches (`if (true)`, `if (false)`, `while (false)`)."""
-    sibling_decls = {s.name for s in body if isinstance(s, (VarDecl, ConstDecl))}
     out: List[Node] = []
     for s in body:
         ln = getattr(s, 'line', 0)
@@ -815,13 +816,14 @@ def _prune_branches(body: List[Node], report: Optional[List[Dict[str, Any]]] = N
                 report.append({"pass": "branch-prune", "line": ln,
                                "detail": f"pruned constant if ({s.condition.value})"})
             if kept:
-                inner_decls = {st.name for st in kept if isinstance(st, (VarDecl, ConstDecl))}
-                if inner_decls & sibling_decls:
+                # What the branch declares ends with it. Among the statements
+                # around it, `int x` would hide a parameter, or an x of an
+                # outer block, from everything that comes after.
+                if any(isinstance(st, (VarDecl, ConstDecl)) for st in kept):
                     blk = Block(kept)
                     carry_meta(s, blk)
                     out.append(blk)
                 else:
-                    sibling_decls |= inner_decls
                     out.extend(kept)
             continue
         if isinstance(s, While) and isinstance(s.condition, Literal) and s.condition.kind == 'bool' and s.condition.value is False:
@@ -1257,6 +1259,10 @@ def optimize(program: Program,
         enable_tco = getattr(schedule, 'tco', enable_tco)
         enable_inline = getattr(schedule, 'inline', enable_inline)
         max_rounds = getattr(schedule, 'max_rounds', max_rounds)
+
+    # Every pass below goes by NAME within a function: with two variables of one
+    # name it carried the value of the inner to the uses of the outer.
+    separate(program)
 
     for _ in range(max(1, max_rounds)):
         hits = [0]

@@ -630,33 +630,6 @@ fn analyze(string[] tt, string[] tv, string[] refused, string[] errs) -> bool ={
             }
         }
 
-        // A parenthesised FUNCTION TYPE opening a declaration:
-        //     (fn(int)->int)[] ops = [dbl, inc];
-        // Without this the whole thing read as an expression and `ops` was
-        // never declared, so every later use was reported undeclared — three
-        // errors from one unhandled type spelling.
-        if (t == "LPAREN" && i + 1 < len(tt) && tt[i + 1] == "FN") {
-            int j = i + 1;
-            int depth = 1;
-            while (j < len(tt) && depth > 0) {
-                j = j + 1;
-                if (tt[j] == "LPAREN") { depth = depth + 1; }
-                if (tt[j] == "RPAREN") { depth = depth - 1; }
-            }
-            j = j + 1;
-            while (j < len(tt) && (tt[j] == "LBRACKET" || tt[j] == "RBRACKET"
-                   || tt[j] == "QUESTION")) {
-                j = j + 1;
-            }
-            if (j < len(tt) && tt[j] == "IDENT") {
-                scopeN = pushAt(scope, scopeN, tv[j]);
-                pushAt(varNames, varN, tv[j]);
-                varN = pushAt(varTypes, varN, "");
-                i = j + 1;
-                continue;
-            }
-        }
-
         // <type> <ident>  declares. Covers primitives, map<>, future<> and a
         // user type used as a type (`P p = ...`).
         if (isTypeTokS(t) || (t == "IDENT" && indexOfStr(typeNames, v) >= 0)) {
@@ -693,6 +666,14 @@ fn analyze(string[] tt, string[] tv, string[] refused, string[] errs) -> bool ={
         }
 
         if (t == "IDENT") {
+            // `xs.push(1)` is a METHOD, not a function, and in `s.name[0] = x`
+            // the name is a field's: what follows a dot is neither a function
+            // nor a variable.
+            if (i > 0 && (tt[i - 1] == "DOT" || tt[i - 1] == "QUESTION_DOT")
+                && !(i > 1 && tt[i - 1] == "DOT" && tt[i - 2] == "RANGE")) {
+                i = i + 1;
+                continue;
+            }
             if (i + 1 < len(tt) && tt[i + 1] == "LBRACKET"
                 && typeOfVar(varNames, varTypes, varN, v) == "string") {
                 int k = i + 2;
@@ -705,12 +686,6 @@ fn analyze(string[] tt, string[] tv, string[] refused, string[] errs) -> bool ={
                 if (k + 1 < len(tt) && tt[k + 1] == "ASSIGN") {
                     found.push("strings are immutable; cannot assign through an index");
                 }
-            }
-            // `xs.push(1)` is a METHOD, not a function: the name after a
-            // dot is never resolved against the function table.
-            if (i > 0 && (tt[i - 1] == "DOT" || tt[i - 1] == "QUESTION_DOT")) {
-                i = i + 1;
-                continue;
             }
             // L-07: check `obj.field = ...` against known struct fields
             if (i + 3 < len(tt) && tt[i + 1] == "DOT" && tt[i + 2] == "IDENT") {

@@ -200,7 +200,7 @@ fn span(string[] cs, int start, int n) -> string ={
 // tokenizes src filling tt (types) and tv (values); ends with "EOF"
 fn lex(string text, string[] tt, string[] tv) -> void ={
     int[] tl = [];
-    lexLines(text, tt, tv, tl);
+    readTokens(text, tt, tv, tl, false);
 }
 
 fn breaksIn(string s) -> int ={
@@ -208,8 +208,13 @@ fn breaksIn(string s) -> int ={
     return len(split(s, "\n")) - 1;
 }
 
-// …and tl with the line each token starts at, for the messages.
+// …and tl with the line each token starts at, for the messages. The places
+// where a module begins and ends are tokens too (modules.cryo).
 fn lexLines(string text, string[] tt, string[] tv, int[] tl) -> void ={
+    readTokens(text, tt, tv, tl, true);
+}
+
+fn readTokens(string text, string[] tt, string[] tv, int[] tl, bool marks) -> void ={
     // One element for each character. Indexing the text itself starts from its
     // first byte every time when anything in it is not ASCII: the compiler took
     // half a minute to read its own source.
@@ -241,8 +246,14 @@ fn lexLines(string text, string[] tt, string[] tv, int[] tl) -> void ={
 
         // line comment
         if (c == "/" && d == "/") {
-            i = i + 2;
+            int start = i;
             while (i < n && src[i] != "\n") { i = i + 1; }
+            // …unless the resolver wrote it, around a module (modules.cryo)
+            if (e == "@" && marks) {
+                string say = span(src, start, i - start);
+                if (starts_with(say, "//@@module ")) { pushTok(tt, tv, "MODULE", substr(say, 11, len(say) - 11)); }
+                if (say == "//@@end") { pushTok(tt, tv, "MODULE_END", ""); }
+            }
             continue;
         }
         // block comment
