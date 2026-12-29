@@ -1,0 +1,332 @@
+// ============================================================
+//  Cryo Standard Library — QR Code (`@std/qr.cryo`)
+//
+//  Draws a QR Code (ISO/IEC 18004), model 2, versions 1 to 40, byte mode,
+//  error correction level M (15% of the symbol may be damaged). Any UTF-8
+//  text up to 2331 bytes; the smallest version that fits is chosen.
+//
+//  Usage:
+//      import "@std/qr.cryo"
+//      write_file("pix.svg", qr_svg(code, 240));
+//      print(qr_text(code));           // two characters per module
+// ============================================================
+
+// per version, level M: error correction codewords per block, and blocks
+int[] _QR_EC = [10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26,
+                26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28];
+int[] _QR_BLOCKS = [1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16,
+                    17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49];
+
+// url_encode is the portable way to a character's UTF-8 bytes
+fn _qr_bytes(string s) -> int[] ={
+    int[] out = [];
+    string plain = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    for (string c in chars(s)) {
+        int i = find(plain, c);
+        if (i >= 0) { out.push(i + 32); continue; }
+        string e = upper(url_encode(c));
+        for (int k = 0; k + 2 < len(e); k = k + 3) {
+            out.push(find("0123456789ABCDEF", substr(e, k + 1, 1)) * 16 + find("0123456789ABCDEF", substr(e, k + 2, 1)));
+        }
+    }
+    return out;
+}
+
+// codewords of a version, data and error correction together
+fn _qr_total(int v) -> int ={
+    int bits = (16 * v + 128) * v + 64;
+    if (v >= 2) {
+        int n = v / 7 + 2;
+        bits = bits - ((25 * n - 10) * n - 55);
+        if (v >= 7) { bits = bits - 36; }
+    }
+    return bits / 8;
+}
+
+// product in GF(2^8) modulo x^8 + x^4 + x^3 + x^2 + 1
+fn _qr_mul(int x, int y) -> int ={
+    int z = 0;
+    for (int i = 7; i >= 0; i--) {
+        z = z << 1;
+        if (z > 255) { z = z ^ 285; }
+        if (((y >> i) & 1) == 1) { z = z ^ x; }
+    }
+    return z;
+}
+
+// data -> data and error correction, in blocks, interleaved
+fn _qr_protect(int[] data, int v) -> int[] ={
+    int blocks = _QR_BLOCKS[v - 1];
+    int ec = _QR_EC[v - 1];
+    int total = _qr_total(v);
+    int short_blocks = blocks - total % blocks;
+    int short_len = total / blocks - ec;
+
+    int[] gen = [];
+    for (int i = 0; i < ec; i++) { gen.push(i == ec - 1 ? 1 : 0); }
+    int root = 1;
+    for (int i = 0; i < ec; i++) {
+        for (int j = 0; j < ec; j++) {
+            gen[j] = _qr_mul(gen[j], root);
+            if (j + 1 < ec) { gen[j] = gen[j] ^ gen[j + 1]; }
+        }
+        root = _qr_mul(root, 2);
+    }
+
+    int[] fixes = [];               // block after block
+    int at = 0;
+    for (int b = 0; b < blocks; b++) {
+        int size = b < short_blocks ? short_len : short_len + 1;
+        int[] rem = [];
+        for (int i = 0; i < ec; i++) { rem.push(0); }
+        for (int i = 0; i < size; i++) {
+            int lead = data[at + i] ^ rem[0];
+            for (int j = 0; j < ec; j++) {
+                rem[j] = (j + 1 < ec ? rem[j + 1] : 0) ^ _qr_mul(gen[j], lead);
+            }
+        }
+        for (int i = 0; i < ec; i++) { fixes.push(rem[i]); }
+        at = at + size;
+    }
+
+    int[] out = [];
+    for (int i = 0; i <= short_len; i++) {
+        for (int b = 0; b < blocks; b++) {
+            bool longer = b >= short_blocks;
+            if (i == short_len && !longer) { continue; }
+            out.push(data[b * short_len + (longer ? b - short_blocks : 0) + i]);
+        }
+    }
+    for (int i = 0; i < ec; i++) {
+        for (int b = 0; b < blocks; b++) { out.push(fixes[b * ec + i]); }
+    }
+    return out;
+}
+
+// m holds 0 or 1 per module; fixed marks what the mask must not touch
+fn _qr_put(int[] m, int[] fixed, int size, int x, int y, bool dark) ={
+    if (x < 0 || y < 0 || x >= size || y >= size) { return; }
+    m[y * size + x] = dark ? 1 : 0;
+    fixed[y * size + x] = 1;
+}
+
+fn _qr_ring(int dx, int dy) -> int ={
+    int a = abs(dx);
+    int b = abs(dy);
+    return a > b ? a : b;
+}
+
+fn _qr_format(int[] m, int[] fixed, int size, int mask) ={
+    int rem = mask;                 // level M is 00
+    for (int i = 0; i < 10; i++) { rem = (rem << 1) ^ ((rem >> 9) * 1335); }
+    int bits = ((mask << 10) | rem) ^ 21522;
+    for (int i = 0; i < 15; i++) {
+        bool on = ((bits >> i) & 1) == 1;
+        int a = i < 6 ? i : (i < 8 ? i + 1 : (i == 8 ? 7 : 14 - i));
+        if (i < 8) {
+            _qr_put(m, fixed, size, 8, a, on);
+            _qr_put(m, fixed, size, size - 1 - i, 8, on);
+        } else {
+            _qr_put(m, fixed, size, a, 8, on);
+            _qr_put(m, fixed, size, 8, size - 15 + i, on);
+        }
+    }
+    _qr_put(m, fixed, size, 8, size - 8, true);
+}
+
+fn _qr_patterns(int[] m, int[] fixed, int size, int v) ={
+    for (int i = 0; i < size; i++) {
+        _qr_put(m, fixed, size, 6, i, i % 2 == 0);
+        _qr_put(m, fixed, size, i, 6, i % 2 == 0);
+    }
+    for (int dy = -4; dy <= 4; dy++) {
+        for (int dx = -4; dx <= 4; dx++) {
+            int d = _qr_ring(dx, dy);
+            bool dark = d != 2 && d != 4;
+            _qr_put(m, fixed, size, 3 + dx, 3 + dy, dark);
+            _qr_put(m, fixed, size, size - 4 + dx, 3 + dy, dark);
+            _qr_put(m, fixed, size, 3 + dx, size - 4 + dy, dark);
+        }
+    }
+    if (v >= 2) {
+        int n = v / 7 + 2;
+        int step = v == 32 ? 26 : (v * 4 + n * 2 + 1) / (n * 2 - 2) * 2;
+        int[] pos = [6];
+        for (int i = n - 2; i >= 0; i--) { pos.push(size - 7 - i * step); }
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < n; j++) {
+                if (i == 0 && j == 0 || i == 0 && j == n - 1 || i == n - 1 && j == 0) { continue; }
+                for (int dy = -2; dy <= 2; dy++) {
+                    for (int dx = -2; dx <= 2; dx++) {
+                        _qr_put(m, fixed, size, pos[i] + dx, pos[j] + dy, _qr_ring(dx, dy) != 1);
+                    }
+                }
+            }
+        }
+    }
+    if (v >= 7) {
+        int rem = v;
+        for (int i = 0; i < 12; i++) { rem = (rem << 1) ^ ((rem >> 11) * 7973); }
+        int bits = (v << 12) | rem;
+        for (int i = 0; i < 18; i++) {
+            bool on = ((bits >> i) & 1) == 1;
+            _qr_put(m, fixed, size, size - 11 + i % 3, i / 3, on);
+            _qr_put(m, fixed, size, i / 3, size - 11 + i % 3, on);
+        }
+    }
+    _qr_format(m, fixed, size, 0);  // reserves the place; the mask comes later
+}
+
+fn _qr_masked(int mask, int x, int y) -> bool ={
+    if (mask == 0) { return (x + y) % 2 == 0; }
+    if (mask == 1) { return y % 2 == 0; }
+    if (mask == 2) { return x % 3 == 0; }
+    if (mask == 3) { return (x + y) % 3 == 0; }
+    if (mask == 4) { return (x / 3 + y / 2) % 2 == 0; }
+    if (mask == 5) { return x * y % 2 + x * y % 3 == 0; }
+    if (mask == 6) { return (x * y % 2 + x * y % 3) % 2 == 0; }
+    return ((x + y) % 2 + x * y % 3) % 2 == 0;
+}
+
+// Penalty of one line of modules: long runs, and shapes that look like a
+// finder (1011101 with four light modules on one side).
+fn _qr_line(int[] m, int start, int step, int size) -> int ={
+    int score = 0;
+    int run = 0;
+    int last = -1;
+    int window = 0;
+    for (int i = 0; i < size; i++) {
+        int c = m[start + i * step];
+        if (c == last) {
+            run++;
+            if (run == 5) { score = score + 3; }
+            else if (run > 5) { score++; }
+        } else { run = 1; last = c; }
+        window = ((window << 1) | c) & 2047;
+        if (i >= 10 && (window == 1488 || window == 93)) { score = score + 40; }
+    }
+    return score;
+}
+
+fn _qr_penalty(int[] m, int size) -> int ={
+    int score = 0;
+    int dark = 0;
+    for (int i = 0; i < size; i++) {
+        score = score + _qr_line(m, i * size, 1, size) + _qr_line(m, i, size, size);
+    }
+    for (int y = 0; y < size; y++) {
+        for (int x = 0; x < size; x++) {
+            int c = m[y * size + x];
+            dark = dark + c;
+            if (x + 1 < size && y + 1 < size && c == m[y * size + x + 1]
+                && c == m[(y + 1) * size + x] && c == m[(y + 1) * size + x + 1]) { score = score + 3; }
+        }
+    }
+    int off = abs(dark * 20 - size * size * 10);
+    return score + off / (size * size) * 10;
+}
+
+/// The symbol as rows of "0" (light) and "1" (dark), without the quiet zone:
+/// whoever draws it must leave four light modules on each side. Throws when
+/// the text is longer than 2331 bytes.
+pub fn qr_matrix(string text) -> string[] ={
+    int[] bytes = _qr_bytes(text);
+    int v = 1;
+    int room = 0;
+    while (true) {
+        if (v > 40) { throw("qr: the text is longer than 2331 bytes"); }
+        room = _qr_total(v) - _QR_EC[v - 1] * _QR_BLOCKS[v - 1];
+        if (len(bytes) * 8 + (v < 10 ? 12 : 20) <= room * 8) { break; }
+        v++;
+    }
+
+    // mode 0100, the length, the bytes and a 0000 terminator: always whole bytes
+    int[] data = [];
+    int n = len(bytes);
+    int carry = n & 15;             // the pending half byte
+    if (v >= 10) { data.push(64 | (n >> 12)); data.push((n >> 4) & 255); }
+    else { data.push(64 | (n >> 4)); }
+    for (int b in bytes) { data.push((carry << 4) | (b >> 4)); carry = b & 15; }
+    data.push(carry << 4);
+    for (int i = 0; len(data) < room; i++) { data.push(i % 2 == 0 ? 236 : 17); }
+
+    int size = v * 4 + 17;
+    int[] m = [];
+    int[] fixed = [];
+    for (int i = 0; i < size * size; i++) { m.push(0); fixed.push(0); }
+    _qr_patterns(m, fixed, size, v);
+
+    // zigzag from the bottom right corner, two columns at a time
+    int[] words = _qr_protect(data, v);
+    int bit = 0;
+    int right = size - 1;
+    bool up = true;
+    while (right >= 1) {
+        if (right == 6) { right = 5; }
+        for (int k = 0; k < size; k++) {
+            int y = up ? size - 1 - k : k;
+            for (int j = 0; j < 2; j++) {
+                int p = y * size + right - j;
+                if (fixed[p] == 0 && bit < len(words) * 8) {
+                    m[p] = (words[bit / 8] >> (7 - bit % 8)) & 1;
+                    bit++;
+                }
+            }
+        }
+        up = !up;
+        right = right - 2;
+    }
+
+    int[] best = m;
+    int least = -1;
+    for (int mask = 0; mask < 8; mask++) {
+        int[] t = [];
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
+                int p = y * size + x;
+                t.push(fixed[p] == 0 && _qr_masked(mask, x, y) ? 1 - m[p] : m[p]);
+            }
+        }
+        _qr_format(t, fixed, size, mask);
+        int score = _qr_penalty(t, size);
+        if (least < 0 || score < least) { least = score; best = t; }
+    }
+
+    string[] rows = [];
+    for (int y = 0; y < size; y++) {
+        string[] row = [];
+        for (int x = 0; x < size; x++) { row.push(to_string(best[y * size + x])); }
+        rows.push(join(row, ""));
+    }
+    return rows;
+}
+
+/// A standalone SVG, `pixels` wide, black on white with the quiet zone.
+pub fn qr_svg(string text, int pixels) -> string ={
+    string[] rows = qr_matrix(text);
+    int side = len(rows) + 8;
+    string[] path = [];
+    for (int y = 0; y < len(rows); y++) {
+        int x = 0;
+        while (x < len(rows)) {
+            int run = 0;
+            while (x + run < len(rows) && substr(rows[y], x + run, 1) == "1") { run++; }
+            if (run > 0) { path.push("M" + to_string(x + 4) + " " + to_string(y + 4) + "h" + to_string(run) + "v1h-" + to_string(run) + "z"); }
+            x = x + run + 1;
+        }
+    }
+    string w = to_string(pixels);
+    string s = to_string(side);
+    return "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + w + "\" height=\"" + w + "\" viewBox=\"0 0 " + s + " " + s
+         + "\" shape-rendering=\"crispEdges\"><path fill=\"#fff\" d=\"M0 0h" + s + "v" + s + "H0z\"/><path d=\"" + join(path, "") + "\"/></svg>";
+}
+
+/// For a terminal: two characters per module, blocks for the light ones, so it
+/// reads on a dark background.
+pub fn qr_text(string text) -> string ={
+    string[] rows = qr_matrix(text);
+    string blank = repeat("██", len(rows) + 4);
+    string out = blank + "\n" + blank + "\n";
+    for (string r in rows) { out = out + "████" + replace(replace(r, "1", "  "), "0", "██") + "████\n"; }
+    return out + blank + "\n" + blank;
+}

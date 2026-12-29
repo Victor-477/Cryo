@@ -103,6 +103,17 @@ fn extractImportTarget(string trimmed) -> string ={
     return substr(rest, 0, q2);
 }
 
+// What follows an import on its line: `import "a.cryo" as a; import "b.cryo";`
+fn afterImport(string trimmed) -> string ={
+    int q1 = find(trimmed, "\"");
+    string rest = substr(trimmed, q1 + 1, len(trimmed) - q1 - 1);
+    int q2 = find(rest, "\"");
+    rest = trim(substr(rest, q2 + 1, len(rest) - q2 - 1));
+    int semi = find(rest, ";");
+    if (semi < 0 || (semi > 0 && !starts_with(rest, "as "))) { return ""; }
+    return trim(substr(rest, semi + 1, len(rest) - semi - 1));
+}
+
 fn resolveModuleRec(string path, string[] visited) -> string ={
     string np = normPath(path);
     if (strInList(visited, np)) { return ""; }
@@ -120,7 +131,8 @@ fn resolveModuleRec(string path, string[] visited) -> string ={
         string ln = lines[i];
         string tr = trim(ln);
         string imp = extractImportTarget(tr);
-        if (imp != "") {
+        if (imp == "") { out.push(ln); }
+        while (imp != "") {
             string subPath = "";
             if (starts_with(imp, "@std/")) {
                 string stdRel = substr(imp, 5, len(imp) - 5);
@@ -133,8 +145,9 @@ fn resolveModuleRec(string path, string[] visited) -> string ={
             }
             string subSrc = resolveModuleRec(subPath, visited);
             if (subSrc != "") { out.push(subSrc); }
-        } else {
-            out.push(ln);
+            tr = afterImport(tr);
+            imp = extractImportTarget(tr);
+            if (imp == "" && tr != "") { out.push(tr); }
         }
         i = i + 1;
     }
@@ -784,7 +797,9 @@ fn compileCryoCached(string inPath, string outPath, bool useCache, bool showTime
     lex(src, tt, tv);
     int tLex = monotonic_us();
     string[] errs = [];
-    if (!analyze(tt, tv, errs)) {
+    string[] lt = [];
+    string[] lv = [];
+    if (!frontEnd(src, lt, lv, errs)) {
         diagEmitSmartErrors(inPath, src, errs, tt, tv, false);
         throw("[burnout] build failed with " + to_string(len(errs)) + " error(s) in " + inPath);
     }
@@ -926,7 +941,9 @@ fn mainCli() -> void ={
         string[] tv = [];
         lex(src, tt, tv);
         string[] errs = [];
-        bool ok = analyze(tt, tv, errs);
+        string[] lt = [];
+        string[] lv = [];
+        bool ok = frontEnd(src, lt, lv, errs);
         if (!ok) {
             diagEmitSmartErrors(inPath, src, errs, tt, tv, asJson);
             throw("[burnout] semantic check failed (" + to_string(len(errs)) + " error(s))");

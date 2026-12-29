@@ -116,8 +116,93 @@ fn tokenize(string src) -> void ={
     }
 }
 
+// What `\$` becomes in a STR_LIT token. It has to stay apart from a plain '$':
+// whoever reads the token looks for `\${`, and `"\\\${x}"` is text, not an
+// interpolation. The reference marks it with a NUL, which a VM written in C
+// would take for the end of the string.
+fn escDollar() -> string ={
+    return json_decode("\"\\u0001\"");
+}
+
+// The text of a string literal, with its escapes resolved.
+fn unescape(string s) -> string ={
+    if (!contains(s, "\\")) { return s; }
+    string o = "";
+    int i = 0;
+    while (i < len(s)) {
+        if (s[i] == "\\" && i + 1 < len(s)) {
+            string e = s[i + 1];
+            if (e == "n")      { o = o + "\n"; }
+            else if (e == "t") { o = o + "\t"; }
+            // \r, in step with the reference lexer. The token streams have to
+            // stay byte-identical, so an escape added on one side and not the
+            // other is a silent divergence — and this one was missing on
+            // BOTH, which is why it went unnoticed.
+            else if (e == "r") { o = o + "\r"; }
+            else if (e == "$") { o = o + escDollar(); }
+            else               { o = o + e; }
+            i = i + 2;
+        } else {
+            o = o + s[i];
+            i = i + 1;
+        }
+    }
+    return o;
+}
+
+fn indentOf(string line) -> int ={
+    int k = 0;
+    while (k < len(line) && (line[k] == " " || line[k] == "\t")) { k = k + 1; }
+    return k;
+}
+
+// The text between two `"""`: the line break after the opening quotes and the
+// one before the closing quotes are not part of it, and neither is the
+// indentation every line shares, the closing quotes' line included.
+fn blockText(string raw) -> string ={
+    string[] lines = split(replace(raw, "\r\n", "\n"), "\n");
+    int n = len(lines);
+    if (n < 2) { return raw; }
+    int from = 0;
+    if (trim(lines[0]) == "") { from = 1; }
+    bool closing = trim(lines[n - 1]) == "";
+    string shared = "";
+    int cut = -1;
+    int i = from;
+    while (i < n) {
+        string ln = lines[i];
+        if (trim(ln) != "" || (closing && i == n - 1)) {
+            string ind = substr(ln, 0, indentOf(ln));
+            if (cut < 0) { shared = ind; cut = len(ind); }
+            int k = 0;
+            while (k < cut && k < len(ind) && ind[k] == shared[k]) { k = k + 1; }
+            cut = k;
+        }
+        i = i + 1;
+    }
+    if (cut < 0) { cut = 0; }
+    int last = n;
+    if (closing) { last = n - 1; }
+    string o = "";
+    i = from;
+    while (i < last) {
+        if (i > from) { o = o + "\n"; }
+        if (len(lines[i]) > cut) { o = o + substr(lines[i], cut, len(lines[i]) - cut); }
+        i = i + 1;
+    }
+    return o;
+}
+
+fn span(string[] cs, int start, int n) -> string ={
+    return join(slice(cs, start, start + n), "");
+}
+
 // tokenizes src filling tt (types) and tv (values); ends with "EOF"
-fn lex(string src, string[] tt, string[] tv) -> void ={
+fn lex(string text, string[] tt, string[] tv) -> void ={
+    // One element for each character. Indexing the text itself starts from its
+    // first byte every time when anything in it is not ASCII: the compiler took
+    // half a minute to read its own source.
+    string[] src = split(text, "");
     int n = len(src);
     int i = 0;
     int angle = 0;
@@ -150,31 +235,22 @@ fn lex(string src, string[] tt, string[] tv) -> void ={
             continue;
         }
 
-        // string literal
+        // string literal: "…", or """…""" over several lines
         if (c == "\"") {
-            i = i + 1;
-            string s = "";
-            while (i < n && src[i] != "\"") {
-                if (src[i] == "\\" && i + 1 < n) {
-                    string e = src[i + 1];
-                    if (e == "n")       { s = s + "\n"; }
-                    else if (e == "t")  { s = s + "\t"; }
-                    // \r, in step with the reference lexer. The token streams
-                    // have to stay byte-identical, so an escape added on one
-                    // side and not the other is a silent divergence — and this
-                    // one was missing on BOTH, which is why it went unnoticed.
-                    else if (e == "r")  { s = s + "\r"; }
-                    else if (e == "\"") { s = s + "\""; }
-                    else if (e == "\\") { s = s + "\\"; }
-                    else                { s = s + e; }
-                    i = i + 2;
-                } else {
-                    s = s + src[i];
-                    i = i + 1;
-                }
+            bool block = d == "\"" && e == "\"";
+            int start = i + 1;
+            if (block) { start = i + 3; }
+            int end = start;
+            while (end < n) {
+                if (src[end] == "\\") { end = end + 2; continue; }
+                if (src[end] == "\"" && (!block || (end + 2 < n && src[end + 1] == "\"" && src[end + 2] == "\""))) { break; }
+                end = end + 1;
             }
-            i = i + 1;   // closing quote
-            pushTok(tt, tv, "STR_LIT", s);
+            if (end > n) { end = n; }
+            string raw = span(src, start, end - start);
+            i = end + 1;
+            if (block) { raw = blockText(raw); i = end + 3; }
+            pushTok(tt, tv, "STR_LIT", unescape(raw));
             continue;
         }
 
@@ -218,14 +294,14 @@ fn lex(string src, string[] tt, string[] tv) -> void ={
                     while (i < n && isDigit(src[i])) { i = i + 1; }
                 }
             }
-            string num = replace(substr(src, start, i - start), "_", "");
+            string num = replace(span(src, start, i - start), "_", "");
             // exponent (1e10, 1.5e3, 2E-4) — same rule as lexer.py: only when
             // a digit follows the `e`, and the `e` is lower-cased in the token
             if (i < n && (src[i] == "e" || src[i] == "E")) {
                 int k = i + 1;
                 if (k < n && (src[k] == "+" || src[k] == "-")) { k = k + 1; }
                 if (k < n && isDigit(src[k])) {
-                    num = num + "e" + substr(src, i + 1, k - i - 1);
+                    num = num + "e" + span(src, i + 1, k - i - 1);
                     i = k;
                     while (i < n && isDigit(src[i])) { num = num + src[i]; i = i + 1; }
                     isFloat = true;
@@ -240,7 +316,7 @@ fn lex(string src, string[] tt, string[] tv) -> void ={
         if (isAlpha(c)) {
             int start = i;
             while (i < n && isAlnum(src[i])) { i = i + 1; }
-            string word = substr(src, start, i - start);
+            string word = span(src, start, i - start);
             pushTok(tt, tv, kw(word), word);
             continue;
         }

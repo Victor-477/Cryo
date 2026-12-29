@@ -30,9 +30,17 @@
 //  on the literal at all; the statement never reached pVarDecl, because `map`
 //  was not a type token.
 //
+//  ADDED IN 28    `type` aliases, `var`/`let`, named arguments and defaults,
+//                 `if` as a value, labels, field defaults, `...base`, `S {}`,
+//                 `g::X` names, method calls, `x!`, `pub`, `const`, `do`,
+//                 `impl`, and `(fn(T)->R)[]` in the type grammar. Text blocks
+//                 are the lexer's.
+//
 //  Desugarings reproduced here, because skipping them would make the oracle
 //  comparison misleading: a range for-loop becomes a C-style for, an
 //  interpolated string becomes a concatenation, and `=> expr` becomes a return.
+//  Labels become flags and trailing default arguments are written in, both by
+//  lower.cryo, before the first statement is read.
 //
 //  STILL OUT  generics (`fn f<T>`), which need the type-argument list on both
 //             the declaration and the call site.
@@ -41,6 +49,7 @@
 //  functions share the position without mutable global variables.
 // ============================================================
 import "lexer.cryo"
+import "lower.cryo"
 
 // ── token-stream accessors ────────────────────────────
 fn pt(string[] tt, int[] pos) -> string ={
@@ -258,7 +267,8 @@ fn pStrLit(string[] tt, string[] tv, int[] pos) -> string ={
     // was impossible: the literal interpolated itself and this file would not
     // compile.
     string v = pv(tv, pos); adv(pos);
-    if (find(v, "\${") < 0) { return "(str " + v + ")"; }
+    string esc = escDollar();
+    if (find(v, "\${") < 0) { return "(str " + replace(v, esc, "$") + ")"; }
 
     string acc = "";
     bool have = false;
@@ -301,7 +311,65 @@ fn pStrLit(string[] tt, string[] tv, int[] pos) -> string ={
         }
     }
     if (!have) { return "(str )"; }
-    return acc;
+    return replace(acc, esc, "$");
+}
+
+// `(a, name: b)`, from the parenthesis; each argument with a space before it.
+fn pArgs(string[] tt, string[] tv, int[] pos) -> string ={
+    adv(pos);
+    string args = "";
+    while (pt(tt, pos) != "RPAREN" && pt(tt, pos) != "EOF") {
+        if (pt(tt, pos) == "IDENT" && pt2(tt, pos) == "COLON") {
+            string name = pv(tv, pos); adv(pos); adv(pos);
+            args = args + " (named " + name + " " + pExpr(tt, tv, pos) + ")";
+        } else {
+            args = args + " " + pExpr(tt, tv, pos);
+        }
+        if (pt(tt, pos) == "COMMA") { adv(pos); }
+    }
+    if (pt(tt, pos) == "RPAREN") { adv(pos); }
+    return args;
+}
+
+// `{ ...base, f: v }`, from the brace.
+fn pFields(string[] tt, string[] tv, int[] pos) -> string ={
+    if (pt(tt, pos) == "LBRACE") { adv(pos); }
+    string fs = "";
+    while (pt(tt, pos) != "RBRACE" && pt(tt, pos) != "EOF") {
+        if (pt(tt, pos) == "RANGE" && pt2(tt, pos) == "DOT") {
+            adv(pos); adv(pos);
+            fs = fs + " (base " + pExpr(tt, tv, pos) + ")";
+        } else {
+            string fname = pv(tv, pos); adv(pos);
+            if (pt(tt, pos) == "COLON") { adv(pos); }
+            fs = fs + " (fv " + fname + " " + pExpr(tt, tv, pos) + ")";
+        }
+        if (pt(tt, pos) == "COMMA") { adv(pos); }
+    }
+    if (pt(tt, pos) == "RBRACE") { adv(pos); }
+    return fs;
+}
+
+// `if (c) { a } else { b }` where a value goes is the ternary `c ? a : b`.
+fn pIfValue(string[] tt, string[] tv, int[] pos) -> string ={
+    adv(pos);                                   // IF
+    if (pt(tt, pos) == "LPAREN") { adv(pos); }
+    string c = pExpr(tt, tv, pos);
+    if (pt(tt, pos) == "RPAREN") { adv(pos); }
+    string a = pBranch(tt, tv, pos);
+    if (pt(tt, pos) != "ELSE") { return "(err ELSE)"; }
+    adv(pos);
+    string b = "";
+    if (pt(tt, pos) == "IF") { b = pIfValue(tt, tv, pos); } else { b = pBranch(tt, tv, pos); }
+    return "(tern " + c + " " + a + " " + b + ")";
+}
+fn pBranch(string[] tt, string[] tv, int[] pos) -> string ={
+    if (pt(tt, pos) == "LBRACE") { adv(pos); }
+    string e = pExpr(tt, tv, pos);
+    if (pt(tt, pos) == "SEMICOLON") { adv(pos); }
+    if (pt(tt, pos) != "RBRACE") { return "(err " + pt(tt, pos) + ")"; }
+    adv(pos);
+    return e;
 }
 
 // `a[i]` and `a.f`, applied left-to-right after a primary and chainable, so
@@ -338,7 +406,13 @@ fn pPostfix(string[] tt, string[] tv, int[] pos, string base) -> string ={
         } else if (pt(tt, pos) == "DOT") {
             adv(pos);
             string f = pv(tv, pos); adv(pos);
-            e = "(field " + e + " " + f + ")";
+            if (pt(tt, pos) == "LPAREN") { e = "(mcall " + e + " " + f + pArgs(tt, tv, pos) + ")"; }
+            else { e = "(field " + e + " " + f + ")"; }
+        } else if (pt(tt, pos) == "LPAREN") {
+            e = "(callv " + e + pArgs(tt, tv, pos) + ")";
+        } else if (pt(tt, pos) == "NOT") {
+            adv(pos);
+            e = "(unwrap " + e + ")";
         } else {
             more = false;
         }
@@ -409,19 +483,10 @@ fn pPrimary(string[] tt, string[] tv, int[] pos) -> string ={
     // struct construction: new P{ x: 1, s: "h" }
     if (t == "NEW") {
         adv(pos);
-        string sname = pv(tv, pos); adv(pos);
-        if (pt(tt, pos) == "LBRACE") { adv(pos); }
-        string fs = "";
-        while (pt(tt, pos) != "RBRACE" && pt(tt, pos) != "EOF") {
-            string fname = pv(tv, pos); adv(pos);
-            if (pt(tt, pos) == "COLON") { adv(pos); }
-            string fval = pExpr(tt, tv, pos);
-            fs = fs + " (fv " + fname + " " + fval + ")";
-            if (pt(tt, pos) == "COMMA") { adv(pos); }
-        }
-        if (pt(tt, pos) == "RBRACE") { adv(pos); }
-        return pPostfix(tt, tv, pos, "(new " + sname + fs + ")");
+        string sname = pName(tt, tv, pos);
+        return pPostfix(tt, tv, pos, "(new " + sname + pFields(tt, tv, pos) + ")");
     }
+    if (t == "IF") { return pIfValue(tt, tv, pos); }
     // 12.6 — map literal `{k: v, ...}` in expression position.
     // 12.5's concurrency, which the parser had never been taught.
     if (t == "SPAWN") { adv(pos); return "(spawn " + pUnary(tt, tv, pos) + ")"; }
@@ -451,7 +516,7 @@ fn pPrimary(string[] tt, string[] tv, int[] pos) -> string ={
         return pPostfix(tt, tv, pos, e);
     }
     if (t == "IDENT") {
-        string name = pv(tv, pos); adv(pos);
+        string name = pName(tt, tv, pos);
         // 13.3 — an explicit type-argument list on a call.
         string targs = "";
         if (pt(tt, pos) == "LT" && isTypeArgsAhead(tt, pos)) {
@@ -464,28 +529,10 @@ fn pPrimary(string[] tt, string[] tv, int[] pos) -> string ={
             targs = " (targs" + targs + ")";
         }
         if (pt(tt, pos) == "LPAREN") {
-            adv(pos);
-            string args = "";
-            while (pt(tt, pos) != "RPAREN" && pt(tt, pos) != "EOF") {
-                string a = pExpr(tt, tv, pos);
-                args = args + " " + a;
-                if (pt(tt, pos) == "COMMA") { adv(pos); }
-            }
-            if (pt(tt, pos) == "RPAREN") { adv(pos); }
-            return pPostfix(tt, tv, pos, "(call " + name + targs + args + ")");
+            return pPostfix(tt, tv, pos, "(call " + name + targs + pArgs(tt, tv, pos) + ")");
         }
-        if (pt(tt, pos) == "LBRACE" && pt2(tt, pos) == "IDENT" && ptn(tt, pos, 2) == "COLON") {
-            adv(pos);
-            string fs = "";
-            while (pt(tt, pos) != "RBRACE" && pt(tt, pos) != "EOF") {
-                string fname = pv(tv, pos); adv(pos);
-                if (pt(tt, pos) == "COLON") { adv(pos); }
-                string fval = pExpr(tt, tv, pos);
-                fs = fs + " (fv " + fname + " " + fval + ")";
-                if (pt(tt, pos) == "COMMA") { adv(pos); }
-            }
-            if (pt(tt, pos) == "RBRACE") { adv(pos); }
-            return pPostfix(tt, tv, pos, "(new " + name + fs + ")");
+        if (fieldsAhead(tt, pos[0])) {
+            return pPostfix(tt, tv, pos, "(new " + name + pFields(tt, tv, pos) + ")");
         }
         return pPostfix(tt, tv, pos, "(id " + name + ")");
     }
@@ -496,6 +543,17 @@ fn pPrimary(string[] tt, string[] tv, int[] pos) -> string ={
     // instead of producing an error node.
     adv(pos);
     return "(err " + t + ")";
+}
+
+// A name, `g::X` for one of a module.
+fn pName(string[] tt, string[] tv, int[] pos) -> string ={
+    string v = pv(tv, pos); adv(pos);
+    while (pt(tt, pos) == "COLON_COLON") {
+        adv(pos);
+        v = v + "::" + pv(tv, pos);
+        adv(pos);
+    }
+    return v;
 }
 
 // ── types: primitive or ident, with []/? suffixes ─────
@@ -523,7 +581,14 @@ fn pType(string[] tt, string[] tv, int[] pos) -> string ={
         if (pt(tt, pos) == "ARROW") { adv(pos); ft = ft + "->" + pType(tt, tv, pos); }
         return ft;
     }
-    string v = pv(tv, pos); adv(pos);
+    string v = "";
+    if (pt(tt, pos) == "LPAREN") {              // (fn(int)->int)[]
+        adv(pos);
+        v = "(" + pType(tt, tv, pos) + ")";
+        if (pt(tt, pos) == "RPAREN") { adv(pos); }
+    } else {
+        v = pName(tt, tv, pos);
+    }
     if (pt(tt, pos) == "LT") {
         adv(pos);
         v = v + "<";
@@ -567,11 +632,23 @@ fn pStmt(string[] tt, string[] tv, int[] pos) -> string ={
     if (t == "SWITCH") { return pSwitch(tt, tv, pos); }
     if (t == "IMPORT") { return pImport(tt, tv, pos); }
     if (t == "TRAIT")  { return pTrait(tt, tv, pos); }
+    if (t == "PUB")    { adv(pos); return pStmt(tt, tv, pos); }
+    if (t == "CONST")  { adv(pos); return "(const " + substr(pVarDecl(tt, tv, pos), 5, 1000000000); }
+    if (t == "DO")     { return pDo(tt, tv, pos); }
+    if (t == "IMPL")   { return pImpl(tt, tv, pos); }
     if (t == "BREAK")    { adv(pos); if (pt(tt, pos) == "SEMICOLON") { adv(pos); } return "(break)"; }
     if (t == "CONTINUE") { adv(pos); if (pt(tt, pos) == "SEMICOLON") { adv(pos); } return "(continue)"; }
     if (isTypeTok(t))  { return pVarDecl(tt, tv, pos); }
     if (t == "IDENT") {
         string nt = pt2(tt, pos);
+        // `type Id = int;` — `type` is a keyword only here
+        if (pv(tv, pos) == "type" && nt == "IDENT" && ptn(tt, pos, 2) == "ASSIGN") {
+            adv(pos);
+            string alias = pv(tv, pos); adv(pos); adv(pos);
+            string target = pType(tt, tv, pos);
+            if (pt(tt, pos) == "SEMICOLON") { adv(pos); }
+            return "(alias " + alias + " " + target + ")";
+        }
         if (nt == "ASSIGN") { return pAssign(tt, tv, pos); }
         if (nt == "IDENT")  { return pVarDecl(tt, tv, pos); }
         if (isCompoundAssign(nt)) { return pCompound(tt, tv, pos); }
@@ -588,8 +665,11 @@ fn pStmt(string[] tt, string[] tv, int[] pos) -> string ={
                 if (tt[j] == "ASSIGN") { return pIndexAssign(tt, tv, pos); }
             }
         }
+        // `g::Ret r`, `Op? o`, `Box<int> b`
+        if (declAhead(tt, pos[0]) > 0) { return pVarDecl(tt, tv, pos); }
         return pExprStmt(tt, tv, pos);
     }
+    if (t == "LPAREN" && pt2(tt, pos) == "FN") { return pVarDecl(tt, tv, pos); }
     return pExprStmt(tt, tv, pos);
 }
 
@@ -685,6 +765,25 @@ fn pWhile(string[] tt, string[] tv, int[] pos) -> string ={
     string body = pBlock(tt, tv, pos);
     return "(while " + cond + " (body" + body + "))";
 }
+// `do { … } while (c);`
+fn pDo(string[] tt, string[] tv, int[] pos) -> string ={
+    adv(pos);
+    string body = pBlock(tt, tv, pos);
+    if (pt(tt, pos) == "WHILE") { adv(pos); }
+    if (pt(tt, pos) == "LPAREN") { adv(pos); }
+    string cond = pExpr(tt, tv, pos);
+    if (pt(tt, pos) == "RPAREN") { adv(pos); }
+    if (pt(tt, pos) == "SEMICOLON") { adv(pos); }
+    return "(do (body" + body + ") " + cond + ")";
+}
+// `impl T for S { fn … }`, or `impl S { … }`
+fn pImpl(string[] tt, string[] tv, int[] pos) -> string ={
+    adv(pos);
+    string trait_ = "-";
+    string target = pType(tt, tv, pos);
+    if (pt(tt, pos) == "FOR") { adv(pos); trait_ = target; target = pType(tt, tv, pos); }
+    return "(impl " + trait_ + " " + target + pBlock(tt, tv, pos) + ")";
+}
 // 13.3 — a type-parameter list: `<T>`, `<A, B>`, `<T: Ord>`.
 // Returns " (tparams T)" or "" — emitted only when non-empty so every
 // non-generic declaration keeps the shape 11.28 and 12.6 already assert.
@@ -739,7 +838,9 @@ fn pFn(string[] tt, string[] tv, int[] pos) -> string ={
     while (pt(tt, pos) != "RPAREN" && pt(tt, pos) != "EOF") {
         string pty = pType(tt, tv, pos);
         string pname = pv(tv, pos); adv(pos);   // IDENT
-        params = params + " (p " + pty + " " + pname + ")";
+        params = params + " (p " + pty + " " + pname;
+        if (pt(tt, pos) == "ASSIGN") { adv(pos); params = params + " " + pExpr(tt, tv, pos); }
+        params = params + ")";
         if (pt(tt, pos) == "COMMA") { adv(pos); }
     }
     if (pt(tt, pos) == "RPAREN") { adv(pos); }
@@ -761,10 +862,8 @@ fn pFor(string[] tt, string[] tv, int[] pos) -> string ={
 
     bool isEach = false;
     if (pt(tt, pos) == "IDENT" && pt2(tt, pos) == "IN") { isEach = true; }
-    if (isTypeTok(pt(tt, pos)) && ptn(tt, pos, 2) == "IN") { isEach = true; }
-    if (pt(tt, pos) == "IDENT" && ptn(tt, pos, 2) == "IN" && pt2(tt, pos) == "IDENT") {
-        isEach = true;
-    }
+    int nameAt = declAhead(tt, pos[0]);
+    if (nameAt > 0 && nameAt + 1 < len(tt) && tt[nameAt + 1] == "IN") { isEach = true; }
 
     if (isEach) {
         // An untyped `for (v in xs)` is `any` in the reference AST, not absent
@@ -817,7 +916,9 @@ fn pStruct(string[] tt, string[] tv, int[] pos) -> string ={
     while (pt(tt, pos) != "RBRACE" && pt(tt, pos) != "EOF") {
         string fty = pType(tt, tv, pos);
         string fname = pv(tv, pos); adv(pos);
-        fs = fs + " (f " + fty + " " + fname + ")";
+        fs = fs + " (f " + fty + " " + fname;
+        if (pt(tt, pos) == "ASSIGN") { adv(pos); fs = fs + " " + pExpr(tt, tv, pos); }
+        fs = fs + ")";
         if (pt(tt, pos) == "SEMICOLON") { adv(pos); }
         if (pt(tt, pos) == "COMMA") { adv(pos); }
     }
@@ -905,6 +1006,10 @@ fn pTry(string[] tt, string[] tv, int[] pos) -> string ={
         }
         if (pt(tt, pos) == "RPAREN") { adv(pos); }
         cbody = pBlock(tt, tv, pos);
+    } else {                                    // what is thrown goes on
+        cty = "any";
+        cname = "__exc";
+        cbody = " (call throw (id __exc))";
     }
     string outp = "(try (body" + body + ") (catch " + cty + " " + cname + " (body" + cbody + "))";
     if (pt(tt, pos) == "FINALLY") {
@@ -1014,6 +1119,12 @@ fn pTrait(string[] tt, string[] tv, int[] pos) -> string ={
 fn pExprStmt(string[] tt, string[] tv, int[] pos) -> string ={
     // the reference parser returns the raw expression as a statement
     string e = pExpr(tt, tv, pos);
+    if (starts_with(e, "(idx ") && pt(tt, pos) == "ASSIGN") {    // m[a][b] = v
+        adv(pos);
+        string v = pExpr(tt, tv, pos);
+        if (pt(tt, pos) == "SEMICOLON") { adv(pos); }
+        return "(setidx " + substr(e, 5, len(e) - 6) + " " + v + ")";
+    }
     if (starts_with(e, "(field ")) {
         string target = substr(e, 7, len(e) - 8);
         string nt = pt(tt, pos);
@@ -1044,9 +1155,23 @@ fn pExprStmt(string[] tt, string[] tv, int[] pos) -> string ={
 
 // ── entry: lex and print one S-expression per top-level statement ──
 fn parse(string src) -> void ={
+    string[] rt = [];
+    string[] rv = [];
+    lex(src, rt, rv);
+    padEnd(rt, rv);
+    string[] errs = [];
+    if (hasLabels(rt)) {
+        string[] lt = [];
+        string[] lv = [];
+        lowerLabels(rt, rv, lt, lv, errs);
+        padEnd(lt, lv);
+        rt = lt;
+        rv = lv;
+    }
+    if (len(errs) > 0) { print("(err " + errs[0] + ")"); return; }
     string[] tt = [];
     string[] tv = [];
-    lex(src, tt, tv);
+    fillCalls(rt, rv, tt, tv);
     int[] pos = [0];
     while (pt(tt, pos) != "EOF") {
         string s = pStmt(tt, tv, pos);

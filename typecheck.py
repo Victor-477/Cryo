@@ -32,7 +32,7 @@ from ast_nodes import (
     FunctionDecl, Identifier, If, ImplDecl, Increment, IndexAccess,
     IndexAssignment, Lambda, Literal, MapLiteral, MatchCase, MatchStatement,
     MethodCallExpr, ModuleImport, NamedArg, Node, Program, Return, SafetyBlock,
-    SkillDecl, SpawnExpr, StructDecl, StructInit, Switch, TernaryExpr,
+    SkillDecl, SpawnExpr, StructDecl, StructInit, Switch, SwitchCase, TernaryExpr,
     TraitDecl, TryCatch, TypeAliasDecl, TryExpr, UnaryExpr, UnwrapExpr, VarDecl, While,
 )
 
@@ -501,6 +501,8 @@ class Checker:
                 types = [self.norm(f) for f in m.fields] if m else []
                 types += [None] * len(c.pattern_vars)
                 self.block(c.body, names=dict(zip(c.pattern_vars, types)))
+            if self.lower:
+                self.plain_match(n, st)
         elif isinstance(n, TryCatch):
             self.block(n.try_body)
             if n.catch_type:
@@ -534,6 +536,47 @@ class Checker:
             n.operand, _ = self.expr(n.operand)
         elif isinstance(n, Node) and hasattr(n, 'expr'):
             n.expr, _ = self.expr(n.expr)
+
+    def plain_match(self, n, st):
+        """`match c { VERDE => … }` on an enum without data, as the `switch` it is.
+
+        A member of one is a number, and the backends' `match` reads the tag of
+        a value that carries data: they aborted, refused it or did not compile.
+        """
+        owners = {self.members[c.pattern_name][0] for c in n.cases
+                  if c.pattern_name in self.members}
+        if len(owners) != 1 or owners & self.data_enums:
+            return
+        enum, = owners
+        pre, subject = [], n.subject
+        if not isinstance(subject, Identifier):
+            self.plain_matches = getattr(self, 'plain_matches', 0) + 1
+            subject = Identifier(f"__enum{self.plain_matches}")
+            pre = [VarDecl(typesys.show(st) if st else enum, subject.name, n.subject)]
+        cases = [c for c in n.cases if c.pattern_name != '_']
+        wild = [c.body for c in n.cases if c.pattern_name == '_']
+        rest = wild[0] if wild else None
+        if rest is None and _strip(st) == st and all(self.ends(c.body) for c in cases):
+            # Every member has its arm. The last one is the default, which shows
+            # a compiler underneath that nothing comes after the whole.
+            rest = cases.pop().body
+        if any(_breaks(c.body) for c in n.cases):
+            # a `break` here is the loop's, and in a `switch` it would not be
+            for c in reversed(cases):
+                node = If(BinaryExpr('==', subject, Identifier(c.pattern_name)), c.body, rest)
+                node.line = c.line
+                rest = [node]
+        elif cases:
+            node = Switch(subject, [SwitchCase([Identifier(c.pattern_name)], c.body) for c in cases], rest)
+            node.line = n.line
+            rest = [node]
+        body = pre + (rest or [])
+        if len(body) != 1:
+            body = [Block(body)]
+            body[0].line = n.line
+        n.__class__ = body[0].__class__           # its parent holds this node
+        n.__dict__.clear()
+        n.__dict__.update(body[0].__dict__)
 
     def var_decl(self, n):
         self.check_type(n.var_type)
