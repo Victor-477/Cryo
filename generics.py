@@ -18,12 +18,12 @@ from ast_nodes import (
 def _mangle_type(t: str) -> str:
     """Mangles type string for unique concrete names, e.g. 'int[]' -> 'arr_int'."""
     s = t.replace(' ', '')
+    s = s.replace('->', '_to_')       # before '>': `fn(int)->int` left a '-' in the name
     s = s.replace('[]', '_arr')
     s = s.replace('?', '_opt')
     s = s.replace('<', '_')
     s = s.replace('>', '_')
     s = s.replace(',', '_')
-    s = s.replace('->', '_to_')
     s = s.replace('(', '_').replace(')', '_')
     return s.strip('_')
 
@@ -98,6 +98,17 @@ def expand_aliases(program: Program) -> Program:
 _TYPE_FIELDS = ('var_type', 'return_type', 'field_type', 'target_type', 'catch_type')
 
 
+def _calls(node):
+    """Every call written in `node`, a node or lists of them."""
+    if isinstance(node, CallExpr):
+        yield node
+    if isinstance(node, Node):
+        node = list(vars(node).values())
+    if isinstance(node, (list, tuple)):
+        for x in node:
+            yield from _calls(x)
+
+
 def monomorphize(program: Program) -> Program:
     program = expand_aliases(program)
     fn_templates: Dict[str, FunctionDecl] = {}
@@ -116,6 +127,29 @@ def monomorphize(program: Program) -> Program:
     instantiated_fns: Dict[Tuple[str, Tuple[str, ...]], str] = {}
     instantiated_structs: Dict[Tuple[str, Tuple[str, ...]], str] = {}
     
+    # `[f(x) for T x in xs]` is, by now, a call to a function of its own that
+    # the parser wrote beside the template. It says T too, so each copy of the
+    # template needs one: they are templates with the parameters of whoever
+    # calls them, and nobody else does.
+    helpers = {s.name: s for s in non_generic_stmts if isinstance(s, FunctionDecl)
+               and s.name.startswith(('__list_comp_', '__map_comp_'))}
+
+    def adopt(node, params):
+        for n in _calls(node):
+            h = helpers.pop(n.callee, None)
+            if h is not None:
+                h = copy.copy(h)
+                h.type_params = params
+                fn_templates[h.name] = h
+                adopted.add(h.name)
+                adopt(h.body, params)
+
+    adopted: Set[str] = set()
+    for tmpl in list(fn_templates.values()):
+        adopt([tmpl.body, tmpl.defaults], tmpl.type_params)
+    non_generic_stmts = [s for s in non_generic_stmts
+                         if not (isinstance(s, FunctionDecl) and s.name in adopted)]
+
     generated_fn_decls: List[FunctionDecl] = []
     generated_struct_decls: List[StructDecl] = []
     
@@ -189,6 +223,10 @@ def monomorphize(program: Program) -> Program:
             return edit(target_type=transform_type_str(node.target_type, subst))
         if isinstance(node, TryCatch):
             return edit(catch_type=transform_type_str(node.catch_type, subst))
+        if isinstance(node, CallExpr) and node.callee in adopted:
+            # a default is written in at the call, where T is not known
+            targs = tuple(subst.get(p, 'any') for p in fn_templates[node.callee].type_params)
+            return edit(callee=request_fn_instantiation(node.callee, targs))
         if isinstance(node, CallExpr) and node.type_args:
             targs = tuple(transform_type_str(ta, subst) for ta in node.type_args)
             return edit(callee=request_fn_instantiation(node.callee, targs), type_args=[])

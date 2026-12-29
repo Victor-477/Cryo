@@ -29,6 +29,7 @@ import "lexer.cryo"
 import "check.cryo"
 import "modules.cryo"
 import "helpers.cryo"
+import "generics.cryo"
 
 struct Low {
     string[] tt;  string[] tv;            // the tokens being read
@@ -65,6 +66,8 @@ struct Low {
     map<string,int> jsAt;                 // type -> its JSON check
     string arg;  string arg2;  string argj;     // types of the last call's arguments: 1st, 2nd, joined
     string[] preT;  string[] preV;        // the argument written before the name: `x |> f(y)`
+    string[] midT;  string[] midV;        // …and the one that goes after the receiver: `x |> p.m(y)`
+    string midTy;  int midAt;             // its type, and the '(' it goes behind
     int arrow;                            // the `=>` of the arm whose `if` is being read, or -1
     int skip;                             // arguments of the next call written before its name: `x |> f(y)`
 
@@ -85,6 +88,9 @@ struct Low {
     bool foreign;                         // the function has code of another language in it
     int c0;  int c1;                      // tokens of the condition just read
     bool broken;                          // the tokens written are not the program
+    bool build;                           // every method of the program is a function by now
+    map<string,int> calls;                // fields that hold a function
+    map<string,string> owners;            // method -> the types that have it (generics.cryo)
 }
 
 // ── types, as text ──────────────────────────────────────────
@@ -298,6 +304,10 @@ fn declStruct(Low L, int i) -> void ={
         if (e < 0 || tt[e] != "IDENT") { return; }
         L.fName.push(L.tv[e]);
         L.fType.push(textOf(L.tv, j, e));
+        if (tt[j] == "FN" || (tt[j] == "LPAREN" && tt[j + 1] == "FN")) {
+            map<string,int> calls = L.calls;
+            calls[L.tv[e]] = 1;
+        }
         j = e + 1;
         if (tt[j] == "ASSIGN") {
             L.fDef.push(j + 1);
@@ -490,7 +500,26 @@ fn lwExpr(Low L, int from, string want) -> int ={
             L.last = resultOf(sig);
             if (!own) { L.last = builtinFrom(f, left, "", left); }
         } else {
+            // the last thing `p.q.m(y)` does, if that is to call a method
+            int q = methodCall(L.tt, i);
+            if (q > 0) {
+                L.midT = slice(L.ot, a, b);
+                L.midV = slice(L.ov, a, b);
+                L.midTy = left;
+                L.midAt = q;
+            }
+            string[] ot = L.ot;
+            string[] ov = L.ov;
+            string[] bt = [];
+            string[] bv = [];
+            L.ot = bt;
+            L.ov = bv;
             i = lwRange(L, i, "");
+            L.ot = ot;
+            L.ov = ov;
+            if (q > 0 && L.midAt < 0) { again(L, a, bt, bv); continue; }       // one of the program's
+            emitAll(L, bt, bv, 0, len(bt));
+            L.midAt = -1;
             L.last = resultOf(L.last);
         }
         piped(L, a, b);
@@ -529,6 +558,20 @@ fn again(Low L, int at, string[] t, string[] v) -> void ={
         if (k < n) { ot[at + k] = t[k]; ov[at + k] = v[k]; } else { ot.push(t[k]); ov.push(v[k]); }
         k = k + 1;
     }
+}
+// The '(' of the last call in `p.q[0].m(…)`, at `i`, when it calls a method and
+// nothing follows; or -1.
+fn methodCall(string[] tt, int i) -> int ={
+    int j = i;
+    int at = -1;
+    if (tt[j] == "LPAREN") { j = pastClose(tt, j); } else if (tt[j] != "IDENT") { return -1; } else { j = j + 1; }
+    while (tt[j] == "DOT" || tt[j] == "LPAREN" || tt[j] == "LBRACKET") {
+        at = -1;
+        if (tt[j] == "DOT") { j = j + 2; continue; }
+        if (tt[j] == "LPAREN" && tt[j - 1] == "IDENT" && tt[j - 2] == "DOT") { at = j; }
+        j = pastClose(tt, j);
+    }
+    return at;
 }
 // The tokens of `left |> f`: `left` first among f's arguments.
 fn piped(Low L, int a, int b) -> void ={
@@ -818,6 +861,7 @@ fn lwOperand(Low L, int i, string want) -> int ={
     }
     L.last = "";
     int j = i + 1;
+    int a = len(L.ot);
     if (t == "INT_LIT")        { keep(L, i); L.last = "int"; }
     else if (t == "FLOAT_LIT") { keep(L, i); L.last = "number"; }
     else if (t == "BOOL_LIT")  { keep(L, i); L.last = "bool"; }
@@ -839,7 +883,7 @@ fn lwOperand(Low L, int i, string want) -> int ={
     else if (t == "RPAREN" || t == "RBRACE" || t == "RBRACKET" || t == "SEMICOLON"
           || t == "COMMA" || t == "COLON" || t == "EOF") { return i; }
     else { keep(L, i); return i + 1; }
-    return lwPostfix(L, i, j);
+    return lwPostfix(L, i, j, a);
 }
 
 // After `x?`, does an expression begin? Then the `?` is that of `c ? a : b`.
@@ -867,8 +911,44 @@ fn fieldType(Low L, string ty, string f, bool call) -> string ={
     return "";
 }
 
-// `[i]`, `.f`, `(…)`, `!` and `?` after the operand that starts at `start`.
-fn lwPostfix(Low L, int start, int from) -> int ={
+// The function that `x.name(…)` calls, for an x of type `ty`: "" when it is not
+// a method of the program's. By the type, never by the name alone: two shapes
+// can both have an `area`.
+fn methodOf(Low L, string ty, string name) -> string ={
+    if (!has(L.owners, name)) { return ""; }
+    string[] own = split(replace(L.owners[name], "||", "|"), "|");      // "", the types, ""
+    string base = noOpt(norm(L, ty));
+    if (known(base)) {
+        if (holds(L.owners[name], base)) { return base + "__" + name; }
+        return "";
+    }
+    if (len(own) == 3) { return own[1] + "__" + name; }
+    string[] all = sort(slice(own, 1, len(own) - 1));
+    bad(L, "cannot tell which '" + name + "' this calls: " + join(all, ", ") + " all have one, and the type of the value"
+           + " is not known here. Give it a declared type");
+    return "";
+}
+
+// `x.m(…)`, whose x was written from `a` on, as `T__m(x, …)`. `i` is the '('.
+fn lwMethod(Low L, int i, string f, int a) -> int ={
+    string[] ot = L.ot;
+    string[] ov = L.ov;
+    string[] bt = ["IDENT"];
+    string[] bv = [f];
+    L.preT = slice(ot, a, len(ot));
+    L.preV = slice(ov, a, len(ov));
+    L.ot = bt;
+    L.ov = bv;
+    int j = lwCall(L, i, f);
+    L.ot = ot;
+    L.ov = ov;
+    again(L, a, bt, bv);
+    return j;
+}
+
+// `[i]`, `.f`, `(…)`, `!` and `?` after the operand that starts at `start`,
+// written from `a` on.
+fn lwPostfix(Low L, int start, int from, int a) -> int ={
     int i = from;
     while (true) {
         string[] tt = L.tt;
@@ -901,6 +981,16 @@ fn lwPostfix(Low L, int start, int from) -> int ={
         } else if (t == "DOT" || chain) {
             string f = L.tv[i + 1];
             bool call = tt[i + 2] == "LPAREN";
+            string method = "";
+            if (call && !chain) { method = methodOf(L, ty, f); }
+            if (method != "" && has(L.fnAt, method)) {
+                i = lwMethod(L, i + 2, method, a);
+                L.wide = L.last;
+                continue;
+            }
+            if (call && !chain && L.build && f != "push" && f != "length" && f != "size" && !has(L.calls, f)) {
+                bad(L, "method '." + f + "()' not supported in pyro backend");
+            }
             string fty = fieldType(L, ty, f, call);
             keepTo(L, i, i + 2);
             i = i + 2;
@@ -972,7 +1062,8 @@ fn lwArgs(Low L, int from, string[] ps, int a, int n, string fty, string callee,
         if (L.tt[i] == "IDENT" && L.tt[i + 1] == "COLON") {
             string name = callee;
             if (name == "") { name = "a function value"; }
-            bad(L, "'" + name + "' takes its arguments by position; only a declared function's parameters have names");
+            // a check does not say which method this is, or which copy
+            if (check || L.build) { bad(L, "'" + name + "' takes its arguments by position; only a declared function's parameters have names"); }
             i = i + 2;
         }
         string w = "";
@@ -1053,6 +1144,17 @@ fn lwCall(Low L, int i, string name) -> int ={
         pos = 1;
         string[] none = [];
         L.preT = none;
+        if (i == L.midAt) {                 // `x |> p.m(y)` is `m(p, x, y)`
+            int a = len(bt);
+            L.midAt = -1;
+            emitAll(L, L.midT, L.midV, 0, len(L.midT));
+            if (np > 1) {
+                fit(L, L.midTy, L.pType[p0 + 1], "pass {0} as argument 2 of '" + name + "', which is {1}");
+                s0[1] = a;
+                s1[1] = len(bt);
+            } else { s0.push(a); s1.push(len(bt)); }
+            pos = 2;
+        }
     }
     while (!bare && L.tt[j] != "RPAREN" && L.tt[j] != "EOF") {
         int slot = pos;
@@ -1347,8 +1449,15 @@ fn lwComp(Low L, int from, int at, string want) -> int ={
     } else { keepTo(L, at, i); }
     if (tt[i] == "IN") {
         keep(L, i);
+        string[] bt = [];
+        string[] bv = [];
+        L.ot = bt;
+        L.ov = bv;
         i = lwTern(L, i + 1, "");
-        got = eachOf(L.last);
+        L.ot = ht;
+        L.ov = hv;
+        got = eachOf(walkedAs(L, L.last));
+        putWalked(L, bt, bv, L.last);
         if (tt[i] == "RANGE" || tt[i] == "RANGE_INCL") { got = "int"; keep(L, i); i = lwTern(L, i + 1, "int"); }
     }
     if (e > 0 && !isInferred(L, at + 1, e)) { got = textOf(L.tv, at + 1, e); }
@@ -1726,7 +1835,7 @@ fn lwName(Low L, int i, string want) -> int ={
     int at = varAt(L, v);
     if (tt[n] == "LT" && at < 0) {
         // `f<int>(x)`, `S<int> { … }`: a generic one, and not two comparisons
-        int g = closeAngle(tt, n);
+        int g = argsEnd(tt, n);
         if (g > 0 && (tt[g] == "LPAREN" || fieldsAhead(tt, g))) {
             if (tt[g] == "LBRACE") { return lwStruct(L, i); }
             string[] none = [];
@@ -2187,6 +2296,26 @@ fn lwFn(Low L, int from) -> int ={
     return i;
 }
 
+// The type a loop over a value of type `ty` goes through: what has a method
+// `iter` is walked by what that gives.
+fn walkedAs(Low L, string ty) -> string ={
+    if (!known(ty) || isOpt(ty)) { return ty; }
+    string f = methodOf(L, ty, "iter");
+    if (f == "" || !has(L.fnAt, f)) { return ty; }
+    return L.fnRet[L.fnAt[f]];
+}
+// The value itself, (bt, bv), as the loop takes it. A map is walked by its keys.
+fn putWalked(Low L, string[] bt, string[] bv, string ty) -> void ={
+    string as_ = walkedAs(L, ty);
+    bool byKey = keyOf(as_) != "";
+    bool byIter = as_ != ty;
+    if (byKey) { emit(L, "IDENT", "keys"); emit(L, "LPAREN", "("); }
+    if (byIter) { emit(L, "IDENT", methodOf(L, ty, "iter")); emit(L, "LPAREN", "("); }
+    emitAll(L, bt, bv, 0, len(bt));
+    if (byIter) { emit(L, "RPAREN", ")"); }
+    if (byKey) { emit(L, "RPAREN", ")"); }
+}
+
 // What walking a value of type `ty` gives: the elements of an array, the
 // letters of a text, the keys of a map.
 fn eachOf(string ty) -> string ={
@@ -2288,6 +2417,8 @@ fn lwFor(Low L, int from) -> int ={
         L.ov = bv;
         i = lwTern(L, nameAt + 2, "");
         string it = L.last;
+        string over_ = it;
+        it = walkedAs(L, it);
         L.ot = ot;
         L.ov = ov;
         bool range = L.tt[i] == "RANGE" || L.tt[i] == "RANGE_INCL";
@@ -2306,10 +2437,7 @@ fn lwFor(Low L, int from) -> int ={
         if (dt == "" || dt == "any") { dt = got; typeTokens(L, dt); } else { keepTo(L, from + 2, e); }
         keep(L, nameAt);
         emit(L, "IN", "in");
-        // a map is walked by its keys
-        if (keyOf(it) != "") { emit(L, "IDENT", "keys"); emit(L, "LPAREN", "("); }
-        emitAll(L, bt, bv, 0, len(bt));
-        if (keyOf(it) != "") { emit(L, "RPAREN", ")"); }
+        putWalked(L, bt, bv, over_);
         if (range) { keep(L, i); i = lwTern(L, i + 1, "int"); }
         bind(L, L.tv[nameAt], dt);
     } else {
@@ -3269,13 +3397,13 @@ fn newLow(string[] tt, string[] tv, string[] ot, string[] ov, string[] errs) -> 
         enAt: {}, enName: [], enData: [], enM0: [], enMN: [], memAt: {}, homo: {},
         mName: [], mEnum: [], mP0: [], mPN: [], payT: [],
         vName: [], vType: [], vb: 0, vn: 0, ret: "", last: "", made: {},
-        cnAt: {}, cnType: [], cnTok: [], inFn: false, esc: escDollar(), jsAt: {}, arg: "", arg2: "", argj: "", preT: [], preV: [], arrow: -1, skip: 0,
+        cnAt: {}, cnType: [], cnTok: [], inFn: false, esc: escDollar(), jsAt: {}, arg: "", arg2: "", argj: "", preT: [], preV: [], midT: [], midV: [], midTy: "", midAt: -1, arrow: -1, skip: 0,
         tl: [], line: 0, live: false,
         prec: { "OR": 1, "AND": 2, "NULL_COAL": 3, "PIPE": 4, "CARET": 5, "AMP": 6, "EQ": 7, "NEQ": 7,
                 "LT": 8, "GT": 8, "LEQ": 8, "GEQ": 8, "SHL": 9, "SHR": 9, "PLUS": 10, "MINUS": 10,
                 "STAR": 11, "SLASH": 11, "PERCENT": 11 },
         normed: {}, tyAt: { "any": 1, "Skill": 1, "Tool": 1, "var": 1, "let": 1 }, tps: "", open: false, gvAt: {},
-        nn: "", wide: "", self: "", fin: false, brk: false, count: 0, foreign: false, c0: 0, c1: 0, broken: false
+        nn: "", wide: "", self: "", fin: false, brk: false, count: 0, foreign: false, c0: 0, c1: 0, broken: false, build: false, calls: {}, owners: {}
     };
 }
 
@@ -3335,8 +3463,8 @@ fn fillCalls(string[] tt, string[] tv, string[] ot, string[] ov) -> void ={
 // ── entry ───────────────────────────────────────────────────
 
 // Lowers the tokens (tt, tv), which start at the lines tl, into (ot, ov). What
-// is wrong goes to `errs`. True when the tokens written are the whole program,
-// so that the next pass can look for more: a wrong type leaves them whole.
+// is wrong goes to `errs`.
+
 // The names of types the language itself declares, written as a program would.
 fn ownTypes(string[] tt, string[] tv) -> void ={
     bool dec = false;
@@ -3398,10 +3526,17 @@ fn balanced(string[] tt, string[] tv, int[] tl, string[] errs) -> bool ={
     return false;
 }
 
-fn lowerTokens(string[] tt, string[] tv, int[] tl, string[] ot, string[] ov, string[] errs) -> bool ={
+// `lowerProgram`, and the helpers it calls. True when the tokens written are
+// the whole program, so that the next pass can look for more: a wrong type
+// leaves them whole.
+//
+// `build`: the program is to run, so generics, traits and methods go too. A
+// check alone reads them as they were written, a function nobody calls
+// included; the reference tells the two apart in the same way.
+fn lowerTokens(string[] tt, string[] tv, int[] tl, string[] ot, string[] ov, string[] errs, bool build = false) -> bool ={
     string[] lt = [];
     string[] lv = [];
-    if (!lowerProgram(tt, tv, tl, lt, lv, errs)) { return false; }
+    if (!lowerProgram(tt, tv, tl, lt, lv, errs, build)) { return false; }
     addHelpers(lt, lv);
     lt.push("EOF");
     lv.push("");
@@ -3464,14 +3599,14 @@ fn addHelpers(string[] ot, string[] ov) -> void ={
             int[] tl = [];
             string[] none = [];
             lexLines(helperSrc(ov[i]), tt, tv, tl);
-            lowerProgram(tt, tv, tl, ot, ov, none);
+            lowerProgram(tt, tv, tl, ot, ov, none, false);
         }
         i = i + 1;
     }
 }
 
 // …without its last token, the end.
-fn lowerProgram(string[] tt, string[] tv, int[] tl, string[] ot, string[] ov, string[] errs) -> bool ={
+fn lowerProgram(string[] tt, string[] tv, int[] tl, string[] ot, string[] ov, string[] errs, bool build) -> bool ={
     if (!balanced(tt, tv, tl, errs)) { return false; }
     string[] at = [];
     string[] av = [];
@@ -3483,6 +3618,18 @@ fn lowerProgram(string[] tt, string[] tv, int[] tl, string[] ot, string[] ov, st
     ownTypes(nt, nv);
     padEnd(nt, nv);
     expandAliases(nt, nv, nl, at, av, al, errs);
+    if (len(errs) > 0) { return false; }
+    map<string,string> owners = {};
+    string[] made = [];
+    bool plain = build || !usesGenerics(at);
+    if (build && usesGenerics(at)) {
+        Gen G = expandGenerics(at, av, al, errs);
+        at = G.ot;
+        av = G.ov;
+        al = G.ol;
+        owners = G.owners;
+        made = G.names;
+    }
     if (len(errs) > 0) { return false; }
     if (hasLabels(at)) {
         string[] lt = [];
@@ -3499,10 +3646,22 @@ fn lowerProgram(string[] tt, string[] tv, int[] tl, string[] ot, string[] ov, st
     Low L = newLow(at, av, ot, ov, errs);
     L.tl = al;
     L.live = true;
+    L.owners = owners;
+    L.build = plain;
     declare(L);
     int i = 0;
     while (L.tt[i] != "EOF") { i = lwStmt(L, i); }
     i = 0;
     while (i < len(L.xt)) { ot.push(L.xt[i]); ov.push(L.xv[i]); i = i + 1; }
+    // `Box__int` is `Box::int` in a message about types, as in the reference
+    i = 0;
+    while (i < len(errs)) {
+        int k = 0;
+        while (k < len(made) && !contains(errs[i], "duplicate declaration")) {
+            errs[i] = replace(errs[i], made[k], replace(made[k], "__", "::"));
+            k = k + 1;
+        }
+        i = i + 1;
+    }
     return !L.broken;
 }

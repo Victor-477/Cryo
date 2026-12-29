@@ -527,12 +527,19 @@ fn analyze(string[] tt, string[] tv, string[] refused, string[] errs) -> bool ={
         // as a TYPE, so the names inside it are not variables.
         if (t == "LT" && i > 0 && tt[i - 1] == "IDENT" && i + 1 < len(tt)
             && tt[i + 1] == "IDENT") {
+            // only what a list of types is made of: the `<` of `print(a < b);`
+            // does not go with the `>` of a type further down
             int j = i + 1;
-            while (j < len(tt) && tt[j] != "GT" && tt[j] != "LPAREN") {
-                if (tt[j] == "IDENT") { typeNames.push(tv[j]); }
-                j = j + 1;
+            while (tt[j] == "IDENT" || tt[j] == "COMMA" || tt[j] == "COLON" || tt[j] == "LBRACKET"
+                   || tt[j] == "RBRACKET" || tt[j] == "QUESTION" || isTypeTokS(tt[j])) { j = j + 1; }
+            if (tt[j] == "GT") {
+                while (i < j) {
+                    if (tt[i] == "IDENT") { typeNames.push(tv[i]); }
+                    i = i + 1;
+                }
+                i = i + 1;
+                continue;
             }
-            if (j < len(tt) && tt[j] == "GT") { i = j + 1; continue; }
         }
 
         // `catch (T e)` and `catch (e)` bind e.

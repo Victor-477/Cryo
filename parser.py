@@ -3096,6 +3096,9 @@ class Parser:
             if self._cur().type != TokenType.IDENT:
                 return False
             self._advance()
+            if self._match(TokenType.COLON_COLON) and self._peek().type == TokenType.IDENT:
+                self._advance()                         # `g::Box<int> b = …;`
+                self._advance()
             if not self._match(TokenType.LT):
                 return False
             self._advance()
@@ -3324,6 +3327,9 @@ class Parser:
         if tok.type == TokenType.NEW:
             self._advance()
             sname = self._expect(TokenType.IDENT).value
+            if self._match(TokenType.COLON_COLON):      # `new geo::Point { … }`
+                self._advance()
+                sname += '::' + self._expect(TokenType.IDENT).value
             return self._struct_lit(sname, self._type_args(), tok.line)
 
         # `if (c) { a } else { b }` as a value

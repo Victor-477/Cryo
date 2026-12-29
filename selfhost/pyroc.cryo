@@ -850,7 +850,7 @@ fn compileCryoCached(string inPath, string outPath, bool useCache, bool showTime
     string[] errs = [];
     string[] lt = [];
     string[] lv = [];
-    if (!frontEnd(src, lt, lv, errs)) {
+    if (!frontEnd(src, lt, lv, errs, true)) {
         diagEmitSmartErrors(inPath, src, from, errs, tt, tv, false);
         throw("[burnout] build failed with " + to_string(len(errs)) + " error(s) in " + inPath);
     }
@@ -996,6 +996,13 @@ fn mainCli() -> void ={
         string[] lt = [];
         string[] lv = [];
         bool ok = frontEnd(src, lt, lv, errs);
+        if (ok && usesGenerics(tt)) {
+            // …and with each copy and each method where it is called, which is
+            // when a build would find the rest
+            string[] bt = [];
+            string[] bv = [];
+            ok = frontEnd(src, bt, bv, errs, true);
+        }
         if (!ok) {
             diagEmitSmartErrors(inPath, src, from, errs, tt, tv, asJson);
             throw("[burnout] semantic check failed (" + to_string(len(errs)) + " error(s))");

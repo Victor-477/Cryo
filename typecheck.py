@@ -650,6 +650,11 @@ class Checker:
             elem = base[1]
         elif base and base[0] == 'map':
             elem = base[1]
+            if self.lower:
+                # A map is walked by its keys, and each target does something of
+                # its own with a bare one: the VM read null, node threw, go gave
+                # the values' type.
+                n.iterable = CallExpr('keys', [n.iterable], line=self.line)
         elif base == STR:
             elem = STR
         elif _is(base, 'int', 'number', 'bool'):
@@ -1302,7 +1307,7 @@ class Checker:
         declared(decl.body[1:-2])
         if isinstance(loop, ForEach):
             it = _strip(self.expr(loop.iterable)[1])
-            elem = it[1] if it and it[0] == 'arr' else STR if it == STR else None
+            elem = it[1] if it and it[0] in ('arr', 'map') else STR if it == STR else None
             if self.norm(loop.var_type) is None and elem is not None:
                 loop.var_type = typesys.show(elem)
             scope[loop.var_name] = self.norm(loop.var_type)

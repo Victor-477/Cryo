@@ -1848,12 +1848,13 @@ fn compileFunction(string[] tt, string[] tv, int[] pos, int[] fcode, string[] cp
 }
 
 // ── the front end: tokens ready for the code generator, or what is wrong ──
-fn frontEnd(string src, string[] tt, string[] tv, string[] errs) -> bool ={
+// `build`: to run, not only to be checked.
+fn frontEnd(string src, string[] tt, string[] tv, string[] errs, bool build = false) -> bool ={
     string[] rt = [];
     string[] rv = [];
     int[] rl = [];
     lexLines(src, rt, rv, rl);
-    if (lowerTokens(rt, rv, rl, tt, tv, errs)) { lookFurther(tt, tv, errs); }
+    if (lowerTokens(rt, rv, rl, tt, tv, errs, build)) { lookFurther(tt, tv, errs); }
     prettyNames(rt, rv, errs);
     return len(errs) == 0;
 }
@@ -1911,7 +1912,7 @@ fn compile(string src, string outPath) -> bool ={
     // panic. Refusing is the whole point: a compiler that turns a typo into a
     // silent 0 is worse than one that cannot compile the file at all.
     string[] errs = [];
-    if (!frontEnd(src, ct, cv, errs)) {
+    if (!frontEnd(src, ct, cv, errs, true)) {
         int e = 0;
         while (e < len(errs)) {
             print("[Semantic Error] " + errs[e]);
