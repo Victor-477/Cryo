@@ -283,7 +283,7 @@ def lower_traits(program: Program) -> Program:
         if isinstance(node, TryCatch):
             return TryCatch([transform_node(s) for s in node.try_body],
                             node.catch_type, node.catch_name,
-                            [transform_node(s) for s in node.catch_body] if node.catch_body else None,
+                            [transform_node(s) for s in node.catch_body] if node.catch_body is not None else None,
                             [transform_node(s) for s in node.finally_body] if node.finally_body else None)
 
         if isinstance(node, Switch):

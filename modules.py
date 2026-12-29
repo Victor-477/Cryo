@@ -81,31 +81,15 @@ _QUALIFIED_IN_TYPE = re.compile(r'\b([A-Za-z_]\w*)::([A-Za-z_]\w*)')
 _TYPE_STR_FIELDS = ('var_type', 'field_type', 'return_type', 'target_type', 'catch_type')
 
 
-def _bound_names(fn) -> Set[str]:
-    """Names a function binds itself: parameters and local declarations.
+def _without(mapping: Dict[str, str], names) -> Dict[str, str]:
+    """`mapping` where `names` were declared: they hide the module's.
 
-    A local of the same name SHADOWS the module's, so it must not be renamed.
     Without this, a function with its own `count` would have that local
     rewritten to `store__count` and silently read module state instead.
     """
-    names = {pn for _pt, pn in getattr(fn, 'params', []) or []}
-
-    def walk(node):
-        if isinstance(node, (list, tuple)):
-            for x in node:
-                walk(x)
-            return
-        if not isinstance(node, Node):
-            return
-        if isinstance(node, (VarDecl, ConstDecl)):
-            names.add(node.name)
-        if isinstance(node, ForEach):
-            names.add(node.var_name)
-        for f in fields(node):
-            walk(getattr(node, f.name))
-
-    walk(getattr(fn, 'body', []) or [])
-    return names
+    if not any(n in mapping for n in names):
+        return mapping
+    return {k: v for k, v in mapping.items() if k not in names}
 
 
 def _rename_type(t, mapping: Dict[str, str], types: Dict[str, str]):
@@ -135,7 +119,12 @@ def _rename_refs(node, mapping: Dict[str, str], types: Optional[Dict[str, str]] 
     """
     types = types or {}
     if isinstance(node, list):
-        return [_rename_refs(x, mapping, types) for x in node]
+        out = []
+        for x in node:
+            out.append(_rename_refs(x, mapping, types))
+            if isinstance(x, (VarDecl, ConstDecl)):      # from here to the end of the block
+                mapping = _without(mapping, (x.name,))
+        return out
     if isinstance(node, tuple):
         return tuple(_rename_refs(x, mapping, types) for x in node)
     if not isinstance(node, Node):
@@ -146,8 +135,7 @@ def _rename_refs(node, mapping: Dict[str, str], types: Optional[Dict[str, str]] 
         types = {k: v for k, v in types.items() if k not in node.type_params}
 
     if isinstance(node, FunctionDecl):
-        # inside a function, drop the names it shadows
-        inner = {k: v for k, v in mapping.items() if k not in _bound_names(node)}
+        inner = _without(mapping, [pn for _pt, pn in (node.params or [])])
         params = [(_rename_type(pt, inner, types), pn) for pt, pn in (node.params or [])]
         fn = FunctionDecl(
             node.name, params,
@@ -160,10 +148,24 @@ def _rename_refs(node, mapping: Dict[str, str], types: Optional[Dict[str, str]] 
         carry_meta(node, fn)
         return fn
 
+    # what declares a name outside a list of statements, and where it is seen
+    whole, scoped, seen = mapping, (), mapping
+    if isinstance(node, Lambda):
+        scoped, seen = ('body',), _without(mapping, [pn for _pt, pn in node.params])
+    elif isinstance(node, ForEach):
+        scoped, seen = ('body',), _without(mapping, (node.var_name,))
+    elif isinstance(node, For) and isinstance(node.init, (VarDecl, ConstDecl)):
+        scoped, seen = ('condition', 'update', 'body'), _without(mapping, (node.init.name,))
+    elif isinstance(node, TryCatch) and node.catch_name:
+        scoped, seen = ('catch_body',), _without(mapping, (node.catch_name,))
+    elif isinstance(node, MatchCase):
+        scoped, seen = ('guard', 'body'), _without(mapping, node.pattern_vars)
+
     kind = type(node).__name__
     kwargs = {}
     for f in fields(node):
         val = getattr(node, f.name)
+        mapping = seen if f.name in scoped else whole
         if kind in _NAME_FIELDS and f.name in _NAME_FIELDS[kind] and isinstance(val, str):
             kwargs[f.name] = mapping.get(val, val)
         elif kind in _TYPE_FIELDS and f.name in _TYPE_FIELDS[kind] and isinstance(val, str):
@@ -280,7 +282,13 @@ def resolve_modules(program: Program, base_dir: str) -> Program:
         # deleting it also removed it from the module's own reach.
         local_rename: Dict[str, str] = {}
         local_types: Dict[str, str] = {}
+        shared = set()          # members of two enums of this module
         if alias:
+            of_enum: Dict[str, str] = {}
+            for n in mod.statements:
+                for m in n.members if isinstance(n, EnumDecl) else ():
+                    if of_enum.setdefault(m.name, n.name) != n.name:
+                        shared.add(m.name)
             for n in mod.statements:
                 nm = _decl_name(n) if isinstance(n, _DECLS) else None
                 if nm and not (isinstance(n, FunctionDecl) and nm.startswith('__cryo_')):
@@ -292,7 +300,8 @@ def resolve_modules(program: Program, base_dir: str) -> Program:
                     # would both mean whichever enum was declared last.
                     for m in n.members:
                         full_name = f"{alias}__{nm}_{m.name}"
-                        local_rename.setdefault(m.name, full_name)
+                        if m.name not in shared:    # else its place says which
+                            local_rename.setdefault(m.name, full_name)
                         local_rename.setdefault(f"{nm}_{m.name}", full_name)
 
         for n in mod.statements:

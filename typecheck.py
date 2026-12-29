@@ -81,7 +81,7 @@ def _is(t, *names):
 
 class Checker:
     def __init__(self, program: Program, methods=None, report=False, coerce=False,
-                 lower=False):
+                 lower=False, unwrap=False):
         self.program = program
         # Set by resolve(): also expand what only exists in source — defaults,
         # named arguments, `...base`, the reflection builtins.
@@ -90,6 +90,7 @@ class Checker:
         self.made: Dict[str, FunctionDecl] = {}
         self.methods: Dict[Tuple[str, str], str] = methods or {}
         self.report, self.coerce_nums = report, coerce
+        self.unwrap = unwrap                  # set by unwrap_narrowed()
         self.errors: List[tuple] = []
         self.structs: Dict[str, Dict[str, Optional[tuple]]] = {}
         self.enums: Dict[str, EnumDecl] = {}
@@ -224,6 +225,8 @@ class Checker:
         while isinstance(n, FieldAccess):
             parts.append(n.field)
             n = n.obj
+            if isinstance(n, UnwrapExpr):       # `p!.nome` is about p.nome too
+                n = n.operand
         if not isinstance(n, Identifier):
             return None
         return '.'.join([n.name] + parts[::-1])
@@ -292,7 +295,9 @@ class Checker:
         self.collect()
         for i, n in enumerate(self.program.statements):
             self.file = getattr(n, 'src_file', None)
-            self.nonnull = set()
+            # What a statement of the module proves holds for the next ones, as
+            # inside a function: `if (x == null) { throw(…); }  int y = x;`.
+            # self.function() starts each function knowing nothing.
             if isinstance(n, FunctionDecl):
                 self.function(n)
             elif isinstance(n, ImplDecl):
@@ -350,6 +355,8 @@ class Checker:
 
     @staticmethod
     def pretty(name):
+        if name.startswith('__cryo_'):          # `parse_int`, as the program wrote it
+            return name[len('__cryo_'):]
         return name.replace('__', '::') if not name.startswith('__') else name
 
     # ── control flow ────────────────────────────────────────
@@ -385,8 +392,9 @@ class Checker:
                                               or self.ends(s.catch_body))
         if isinstance(s, Switch):
             bodies = [c.body for c in s.cases] + [s.default_body or []]
+            # `case 1: case 2: return 0;` — an empty case goes on into the next
             return bool(s.default_body) and all(
-                self.ends(b) and not _breaks(b) for b in bodies)
+                (not b or self.ends(b)) and not _breaks(b) for b in bodies)
         if isinstance(s, MatchStatement):   # exhaustive, or semantic refused it
             return bool(s.cases) and all(self.ends(c.body) for c in s.cases)
         return False
@@ -424,6 +432,13 @@ class Checker:
         elif isinstance(n, CompoundAssignment):
             n.value, vt = self.expr(n.value)
             t = self.lookup(n.name)
+            if t and t[0] == 'opt' and n.name in self.nonnull:
+                t = t[1]                        # `if (x != null) { x += 1; }`
+                if self.unwrap:
+                    self.binop(n.op[:-1], t, vt, n)
+                    self.become(n, Assignment(n.name, BinaryExpr(
+                        n.op[:-1], UnwrapExpr(Identifier(n.name), True), n.value)))
+                    return
             rt = self.binop(n.op[:-1], t, vt, n)
             if _strip(t) == INT and rt == NUM:
                 self.err(f"'{n.name} {n.op}' would store a number in '{n.name}', "
@@ -521,21 +536,28 @@ class Checker:
             t = _strip(self.lookup(n.name))
             if t is not None and not _is(t, 'int', 'number'):
                 self.err(f"'{n.op}' needs a number, and '{n.name}' is {self.show(t)}", n.name)
+            if self.unwrap and (self.lookup(n.name) or ('',))[0] == 'opt' and n.name in self.nonnull:
+                self.become(n, Assignment(n.name, BinaryExpr(
+                    n.op[0], UnwrapExpr(Identifier(n.name), True), Literal('int', 1))))
         elif isinstance(n, (CallExpr, MethodCallExpr, CallValueExpr)):
             new, _ = self.expr(n)
             if new is not n:
-                # a statement cannot be swapped by its parent: become the call
-                n.__class__ = new.__class__
-                keep = getattr(n, 'line', 0)
-                n.__dict__.clear()
-                n.__dict__.update(new.__dict__)
-                n.line = getattr(n, 'line', 0) or keep
+                self.become(n, new)
         elif isinstance(n, FunctionDecl):
             self.function(n)
         elif isinstance(n, Node) and hasattr(n, 'operand'):
             n.operand, _ = self.expr(n.operand)
         elif isinstance(n, Node) and hasattr(n, 'expr'):
             n.expr, _ = self.expr(n.expr)
+
+    @staticmethod
+    def become(n, new):
+        """Turn a statement into another: its parent cannot swap it."""
+        n.__class__ = new.__class__
+        keep = getattr(n, 'line', 0)
+        n.__dict__.clear()
+        n.__dict__.update(new.__dict__)
+        n.line = getattr(n, 'line', 0) or keep
 
     def plain_match(self, n, st):
         """`match c { VERDE => … }` on an enum without data, as the `switch` it is.
@@ -628,6 +650,11 @@ class Checker:
             elem = base[1]
         elif base and base[0] == 'map':
             elem = base[1]
+            if self.lower:
+                # A map is walked by its keys, and each target does something of
+                # its own with a bare one: the VM read null, node threw, go gave
+                # the values' type.
+                n.iterable = CallExpr('keys', [n.iterable], line=self.line)
         elif base == STR:
             elem = STR
         elif _is(base, 'int', 'number', 'bool'):
@@ -646,7 +673,9 @@ class Checker:
     def fit(self, node, src, dst, what: str, needle=None):
         """Check `src` against `dst` and return the node to use in its place."""
         if dst is None or src is None:
-            return node
+            return self.loose(node)
+        if self.unwrap and dst == ('opt', src):
+            return self.whole(node)
         if src == NULL:
             if _is(dst, 'int', 'number', 'bool'):
                 self.err("cannot " + what.format('null', self.show(dst)), needle,
@@ -711,7 +740,10 @@ class Checker:
                        'bool': BOOL, 'null': NULL}.get(n.kind)
         if isinstance(n, Identifier):
             n.name = self.which(n.name, want)
-            return n, self.ident_type(n)
+            t = self.ident_type(n)
+            if self.unwrap and t is not None and (self.lookup(n.name) or t)[0] == 'opt' != t[0]:
+                return UnwrapExpr(n, True), t
+            return n, t
         if isinstance(n, BinaryExpr):
             return self.binary(n, want)
         if isinstance(n, CallExpr):
@@ -723,6 +755,8 @@ class Checker:
             t = self.field_type(ot, n.field)
             if t and t[0] == 'opt' and self.path(n) in self.nonnull:
                 t = t[1]
+                if self.unwrap:
+                    return UnwrapExpr(n, True), t
             return n, t
         if isinstance(n, IndexAccess):
             n.obj, ot = self.expr(n.obj)
@@ -804,6 +838,7 @@ class Checker:
             return n, self.norm(n.target_type)
         if isinstance(n, UnwrapExpr):
             n.operand, t = self.expr(n.operand)
+            n.operand = self.whole(n.operand)       # `x!` after the test: once is enough
             return n, _strip(t) if t != NULL else None
         if isinstance(n, TryExpr):
             n.operand, t = self.expr(n.operand)
@@ -1105,6 +1140,53 @@ class Checker:
         self.ret, self.in_fn, self.nonnull = saved
         return ('fn', tuple(params[pn] for _, pn in n.params), ret)
 
+    # ── taking a tested optional's value, for the typed backends ──
+
+    @staticmethod
+    def whole(n):
+        """The optional itself, where unwrap_narrowed() had taken its value."""
+        return n.operand if isinstance(n, UnwrapExpr) and n.proven else n
+
+    def loose(self, n):
+        """whole(n), when the variable may be null again by now.
+
+        `int? x = 5; if (c) { x = null; } print(x);` prints null. What the
+        checker believes there costs a missed error at most; unwrapping on the
+        strength of it would stop a program that works."""
+        if not (self.unwrap and isinstance(n, UnwrapExpr) and n.proven):
+            return n
+        inner = n.operand
+        return inner if not isinstance(inner, Identifier) or inner.name in self.moved else n
+
+    def opt_equal(self, n, a, b):
+        """`x == 3` with an `int?` on either side.
+
+        go, c and c++ hold one as a pointer: they refused the comparison or, for
+        two of them, compared the addresses. A function of the program does it."""
+        l, r = self.loose(n.left), self.loose(n.right)
+        kinds = []
+        for was, now, t in ((n.left, l, a), (n.right, r, b)):
+            if now is not was:
+                t = ('opt', t)
+            base = _strip(t)
+            if base is None or base[0] != 'name' or base[1] in self.structs \
+                    or base[1] in self.data_enums:
+                return n
+            kinds.append(t)
+        if not any(t[0] == 'opt' for t in kinds):
+            return n
+        names = [typesys.show(_strip(t)) for t in kinds]
+        fn = '__opt_equal_' + '_'.join(names)
+        if fn not in self.made:
+            x, y = Identifier('a'), Identifier('b')
+            null = lambda v: BinaryExpr('==', v, Literal('null', None))
+            self.made[fn] = FunctionDecl(fn, [(t + '?', p) for t, p in zip(names, 'ab')], 'bool', [
+                If(BinaryExpr('||', null(x), null(y)),
+                   [Return(BinaryExpr('&&', null(x), null(y)))], None),
+                Return(BinaryExpr('==', UnwrapExpr(x), UnwrapExpr(y)))])
+        call = CallExpr(fn, [l, r], line=getattr(n, 'line', 0))
+        return call if n.op == '==' else UnaryExpr('!', call)
+
     # ── operators ───────────────────────────────────────────
 
     def binary(self, n, want=None):
@@ -1118,6 +1200,18 @@ class Checker:
             self.nonnull = saved | self.facts(n.left, n.op == '&&')
         n.right, b = self.expr(n.right, want if n.op == '??' else a if n.op in ('==', '!=') else None)
         self.nonnull = saved
+        if self.unwrap:
+            if n.op == '??':                # asks about the optional itself
+                n.left = self.whole(n.left)
+            elif n.op in ('==', '!='):
+                if NULL in (a, b):
+                    n.left, n.right = self.whole(n.left), self.whole(n.right)
+                else:
+                    return self.opt_equal(n, a, b), BOOL
+            elif n.op == '+' and STR in (a, b):
+                l, r = self.loose(n.left), self.loose(n.right)
+                if l is n.left and a == STR or r is n.right and b == STR:
+                    n.left, n.right = l, r  # null joins a string as "null"
         if n.op == '??':
             if a == NULL:
                 return n, b
@@ -1176,6 +1270,8 @@ class Checker:
                 who = f" of '{self.pretty(callee)}'" if callee else ''
                 args[i] = self.fit(args[i], t, pt,
                                    f"pass {{}} as argument {i + 1}{who}, which is {{}}")
+            elif params is not None or callee in ('print', 'to_string'):
+                args[i] = self.loose(args[i])
             out.append(t)
         return out
 
@@ -1190,19 +1286,34 @@ class Checker:
         for i, a in enumerate(n.args):
             pt, pn = decl.params[i]
             t = self.expr(a)[1]
-            if self.norm(pt) is None and t is not None:
+            # or `int?`, for one the code around it has just tested
+            if t is not None and self.norm(pt) in (None, ('opt', t)):
                 decl.params[i] = (typesys.show(t), pn)
-        res, loop = decl.body[0], decl.body[1]
+        # result, then what the loop needs declared (a loop over two names, a
+        # literal), the loop, and the return
+        res, loop = decl.body[0], decl.body[-2]
         scope = {pn: self.norm(pt) for pt, pn in decl.params}
         self.scopes.append(scope)
+
+        def declared(stmts):
+            for d in stmts:
+                if isinstance(d, VarDecl):
+                    t = self.norm(d.var_type)
+                    if t is None and d.value is not None:
+                        t = self.expr(copy.deepcopy(d.value))[1]
+                        if t and None not in _parts(t) and t != NULL:
+                            d.var_type = typesys.show(t)
+                    scope[d.name] = t
+        declared(decl.body[1:-2])
         if isinstance(loop, ForEach):
             it = _strip(self.expr(loop.iterable)[1])
-            elem = it[1] if it and it[0] == 'arr' else STR if it == STR else None
+            elem = it[1] if it and it[0] in ('arr', 'map') else STR if it == STR else None
             if self.norm(loop.var_type) is None and elem is not None:
                 loop.var_type = typesys.show(elem)
             scope[loop.var_name] = self.norm(loop.var_type)
         elif isinstance(loop, For) and isinstance(loop.init, VarDecl):
             scope[loop.init.name] = self.norm(loop.init.var_type)
+        declared(loop.body[:-1])
         if self.norm(decl.return_type) is None or None in _parts(self.norm(decl.return_type)):
             t = want if want and want[0] in ('arr', 'map') else None
             step = loop.body[-1]
@@ -1356,3 +1467,26 @@ def elaborate(program: Program) -> Program:
     """Insert the int -> number conversions the declared types imply."""
     Checker(program, coerce=True).run()
     return program
+
+
+def unwrap_narrowed(program: Program) -> Program:
+    """`if (x != null) { … x * 2 … }` -> `x! * 2`, for the typed backends.
+
+    The test makes an `int?` an int for the rest of the block. A dynamic backend
+    has nothing to do about it; in go, c, c++ and c# the variable is still a
+    pointer, and the value has to be taken out of it where it is used."""
+    c = Checker(program, unwrap=True)
+    c.moved = {n.name for n in _nodes(program) if isinstance(n, Assignment)}
+    c.run()
+    return program
+
+
+def _nodes(v):
+    """Every node under `v`, itself included."""
+    if isinstance(v, (list, tuple)):
+        for x in v:
+            yield from _nodes(x)
+    elif isinstance(v, Node):
+        yield v
+        for x in vars(v).values():
+            yield from _nodes(x)

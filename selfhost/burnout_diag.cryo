@@ -6,49 +6,6 @@
 //  compiles itself cleanly in Stage-2 with zero external tools.
 // ============================================================
 
-fn diagMin3(int a, int b, int c) -> int ={
-    int m = a;
-    if (b < m) { m = b; }
-    if (c < m) { m = c; }
-    return m;
-}
-
-// Pure Cryo Levenshtein edit distance for "did you mean ...?" hints
-fn diagEditDist(string a, string b) -> int ={
-    int la = len(a);
-    int lb = len(b);
-    if (la == 0) { return lb; }
-    if (lb == 0) { return la; }
-    if (la > 32 || lb > 32) { return 99; }
-    int[] prev = [];
-    int[] curr = [];
-    int j = 0;
-    while (j <= lb) {
-        prev.push(j);
-        curr.push(0);
-        j = j + 1;
-    }
-    int i = 1;
-    while (i <= la) {
-        curr[0] = i;
-        string ca = a[i - 1];
-        j = 1;
-        while (j <= lb) {
-            int cost = 1;
-            if (ca == b[j - 1]) { cost = 0; }
-            curr[j] = diagMin3(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
-            j = j + 1;
-        }
-        j = 0;
-        while (j <= lb) {
-            prev[j] = curr[j];
-            j = j + 1;
-        }
-        i = i + 1;
-    }
-    return prev[lb];
-}
-
 fn diagExtractQuoted(string msg) -> string ={
     int q1 = find(msg, "'");
     if (q1 < 0) { return ""; }
@@ -90,23 +47,42 @@ fn diagCollectSymbols(string[] tt, string[] tv, string[] out) -> void ={
     }
 }
 
-fn diagClosestMatch(string target, string[] cands) -> string ={
-    if (target == "" || len(target) < 2) { return ""; }
-    string best = "";
-    int bestD = 3;
-    int i = 0;
-    while (i < len(cands)) {
-        string c = cands[i];
-        if (c != target) {
-            int d = diagEditDist(lower(target), lower(c));
-            if (d < bestD) {
-                bestD = d;
-                best = c;
-            }
-        }
-        i = i + 1;
+// The N of a message that starts "Line N: ", 0 when it does not.
+fn diagLineOf(string msg) -> int ={
+    int c = find(msg, ": ");
+    if (!starts_with(msg, "Line ") || c < 6) { return 0; }
+    int i = 5;
+    while (i < c) { if (msg[i] < "0" || msg[i] > "9") { return 0; } i = i + 1; }
+    return to_int(substr(msg, 5, c - 5));
+}
+
+fn diagWordChar(string c) -> bool ={
+    return (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") || c == "_";
+}
+
+// Where the name `sym` is in `line`, -1 when it is not there as a whole word.
+fn diagFindWord(string line, string sym) -> int ={
+    if (sym == "") { return -1; }
+    int at = 0;
+    while (true) {
+        int k = find(substr(line, at, len(line) - at), sym);
+        if (k < 0) { return -1; }
+        int a = at + k;
+        int b = a + len(sym);
+        if ((a == 0 || !diagWordChar(line[a - 1])) && (b >= len(line) || !diagWordChar(line[b]))) { return a; }
+        at = a + 1;
     }
-    return best;
+    return -1;
+}
+
+// The name a message is about: of `'S' has no field 'x'`, the x.
+fn diagSubject(string msg) -> string ={
+    int k = find(msg, " has no ");
+    if (k > 0) {
+        string s = diagExtractQuoted(substr(msg, k, len(msg) - k));
+        if (s != "") { return s; }
+    }
+    return diagExtractQuoted(msg);
 }
 
 fn diagClassifyCode(string msg) -> string ={
@@ -116,6 +92,17 @@ fn diagClassifyCode(string msg) -> string ={
     if (contains(msg, "has no field")) { return "CRY-E0104"; }
     if (contains(msg, "strings are immutable")) { return "CRY-E0105"; }
     if (contains(msg, "duplicate") || contains(msg, "already declared")) { return "CRY-E0106"; }
+    // the checker's: it says the line. Same codes as the reference compiler.
+    if (diagLineOf(msg) > 0) {
+        if (contains(msg, ": Unexpected token ") || contains(msg, "' is never closed") || contains(msg, ": expected ',' or ')'")) {
+            return "CRY-E0100";
+        }
+        if (contains(msg, "unknown type") || contains(msg, "unknown struct")) { return "CRY-E0212"; }
+        if (contains(msg, " null")) { return "CRY-E0211"; }
+        if (contains(msg, "can reach its end")) { return "CRY-E0213"; }
+        if (contains(msg, "given twice in")) { return "CRY-E0206"; }
+        return "CRY-E0210";
+    }
     return "CRY-E0100";
 }
 
@@ -141,23 +128,18 @@ fn diagFixHint(string code, string sym, string suggestion) -> string ={
     return "Run `burnout explain " + code + "` for details and examples.";
 }
 
-fn diagLocateLineCol(string[] lines, string sym, int[] outLC) -> void ={
-    outLC[0] = 1;
-    outLC[1] = 1;
-    if (sym == "") { return; }
+// The line of the first use of `sym`, for a message that does not say its line.
+fn diagLocate(string[] lines, string sym) -> int ={
     int i = 0;
     while (i < len(lines)) {
-        int col = find(lines[i], sym);
-        if (col >= 0) {
-            outLC[0] = i + 1;
-            outLC[1] = col + 1;
-            return;
-        }
+        if (diagFindWord(lines[i], sym) >= 0 && !starts_with(trim(lines[i]), "//")) { return i + 1; }
         i = i + 1;
     }
+    return 1;
 }
 
-fn diagEmitSmartErrors(string filePath, string src, string[] errs, string[] tt, string[] tv, bool asJson) -> void ={
+// `from`: the file and line each line of `src` came from (loadWithOrigin).
+fn diagEmitSmartErrors(string filePath, string src, string[] from, string[] errs, string[] tt, string[] tv, bool asJson) -> void ={
     string clean = replace(src, "\r\n", "\n");
     string[] lines = split(clean, "\n");
     string[] syms = [];
@@ -168,17 +150,45 @@ fn diagEmitSmartErrors(string filePath, string src, string[] errs, string[] tt, 
     while (i < len(errs)) {
         string msg = errs[i];
         string code = diagClassifyCode(msg);
-        string sym = diagExtractQuoted(msg);
-        string sugg = diagClosestMatch(sym, syms);
-        string hint = diagFixHint(code, sym, sugg);
-        int[] lc = [1, 1];
-        diagLocateLineCol(lines, sym, lc);
-        int lnNum = lc[0];
-        int colNum = lc[1];
+        string sym = diagSubject(msg);
+        int at = diagLineOf(msg);
+        string sugg = "";
+        string hint = "";
+        if (at > 0) {
+            int c = find(msg, ": ");
+            msg = substr(msg, c + 2, len(msg) - c - 2);
+            int note = find(msg, " — ");
+            if (note > 0) {                     // what to do about it
+                hint = substr(msg, note + len(" — "), len(msg) - note - len(" — "));
+                msg = substr(msg, 0, note);
+                if (starts_with(hint, "did you mean `")) { sugg = substr(hint, 14, len(hint) - 16); }
+            } else { hint = diagFixHint(code, sym, ""); }
+        } else {
+            at = diagLocate(lines, sym);
+            sugg = closest(sym, syms);
+            hint = diagFixHint(code, sym, sugg);
+        }
+        string srcLine = "";
+        if (at >= 1 && at <= len(lines)) { srcLine = lines[at - 1]; }
+        int colNum = diagFindWord(srcLine, sym) + 1;
+        int carets = len(sym);
+        if (colNum < 1) {                       // the whole line, then
+            carets = len(trim(srcLine));
+            colNum = 1;
+            while (colNum < len(srcLine) && (srcLine[colNum - 1] == " " || srcLine[colNum - 1] == "\t")) { colNum = colNum + 1; }
+        }
+        if (carets < 1) { carets = 1; }
+        string inFile = filePath;
+        int lnNum = at;
+        if (at >= 1 && at <= len(from)) {
+            string[] w = split(from[at - 1], "\t");
+            if (w[0] != normPath(filePath)) { inFile = w[0]; }
+            lnNum = to_int(w[1]);
+        }
 
         if (asJson) {
             map<string, any> item = {
-                "file": filePath,
+                "file": inFile,
                 "line": lnNum,
                 "column": colNum,
                 "code": code,
@@ -190,15 +200,16 @@ fn diagEmitSmartErrors(string filePath, string src, string[] errs, string[] tt, 
             jsonItems.push(item);
         } else {
             print("error[" + code + "]: " + msg);
-            print("  --> " + filePath + ":" + to_string(lnNum) + ":" + to_string(colNum));
-            if (lnNum >= 1 && lnNum <= len(lines)) {
-                string srcLine = lines[lnNum - 1];
-                string lnStr = to_string(lnNum);
-                print("   " + lnStr + " | " + srcLine);
-                string pad = repeat(" ", len(lnStr) + 4 + (colNum > 1 ? colNum - 1 : 0));
-                int carets = len(sym) > 0 ? len(sym) : 1;
-                print("  " + pad + repeat("^", carets));
+            print("  --> " + inFile + ":" + to_string(lnNum) + ":" + to_string(colNum));
+            string lnStr = to_string(lnNum);
+            print("   " + lnStr + " | " + srcLine);
+            string pad = "";
+            int p = 0;
+            while (p < colNum - 1) {            // a tab stays one, so the mark lines up
+                if (srcLine[p] == "\t") { pad = pad + "\t"; } else { pad = pad + " "; }
+                p = p + 1;
             }
+            print("   " + repeat(" ", len(lnStr)) + " | " + pad + repeat("^", carets));
             print("  help: " + hint);
             print("");
         }
@@ -428,6 +439,14 @@ fn diagAnalyzeFile(string filePath, string src, bool asJson) -> int ={
 
 fn diagExplainCode(string rawCode) -> void ={
     string c = upper(trim(rawCode));
+    if (c == "CRY-E0100") {
+        print("[CRY-E0100] Syntax error");
+        print("  Why   : The text is not a Cryo program: a bracket without its pair, an argument without its comma,");
+        print("          or a form the language does not have. The message says which.");
+        print("  Wrong : print(add(1, 2);");
+        print("  Fixed : print(add(1, 2));");
+        return;
+    }
     if (c == "CRY-E0101") {
         print("[CRY-E0101] Undeclared variable");
         print("  Why   : A variable was read or assigned before being declared in scope.");
@@ -461,6 +480,42 @@ fn diagExplainCode(string rawCode) -> void ={
         print("  Why   : Cryo strings cannot be mutated in place via `s[i] = ...`.");
         print("  Wrong : s[0] = \"A\";");
         print("  Fixed : s = \"A\" + substr(s, 1, len(s) - 1);");
+        return;
+    }
+    if (c == "CRY-E0206") {
+        print("[CRY-E0206] Struct field given twice");
+        print("  Why   : A struct literal gives the same field two values.");
+        print("  Wrong : Point { x: 1, x: 2 };");
+        print("  Fixed : Point { x: 1, y: 2 };");
+        return;
+    }
+    if (c == "CRY-E0210") {
+        print("[CRY-E0210] Type mismatch");
+        print("  Why   : A value of one type was put where another is declared: an initialiser, an assignment,");
+        print("          an argument, a returned value, an element or a field.");
+        print("  Wrong : int total = \"12\";");
+        print("  Fixed : int total = to_int(\"12\");");
+        return;
+    }
+    if (c == "CRY-E0211") {
+        print("[CRY-E0211] Value may be null");
+        print("  Why   : An optional (`T?`) was used where a value that is always there is needed.");
+        print("  Wrong : int x = find_id(1);        // when fn find_id(int id) -> int?");
+        print("  Fixed : int x = find_id(1) ?? 0;   // or `!`, or test it with `if (x != null) { ... }`");
+        return;
+    }
+    if (c == "CRY-E0212") {
+        print("[CRY-E0212] Unknown type");
+        print("  Why   : A declaration names a type that is neither built in nor declared or imported.");
+        print("  Wrong : Ordr o = null;   // when struct Order { int id; }");
+        print("  Fixed : Order o = Order { id: 1 };");
+        return;
+    }
+    if (c == "CRY-E0213") {
+        print("[CRY-E0213] Missing return");
+        print("  Why   : A function that declares a return type can reach its end without returning.");
+        print("  Wrong : fn sign(int x) -> int ={ if (x > 0) { return 1; } }");
+        print("  Fixed : fn sign(int x) -> int ={ if (x > 0) { return 1; } return -1; }");
         return;
     }
     if (c == "PERF-001") {
@@ -535,5 +590,5 @@ fn diagExplainCode(string rawCode) -> void ={
         print("  Fixed : Bound worker count to `cpu_count()` or use `parallel_for_chunked`.");
         return;
     }
-    print("Unknown code '" + c + "'. Known codes: CRY-E0101..CRY-E0105, PERF-001..PERF-003, QUAL-001..QUAL-002, SEC-001..SEC-007.");
+    print("Unknown code '" + c + "'. Known codes: CRY-E0100..CRY-E0105, CRY-E0206, CRY-E0210..CRY-E0213, PERF-001..PERF-003, QUAL-001..QUAL-002, SEC-001..SEC-007.");
 }

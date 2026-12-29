@@ -1,0 +1,597 @@
+// ============================================================
+//  Cryo self-hosted generics, traits and methods
+//
+//  Tokens in, tokens out, before anything looks at a type. What leaves here
+//  has none of the three (Cryo/generics.py and Cryo/traits.py do the same on
+//  the tree, and these are their rules and their messages):
+//
+//    fn id<T>(T x) -> T ={ … }      one function for each list of types it is
+//    id<int>(5)                     called with: `id__int(5)`
+//    struct Box<T> { T v; }         …and one struct: `Box__int`
+//    impl Show for P { fn s() … }   `fn P__s(P this) …`, checked against Show
+//    Show.s(p)                      `(p).s()`
+//
+//  Which function `p.s()` calls depends on what p is, so lower.cryo decides:
+//  this pass only says which types have an `s` (Gen.owners).
+//
+//  The copies are real ones, not one function for every type: `T x = 1;` is
+//  1.0 where T is number, and `a.show()` calls another function for each T.
+//  A type is written out at each use, so nothing is inferred here.
+//
+//  The helpers that read a type or find the closing bracket are lower.cryo's,
+//  which imports this file.
+// ============================================================
+import "lexer.cryo"
+
+struct Gen {
+    string[] mt;  string[] mv;                // the whole program: templates live here
+    string[] tt;  string[] tv;  int[] tl;     // the tokens read
+    string[] ot;  string[] ov;  int[] ol;     // …and the ones written
+    string[] errs;
+    map<string,int> fnAt;                     // a generic function -> its `fn`
+    map<string,int> stAt;                     // a generic struct -> its `struct`
+    map<string,int> trAt;                     // a trait -> its `trait`
+    map<string,string> made;                  // `Box<int>` -> Box__int
+    map<string,int> sub;                      // T -> which of argT it stands for
+    string[][] argT;  string[][] argV;        // types, as tokens
+    int[] todo;  string[] todoName;  int[] todoArg;  int[] todoRound;     // the copies asked for
+    int round;                                // how far from the program the one being written is
+    map<string,string> owners;                // "area" -> "|Circ||Quad|"
+    string[] names;                           // every name made here
+    int line;
+}
+
+// Does the program have any of this? Most do not, and are left as they are.
+fn usesGenerics(string[] tt) -> bool ={
+    int i = 0;
+    while (i + 2 < len(tt)) {
+        string t = tt[i];
+        if (t == "IMPL" || t == "TRAIT") { return true; }
+        if (t == "IDENT" && tt[i + 1] == "LT" && argsEnd(tt, i + 1) > 0) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Index just past the '>' of the type arguments that the '<' at `i` opens, -1
+// when it opens none. Unlike closeAngle, `a < b >> (c)` is a comparison.
+fn argsEnd(string[] tt, int i) -> int ={
+    int e = closeAngle(tt, i);
+    if (e < 0) { return -1; }
+    int depth = 0;
+    int j = i;
+    while (j < e) {
+        if (tt[j] == "LT") { depth = depth + 1; }
+        if (tt[j] == "GT") { depth = depth - 1; }
+        if (tt[j] == "SHR") { depth = depth - 2; }
+        j = j + 1;
+    }
+    if (depth != 0) { return -1; }
+    return e;
+}
+
+// `Box<Box<int>>`: the two that close become a token each, so that the end of
+// the inner type is a place.
+fn splitShr(string[] tt, string[] tv, int[] tl, string[] ot, string[] ov, int[] ol) -> void ={
+    int i = 0;
+    int types = 0;                            // up to here it is a type
+    while (i < len(tt)) {
+        if (tt[i] == "LT" && i >= types && i > 0
+            && (tt[i - 1] == "IDENT" || tt[i - 1] == "MAP" || tt[i - 1] == "FUTURE")) { types = argsEnd(tt, i); }
+        if (tt[i] == "SHR" && i < types) {
+            ot.push("GT"); ov.push(">"); ol.push(lineAt(tl, i));
+            ot.push("GT"); ov.push(">"); ol.push(lineAt(tl, i));
+        } else {
+            ot.push(tt[i]); ov.push(tv[i]); ol.push(lineAt(tl, i));
+        }
+        i = i + 1;
+    }
+}
+
+fn gPut(Gen G, string t, string v) -> void ={
+    G.ot.push(t);
+    G.ov.push(v);
+    G.ol.push(G.line);
+}
+fn gKeep(Gen G, int i) -> void ={
+    G.line = lineAt(G.tl, i);
+    gPut(G, G.tt[i], G.tv[i]);
+}
+fn gBad(Gen G, string msg) -> void ={
+    if (len(G.errs) == 0) { G.errs.push("Line " + to_string(G.line) + ": " + msg); }
+}
+
+// A type as part of a name: `map<string,int[]>` -> map_string_int_arr
+fn mangleType(string ty) -> string ={
+    string s = replace(replace(ty, "->", "_to_"), "[]", "_arr");
+    string[] c = split(s, "");
+    string r = "";
+    int i = 0;
+    while (i < len(c)) {
+        if (c[i] == "?") { r = r + "_opt"; }
+        else if (contains("<>,()", c[i])) { r = r + "_"; }
+        else { r = r + c[i]; }
+        i = i + 1;
+    }
+    int a = 0;
+    int b = len(r);
+    while (a < b && r[a] == "_") { a = a + 1; }
+    while (b > a && r[b - 1] == "_") { b = b - 1; }
+    return substr(r, a, b - a);
+}
+
+// The name of the copy of template `name` for the types written at [a, b), the
+// brackets included. The copy itself is written later, once.
+fn gCopy(Gen G, string name, bool struct_, int a, int b) -> string ={
+    string[][] ts = [];
+    string[][] vs = [];
+    int n = 0;
+    string key = name + "<";
+    string made = name + "__";
+    int j = a + 1;
+    while (j < b - 1) {
+        int e = typeEnd(G.tt, j);
+        if (e < 0) { e = b - 1; }
+        string[] at = [];
+        string[] av = [];
+        int[] al = [];
+        string[] ot = G.ot;
+        string[] ov = G.ov;
+        int[] ol = G.ol;
+        G.ot = at;
+        G.ov = av;
+        G.ol = al;
+        gWalk(G, j, e, true);
+        G.ot = ot;
+        G.ov = ov;
+        G.ol = ol;
+        string ty = join(av, "");
+        if (n > 0) { key = key + ","; made = made + "_"; }
+        key = key + ty;
+        made = made + mangleType(ty);
+        ts.push(at);
+        vs.push(av);
+        n = n + 1;
+        j = e;
+        if (G.tt[j] == "COMMA") { j = j + 1; }
+    }
+    key = key + ">";
+    if (has(G.made, key)) { return G.made[key]; }
+    string kind = "function";
+    map<string,int> all = G.fnAt;
+    if (struct_) { kind = "struct"; all = G.stAt; }
+    if (!has(all, name)) { gBad(G, "Unknown generic " + kind + " template '" + name + "'"); return name; }
+    int at = all[name];
+    int np = len(gParams(G, at + 2));
+    if (n != np) {
+        gBad(G, "Generic " + kind + " '" + name + "' expects " + to_string(np) + " type arguments, got " + to_string(n));
+        return name;
+    }
+    map<string,string> done = G.made;
+    done[key] = made;
+    G.names.push(made);
+    G.todo.push(at);
+    G.todoName.push(made);
+    G.todoRound.push(G.round + 1);
+    G.todoArg.push(len(G.argT));
+    int k = 0;
+    while (k < n) { G.argT.push(ts[k]); G.argV.push(vs[k]); k = k + 1; }
+    return made;
+}
+
+// The names in `<T, U: Show>`, whose '<' is at `i` of the program.
+fn gParams(Gen G, int i) -> string[] ={
+    string[] tt = G.mt;
+    string[] ps = [];
+    int e = argsEnd(tt, i);
+    int j = i + 1;
+    while (j < e) {
+        if (tt[j] == "IDENT" && tt[j - 1] != "COLON" && tt[j - 1] != "COLON_COLON") { ps.push(G.mv[j]); }
+        j = j + 1;
+    }
+    return ps;
+}
+
+// Is the type parameter at `i` a type there, and not a name of something else?
+fn paramPlace(string[] tt, int i) -> bool ={
+    if (i > 0 && tt[i - 1] == "LPAREN" && tt[i + 1] == "RPAREN" && emptyIndex(tt, i + 2)) { return true; }
+    if (i > 0 && tt[i - 1] == "AS") { return true; }           // …at the end of a `${…}` too
+    return typePlace(tt, i) && !(fieldsAhead(tt, i + 1) && tt[i - 1] != "ARROW" && tt[i - 1] != "AS");
+}
+
+// Tokens `a` to `b`, with the types they have in this copy. `type_` when they
+// are a type.
+fn gWalk(Gen G, int a, int b, bool type_) -> void ={
+    string[] tt = G.tt;
+    string[] tv = G.tv;
+    int types = a;                            // up to here it is a type
+    if (type_) { types = b; }
+    int i = a;
+    while (i < b && len(G.errs) == 0) {
+        string t = tt[i];
+        G.line = lineAt(G.tl, i);
+        if (t == "STR_LIT" && contains(tv[i], "\${")) { gPut(G, t, gString(G, tv[i])); i = i + 1; continue; }
+        if (i >= types) {
+            if ((t == "MAP" || t == "FUTURE") && tt[i + 1] == "LT") { types = argsEnd(tt, i + 1); }
+            if (t == "FN" && tt[i + 1] == "LPAREN") { types = typeEnd(tt, i); }
+        }
+        if (t != "IDENT" || (i > 0 && tt[i - 1] == "DOT")) { gKeep(G, i); i = i + 1; continue; }
+        string v = tv[i];
+        if (tt[i + 1] == "LT" && argsEnd(tt, i + 1) > 0) {
+            int e = argsEnd(tt, i + 1);
+            if (i >= types && (tt[e] == "LPAREN" || fieldsAhead(tt, e))) {
+                gPut(G, "IDENT", gCopy(G, v, tt[e] == "LBRACE", i + 1, e));
+                i = e;
+                continue;
+            }
+            if (has(G.stAt, v)) {
+                gPut(G, "IDENT", gCopy(G, v, true, i + 1, e));
+                i = e;
+                continue;
+            }
+        }
+        if (has(G.sub, v) && (i < types || paramPlace(tt, i))) { gArg(G, G.sub[v], tt[i + 1]); i = i + 1; continue; }
+        // `Show.s(p, 1)` is `(p).s(1)`
+        if (has(G.trAt, v) && tt[i + 1] == "DOT" && tt[i + 3] == "LPAREN" && tt[i + 4] != "RPAREN") {
+            int end = pastClose(tt, i + 3) - 1;
+            int e = i + 4;
+            while (e < end && tt[e] != "COMMA") {
+                if (tt[e] == "LPAREN" || tt[e] == "LBRACKET" || tt[e] == "LBRACE") { e = pastClose(tt, e); }
+                else if (tt[e] == "IDENT" && tt[e + 1] == "LT" && argsEnd(tt, e + 1) > 0) { e = argsEnd(tt, e + 1); }
+                else { e = e + 1; }
+            }
+            gPut(G, "LPAREN", "(");
+            gWalk(G, i + 4, e, false);
+            gPut(G, "RPAREN", ")");
+            gKeep(G, i + 1);
+            gKeep(G, i + 2);
+            gPut(G, "LPAREN", "(");
+            i = e;
+            if (tt[i] == "COMMA") { i = i + 1; }
+            continue;
+        }
+        gKeep(G, i);
+        i = i + 1;
+    }
+}
+
+// The type a parameter stands for, before a token `next`.
+fn gArg(Gen G, int k, string next) -> void ={
+    string[] at = G.argT[k];
+    string[] av = G.argV[k];
+    int n = len(at);
+    // `T[]`, where T is a function type, is an array of functions; `T?`, where
+    // T can be absent already, says no more than T
+    bool wrap = at[0] == "FN" && (next == "LBRACKET" || next == "QUESTION");
+    if (next == "QUESTION" && !wrap && at[n - 1] == "QUESTION") { n = n - 1; }
+    if (wrap) { gPut(G, "LPAREN", "("); }
+    int i = 0;
+    while (i < n) { gPut(G, at[i], av[i]); i = i + 1; }
+    if (wrap) { gPut(G, "RPAREN", ")"); }
+}
+
+// The text of a string whose `${…}` may have a type in it. A piece where
+// nothing changes stays as it was written.
+fn gString(Gen G, string s) -> string ={
+    string out = "";
+    string rest = s;
+    while (true) {
+        int at = find(rest, "\${");
+        if (at < 0) { return out + rest; }
+        int k = at + 2;
+        int depth = 1;
+        while (k < len(rest) && depth > 0) {
+            if (rest[k] == "{") { depth = depth + 1; }
+            if (rest[k] == "}") { depth = depth - 1; }
+            k = k + 1;
+        }
+        if (depth > 0) { return out + rest; }           // lower.cryo says so
+        string frag = substr(rest, at + 2, k - 1 - (at + 2));
+        out = out + substr(rest, 0, at + 2) + gFrag(G, frag) + "}";
+        rest = substr(rest, k, len(rest) - k);
+    }
+    return out;
+}
+fn gFrag(Gen G, string frag) -> string ={
+    if (!contains(frag, "<") && !contains(frag, ".") && !contains(frag, " ")) { return frag; }
+    string[] rt = [];
+    string[] rv = [];
+    lex(frag, rt, rv);
+    int n = len(rt);
+    while (n > 0 && rt[n - 1] == "EOF") { n = n - 1; }
+    padEnd(rt, rv);
+    int[] rl = [];
+    string[] ft = [];
+    string[] fv = [];
+    int[] fl = [];
+    splitShr(rt, rv, rl, ft, fv, fl);
+    n = n + len(ft) - len(rt);
+    string[] tt = G.tt;
+    string[] tv = G.tv;
+    int[] tl = G.tl;
+    string[] ot = G.ot;
+    string[] ov = G.ov;
+    int[] ol = G.ol;
+    int[] line = [G.line];
+    string[] nt = [];
+    string[] nv = [];
+    int[] nl = [];
+    G.tt = ft;
+    G.tv = fv;
+    G.tl = line;
+    G.ot = nt;
+    G.ov = nv;
+    G.ol = nl;
+    gWalk(G, 0, n, false);
+    G.tt = tt;
+    G.tv = tv;
+    G.tl = tl;
+    G.ot = ot;
+    G.ov = ov;
+    G.ol = ol;
+    bool same = len(nv) == n;
+    int i = 0;
+    while (same && i < n) { if (nv[i] != fv[i]) { same = false; } i = i + 1; }
+    if (same) { return frag; }
+    string out = "";
+    i = 0;
+    while (i < len(nt)) {
+        if (nt[i] == "STR_LIT") { out = out + " " + quoted(nv[i]); }
+        else if (nt[i] == "DOT" || nt[i] == "LPAREN" || i == 0) { out = out + nv[i]; }
+        else { out = out + " " + nv[i]; }
+        i = i + 1;
+    }
+    return out;
+}
+// A text as a program writes it.
+fn quoted(string s) -> string ={
+    string r = replace(replace(s, "\\", "\\\\"), "\"", "\\\"");
+    r = replace(replace(r, "\n", "\\n"), "\t", "\\t");
+    return "\"" + replace(replace(r, "\r", "\\r"), escDollar(), "\\\$") + "\"";
+}
+
+// The copy number `k`: its template, with each parameter's type written in.
+fn gWrite(Gen G, int k) -> void ={
+    int at = G.todo[k];
+    string[] ps = gParams(G, at + 2);
+    map<string,int> sub = {};
+    int q = 0;
+    while (q < len(ps)) { sub[ps[q]] = G.todoArg[k] + q; q = q + 1; }
+    G.sub = sub;
+    G.round = G.todoRound[k];
+    gKeep(G, at);
+    gPut(G, "IDENT", G.todoName[k]);
+    gWalk(G, argsEnd(G.tt, at + 2), pastStmt(G.tt, at), false);
+    map<string,int> none = {};
+    G.sub = none;
+}
+
+// ── traits ──────────────────────────────────────────────────
+
+// How many parameters the `fn` at `i` has.
+fn countParams(string[] tt, int i) -> int ={
+    int j = i + 2;
+    if (tt[j] == "LT") { j = argsEnd(tt, j); }
+    int end = pastClose(tt, j) - 1;
+    int n = 0;
+    j = j + 1;
+    while (j < end) {
+        int e = declAhead(tt, j);
+        if (e < 0) { return n; }
+        n = n + 1;
+        while (j < end && tt[j] != "COMMA") {
+            if (j < e) { j = e; }
+            else if (tt[j] == "LPAREN" || tt[j] == "LBRACKET" || tt[j] == "LBRACE") { j = pastClose(tt, j); }
+            else { j = j + 1; }
+        }
+        j = j + 1;
+    }
+    return n;
+}
+
+// The methods between the '{' at `open` and its '}': name -> its `fn`.
+fn methodsIn(Gen G, int open) -> map<string,int> ={
+    map<string,int> at = {};
+    int end = pastClose(G.tt, open) - 1;
+    int i = open + 1;
+    while (i < end) {
+        if (G.tt[i] == "FN" && G.tt[i + 1] == "IDENT") { at[G.tv[i + 1]] = i; i = i + 2; }
+        else if (G.tt[i] == "LBRACE") { i = pastClose(G.tt, i); }
+        else { i = i + 1; }
+    }
+    return at;
+}
+
+// `impl T { … }` and `impl Show for T { … }`, at `i`.
+fn gImpl(Gen G, int i) -> void ={
+    string[] tt = G.tt;
+    string[] tv = G.tv;
+    int open = i + 1;
+    int from = i + 1;                         // where the type is
+    while (tt[open] != "LBRACE" && tt[open] != "EOF") {
+        if (tt[open] == "FOR") { from = open + 1; }
+        open = open + 1;
+    }
+    string ty = textOf(tv, from, open);
+    map<string,int> ms = methodsIn(G, open);
+    G.line = lineAt(G.tl, i);
+    if (open != from + 1 && has(G.stAt, tv[from])) { gBad(G, "unknown type '" + tv[from] + "'"); return; }
+    if (from > i + 1) {
+        string trait_ = textOf(tv, i + 1, from - 1);
+        if (!has(G.trAt, trait_)) { gBad(G, "Unknown trait '" + trait_ + "' in impl for '" + ty + "'"); return; }
+        map<string,int> asked = methodsIn(G, G.trAt[trait_] + 2);
+        string[] names = keys(asked);
+        int k = 0;
+        while (k < len(names)) {
+            string m = names[k];
+            if (!has(ms, m)) {
+                gBad(G, "Type '" + ty + "' does not implement method '" + m + "' required by trait '" + trait_ + "'");
+                return;
+            }
+            int want = countParams(tt, asked[m]);
+            int got = countParams(tt, ms[m]);
+            if (want != got) {
+                G.line = lineAt(G.tl, ms[m]);
+                gBad(G, "Method '" + m + "' in impl '" + trait_ + "' for '" + ty + "' expects "
+                        + to_string(want) + " parameters, got " + to_string(got));
+                return;
+            }
+            k = k + 1;
+        }
+    }
+    int end = pastClose(tt, open) - 1;
+    int j = open + 1;
+    while (j < end) {
+        if (tt[j] != "FN" || tt[j + 1] != "IDENT") { j = j + 1; continue; }
+        int e = pastStmt(tt, j);
+        if (e > end) { e = end; }
+        string name = ty + "__" + tv[j + 1];
+        G.names.push(name);
+        gKeep(G, j);
+        gPut(G, "IDENT", name);
+        int p = j + 2;
+        // `fn m<U>(U a)`: nobody can say what U is — `x.m<int>(1)` is not
+        // Cryo — so it is any type at all
+        map<string,int> sub = {};
+        if (tt[p] == "LT") {
+            string[] ps = gParams(G, p);
+            string[] anyT = ["IDENT"];
+            string[] anyV = ["any"];
+            int q = 0;
+            while (q < len(ps)) { sub[ps[q]] = len(G.argT); q = q + 1; }
+            G.argT.push(anyT);
+            G.argV.push(anyV);
+            p = argsEnd(tt, p);
+        }
+        G.sub = sub;
+        gPut(G, "LPAREN", "(");
+        int q = from;
+        while (q < open) { gKeep(G, q); q = q + 1; }
+        gPut(G, "IDENT", "this");
+        if (tt[p + 1] != "RPAREN") { gPut(G, "COMMA", ","); }
+        gWalk(G, p + 1, e, false);
+        map<string,int> none = {};
+        G.sub = none;
+        j = e;
+    }
+}
+
+// The types that have a method `m`: "|Circ||Quad|".
+fn gOwners(Gen G) -> void ={
+    int i = 0;
+    int depth = 0;
+    map<string,string> own = G.owners;
+    while (i < len(G.tt)) {
+        if (G.tt[i] == "IMPL" && depth == 0) {
+            int open = i + 1;
+            int from = i + 1;
+            while (G.tt[open] != "LBRACE" && G.tt[open] != "EOF") {
+                if (G.tt[open] == "FOR") { from = open + 1; }
+                open = open + 1;
+            }
+            string ty = textOf(G.tv, from, open);
+            string[] ms = keys(methodsIn(G, open));
+            int k = 0;
+            while (k < len(ms)) {
+                string s = "";
+                if (has(own, ms[k])) { s = own[ms[k]]; }
+                if (!holds(s, ty)) { own[ms[k]] = s + fact(ty); }
+                k = k + 1;
+            }
+            i = pastClose(G.tt, open);
+            continue;
+        }
+        if (G.tt[i] == "LBRACE") { depth = depth + 1; }
+        if (G.tt[i] == "RBRACE") { depth = depth - 1; }
+        i = i + 1;
+    }
+}
+
+// ── entry ───────────────────────────────────────────────────
+
+fn newGen(string[] tt, string[] tv, int[] tl, string[] errs) -> Gen ={
+    return new Gen{
+        mt: tt, mv: tv, tt: tt, tv: tv, tl: tl, ot: [], ov: [], ol: [], errs: errs, fnAt: {}, stAt: {}, trAt: {}, made: {},
+        sub: {}, argT: [], argV: [], todo: [], todoName: [], todoArg: [], todoRound: [], round: 0,
+        owners: {}, names: [], line: 0
+    };
+}
+
+// The program (tt, tv) without a generic, a trait or an `impl` in it, left in
+// G.ot, G.ov and G.ol. What is wrong, one thing, goes to `errs`.
+fn expandGenerics(string[] st, string[] sv, int[] sl, string[] errs) -> Gen ={
+    string[] tt = [];
+    string[] tv = [];
+    int[] tl = [];
+    splitShr(st, sv, sl, tt, tv, tl);
+    Gen G = newGen(tt, tv, tl, errs);
+    map<string,int> fns = G.fnAt;
+    map<string,int> sts = G.stAt;
+    map<string,int> trs = G.trAt;
+    int i = 0;
+    int depth = 0;
+    while (tt[i] != "EOF") {
+        string t = tt[i];
+        if (depth == 0 && tt[i + 1] == "IDENT") {
+            if (t == "TRAIT") { trs[tv[i + 1]] = i; }
+            if (tt[i + 2] == "LT" && argsEnd(tt, i + 2) > 0) {
+                if (t == "FN") { fns[tv[i + 1]] = i; }
+                if (t == "STRUCT" || t == "SCHEMA") { sts[tv[i + 1]] = i; }
+            }
+        }
+        if (t == "LBRACE") { depth = depth + 1; }
+        if (t == "RBRACE") { depth = depth - 1; }
+        i = i + 1;
+    }
+    gOwners(G);
+    // the program itself, asking for copies
+    i = 0;
+    while (tt[i] != "EOF" && len(errs) == 0) {
+        string t = tt[i];
+        bool named = tt[i + 1] == "IDENT";
+        int e = i + 1;
+        if (depth == 0 && named && (t == "TRAIT" || t == "IMPL" || ((t == "FN" || t == "STRUCT" || t == "SCHEMA") && tt[i + 2] == "LT"))) {
+            if (t == "IMPL") { gImpl(G, i); }
+            // `pub`, whose declaration this was
+            int n = len(G.ot);
+            if (n > 0 && t != "IMPL" && G.ot[n - 1] == "PUB") {
+                G.ot = slice(G.ot, 0, n - 1);
+                G.ov = slice(G.ov, 0, n - 1);
+                G.ol = slice(G.ol, 0, n - 1);
+            }
+            i = pastStmt(tt, i);
+            continue;
+        }
+        if (t == "LBRACE") { depth = depth + 1; }
+        if (t == "RBRACE") { depth = depth - 1; }
+        // up to the next declaration in one go: a type is read whole
+        while (tt[e] != "EOF") {
+            if (depth == 0 && (tt[e] == "TRAIT" || tt[e] == "IMPL" || tt[e] == "FN" || tt[e] == "STRUCT" || tt[e] == "SCHEMA")
+                && tt[e + 1] == "IDENT") { break; }
+            if (tt[e] == "LBRACE") { depth = depth + 1; }
+            if (tt[e] == "RBRACE") { depth = depth - 1; }
+            e = e + 1;
+        }
+        gWalk(G, i, e, false);
+        i = e;
+    }
+    string[] mt = G.ot;
+    string[] mv = G.ov;
+    int[] ml = G.ol;
+    string[] ot = [];
+    string[] ov = [];
+    int[] ol = [];
+    G.ot = ot;
+    G.ov = ov;
+    G.ol = ol;
+    int k = 0;
+    while (k < len(G.todo) && len(errs) == 0) {           // it grows on the way
+        if (G.todoRound[k] > 64) { gBad(G, "Exceeded maximum generic monomorphization depth"); }
+        else { gWrite(G, k); }
+        k = k + 1;
+    }
+    i = 0;
+    while (i < len(mt)) { ot.push(mt[i]); ov.push(mv[i]); ol.push(ml[i]); i = i + 1; }
+    padEnd(ot, ov);
+    return G;
+}

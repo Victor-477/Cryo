@@ -1163,7 +1163,9 @@ fn parse(string src) -> void ={
     if (hasLabels(rt)) {
         string[] lt = [];
         string[] lv = [];
-        lowerLabels(rt, rv, lt, lv, errs);
+        int[] none = [];
+        int[] lines = [];
+        lowerLabels(rt, rv, none, lt, lv, lines, errs);
         padEnd(lt, lv);
         rt = lt;
         rv = lv;

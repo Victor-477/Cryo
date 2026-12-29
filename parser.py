@@ -774,6 +774,8 @@ class Parser:
         tok = self._cur()
         _line = tok.line
         node = self._stmt_inner(tok)
+        if tok.type == TokenType.PUB and isinstance(node, VarDecl):
+            node.is_pub = True      # `pub int total = 0;` in a module
         # annotate source line in the node (for debugging table)
         try:
             items = node if isinstance(node, list) else [node]
@@ -1461,7 +1463,9 @@ class Parser:
                 raise ParseError(
                     f"[Syntax Error] Line {line}: empty interpolation '${{}}'")
             frag, spec = self._split_fmt_spec(frag, line)
-            sub = Parser(_Lexer(frag).tokenize())
+            lexer = _Lexer(frag)
+            lexer.line = line       # an error in here is on the string's line
+            sub = Parser(lexer.tokenize())
             expr = sub._expr()
             # _expr() stops at the first thing it cannot use and does not care
             # what follows, so "${x y}" used to compile as plain `x` with the
@@ -2791,9 +2795,18 @@ class Parser:
         left = self._range()
         while self._match(TokenType.PIPE_GT):
             tok = self._advance()
+            # `left |> f(a)` is read as the call `f(left, a)`: a builtin that
+            # is checked or expanded as it is read has to see all its arguments
+            if self._piped_call_ahead():
+                name = self._advance().value
+                self._advance()
+                left = self._maybe_desugar_call(name, [left] + self._call_args(), tok.line)
+                continue
             rhs = self._range()
             if isinstance(rhs, Identifier):
-                left = CallExpr(rhs.name, [left], line=tok.line)
+                # by the same door as a written call: `s |> parse_int` is a
+                # builtin that only exists once something asks for it
+                left = self._maybe_desugar_call(rhs.name, [left], tok.line)
             elif isinstance(rhs, CallExpr):
                 left = CallExpr(rhs.callee, [left] + list(rhs.args),
                                 line=rhs.line or tok.line, type_args=rhs.type_args)
@@ -2804,6 +2817,24 @@ class Parser:
             else:
                 left = CallValueExpr(rhs, [left], line=tok.line)
         return left
+
+    def _piped_call_ahead(self) -> bool:
+        """Is the right side of a `|>` a plain `f(…)`, and nothing after it?"""
+        if not self._match(TokenType.IDENT, TokenType.MAP) or self._peek().type != TokenType.LPAREN:
+            return False
+        depth, i = 0, self.pos + 1
+        while i < len(self.tokens):
+            t = self.tokens[i].type
+            if t in (TokenType.LPAREN, TokenType.LBRACKET, TokenType.LBRACE):
+                depth += 1
+            elif t in (TokenType.RPAREN, TokenType.RBRACKET, TokenType.RBRACE):
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        after = self.tokens[i + 1].type if i + 1 < len(self.tokens) else TokenType.EOF
+        return after in (TokenType.PIPE_GT, TokenType.SEMICOLON, TokenType.COMMA, TokenType.COLON,
+                         TokenType.RPAREN, TokenType.RBRACKET, TokenType.RBRACE, TokenType.EOF)
 
     def _no_range(self):
         """An expression that stops before `..`.
@@ -3065,6 +3096,9 @@ class Parser:
             if self._cur().type != TokenType.IDENT:
                 return False
             self._advance()
+            if self._match(TokenType.COLON_COLON) and self._peek().type == TokenType.IDENT:
+                self._advance()                         # `g::Box<int> b = …;`
+                self._advance()
             if not self._match(TokenType.LT):
                 return False
             self._advance()
@@ -3230,6 +3264,10 @@ class Parser:
             if buf:
                 chunks.append(ArrayLiteral(buf))
             acc = chunks[0]
+            if len(chunks) == 1:
+                # `[...xs]` is a new array: without this it was xs itself, and
+                # a push to the copy showed in the original
+                chunks.append(ArrayLiteral([]))
             for ch in chunks[1:]:
                 acc = CallExpr('concat', [acc, ch], line=tok.line)
             return acc
@@ -3279,6 +3317,8 @@ class Parser:
             if pbuf:
                 mchunks.append(MapLiteral(pbuf))
             acc = mchunks[0]
+            if len(mchunks) == 1:
+                mchunks.append(MapLiteral([]))       # `{...m}` is a new map
             for mc in mchunks[1:]:
                 acc = self._desugar_str_builtin('map_merge', [acc, mc], tok.line)
             return acc
@@ -3287,6 +3327,9 @@ class Parser:
         if tok.type == TokenType.NEW:
             self._advance()
             sname = self._expect(TokenType.IDENT).value
+            if self._match(TokenType.COLON_COLON):      # `new geo::Point { … }`
+                self._advance()
+                sname += '::' + self._expect(TokenType.IDENT).value
             return self._struct_lit(sname, self._type_args(), tok.line)
 
         # `if (c) { a } else { b }` as a value
@@ -4719,11 +4762,9 @@ fn __cryo_is_space(string s) -> bool ={
     while (i < n) {
         string c = s[i];
         bool ok = c == " ";
-        if (!ok) { ok = c == "	"; }
-        if (!ok) { ok = c == "
-"; }
-        if (!ok) { ok = c == "
-"; }
+        if (!ok) { ok = c == "\t"; }
+        if (!ok) { ok = c == "\n"; }
+        if (!ok) { ok = c == "\r"; }
         if (!ok) { return false; }
         i = i + 1;
     }
