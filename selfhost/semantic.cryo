@@ -579,7 +579,7 @@ fn analyze(string[] tt, string[] tv, string[] refused, string[] errs) -> bool ={
                 if (tt[k] == "RPAREN") { d = d - 1; if (d == 0) { break; } }
                 k = k + 1;
             }
-            if (k + 1 < len(tt) && (tt[k + 1] == "FAT_ARROW" || tt[k + 1] == "IF")) {
+            if (k + 1 < len(tt) && (tt[k + 1] == "FAT_ARROW" || tt[k + 1] == "IF" || tt[k + 1] == "PIPE")) {
                 arm = true;
             }
             if (arm) {

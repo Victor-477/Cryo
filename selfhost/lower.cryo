@@ -869,7 +869,10 @@ fn lwOperand(Low L, int i, string want) -> int ={
     else if (t == "STR_LIT")   { lwString(L, L.tv[i]); L.last = "string"; }
     else if (t == "LANG_BLOCK") { j = blockEnd(tt, i); keepTo(L, i, j); L.last = ""; }
     else if (t == "IF")        { return lwIfValue(L, i, want); }
-    else if (t == "MATCH")     { return lwMatch(L, i, true, want); }
+    else if (t == "MATCH") {
+        bad(L, "'match' gives a value only after `return`, or after the `=` of a variable");
+        return exprEnd(tt, i);
+    }
     else if (t == "NEW")       { j = lwStruct(L, i + 1); }
     else if (t == "LBRACKET")  { j = lwArray(L, i, want); }
     else if (t == "LBRACE")    { j = lwMap(L, i, want); }
@@ -2131,10 +2134,33 @@ fn lwDecl(Low L, int i, int e) -> int ={
             bind(L, name, "");
             return j;
         }
+        if (L.tt[j + 1] == "MATCH") {
+            bad(L, "'" + L.tv[i] + " " + name + "' cannot take its type from a `match`: write the type");
+            bind(L, name, "");
+            return exprEnd(L.tt, j + 1);
+        }
         return lwInferred(L, e);
     }
     string dt = textOf(L.tv, i, e);
     checkType(L, i, e);
+    if (L.tt[j] == "ASSIGN" && L.tt[j + 1] == "MATCH") {
+        // The arms fill a variable of their own and this one starts from it:
+        // the `x` in `int x = match x { … }` is the one outside, and nothing
+        // assigns the new one, so a lambda may use it.
+        string made = "__match" + to_string(e);
+        keepTo(L, i, e);
+        emit(L, "IDENT", made);
+        emit(L, "ASSIGN", "=");
+        zero(L, dt);
+        emit(L, "SEMICOLON", ";");
+        bind(L, made, dt);
+        j = lwMatch(L, j + 1, made, dt, "assign {0} to '" + name + "', which is {1}");
+        keepTo(L, i, e + 1);
+        emit(L, "ASSIGN", "=");
+        emit(L, "IDENT", made);
+        bind(L, name, dt);
+        return j;
+    }
     keepTo(L, i, e + 1);
     emit(L, "ASSIGN", "=");
     L.last = "";
@@ -2441,7 +2467,7 @@ fn lwFor(Low L, int from) -> int ={
         if (range) { keep(L, i); i = lwTern(L, i + 1, "int"); }
         bind(L, L.tv[nameAt], dt);
     } else {
-        if (L.tt[i] == "SEMICOLON") { keep(L, i); i = i + 1; } else { i = lwStmt(L, i); }
+        if (L.tt[i] == "SEMICOLON") { keep(L, i); i = i + 1; } else { noMatch(L, i); i = lwStmt(L, i); }
         ever = true;
         if (L.tt[i] != "SEMICOLON") {
             int c = i;
@@ -2450,7 +2476,7 @@ fn lwFor(Low L, int from) -> int ={
             ever = i == c + 1 && L.tt[c] == "BOOL_LIT" && L.tv[c] == "true";
         }
         if (L.tt[i] == "SEMICOLON") { keep(L, i); i = i + 1; }
-        if (L.tt[i] != "RPAREN") { i = lwStmt(L, i); }
+        if (L.tt[i] != "RPAREN") { noMatch(L, i); i = lwStmt(L, i); }
     }
     if (L.tt[i] == "RPAREN") { keep(L, i); i = i + 1; }
     i = lwLoop(L, i, yes);
@@ -2459,6 +2485,16 @@ fn lwFor(Low L, int from) -> int ={
     L.vn = vn;
     L.nn = nn;
     return i;
+}
+
+// A `const` and the parts of a `for (;;)` are one statement each, and a `match`
+// that gives a value takes several.
+fn noMatch(Low L, int i) -> void ={
+    int e = declAhead(L.tt, i);
+    if (e < 0) { e = i; }
+    if (L.tt[e + 1] == "ASSIGN" && L.tt[e + 2] == "MATCH") {
+        bad(L, "'match' gives a value only after `return`, or after the `=` of a variable");
+    }
 }
 
 fn lwSwitch(Low L, int from) -> int ={
@@ -2524,16 +2560,119 @@ fn onValues(string[] tt, int open) -> bool ={
     return false;
 }
 
-// `value`: it is used as one, and its arms are expressions.
-fn lwMatch(Low L, int from, bool value, string want) -> int ={
+// Is what begins at `i` an expression, and the last thing of its block? It is
+// read and thrown away: a `;` is optional, so only reading finds where it ends.
+fn lastValue(Low L, int i) -> bool ={
+    string[] tt = L.tt;
+    string t = tt[i];
+    if (t == "IF" || t == "MATCH" || t == "LBRACE" || !startsExpr(t) || declAhead(tt, i) > 0) { return false; }
+    int e = exprEnd(tt, i);
+    if (tt[e] != "RBRACE" && (tt[e] != "SEMICOLON" || tt[e + 1] != "RBRACE")) { return false; }
+    string[] ot = L.ot;
+    string[] ov = L.ov;
+    string[] se = L.errs;
+    bool broken = L.broken;
+    string nn = L.nn;
+    int line = L.line;
+    string[] bt = [];
+    string[] bv = [];
+    string[] be = [];
+    L.ot = bt;
+    L.ov = bv;
+    L.errs = be;
+    bool all = lwExpr(L, i, "") == e;
+    L.ot = ot;
+    L.ov = ov;
+    L.errs = se;
+    L.broken = broken;
+    L.nn = nn;
+    L.line = line;
+    return all;
+}
+
+// What an arm gives, at `i`, as the statement that puts it where the value of
+// the `match` goes: `return e;` or `name = e;`.
+fn lwGiven(Low L, int i, string put, string want, string what) -> int ={
+    string[] tt = L.tt;
+    if (L.live) { L.line = L.tl[i]; }
+    L.fin = false;
+    int j = i;
+    if (tt[i] == "MATCH") { return lwMatch(L, i, put, want, what); }
+    if (tt[i] == "IDENT" && tt[i + 1] == "LPAREN" && pastClose(tt, i + 1) == exprEnd(tt, i) && !has(L.fnAt, L.tv[i])
+        && (L.tv[i] == "throw" || L.tv[i] == "pyro_exit" || L.tv[i] == "print")) {
+        // gives nothing: it leaves, or the variable holds what it began with
+        j = lwExpr(L, i, "");
+        L.fin = L.tv[i] != "print";
+        if (!L.fin && put == "return") {
+            emit(L, "SEMICOLON", ";");
+            emptyReturn(L);
+            emit(L, "RETURN", "return");
+            L.fin = true;
+        }
+    } else if (put == "return") {
+        emit(L, "RETURN", "return");
+        j = lwResult(L, i);
+        L.fin = true;
+    } else {
+        emit(L, "IDENT", put);
+        emit(L, "ASSIGN", "=");
+        j = lwInto(L, i, want, what);
+    }
+    emit(L, "SEMICOLON", ";");
+    return j;
+}
+
+// The arm at `i` of a `match` used as a value: an expression, or a block whose
+// last expression is the value.
+fn lwArm(Low L, int i, string put, string want, string what) -> int ={
+    int vn = L.vn;
+    string nn = L.nn;
+    bool fin = false;
+    emit(L, "LBRACE", "{");
+    if (L.tt[i] != "LBRACE") { i = lwGiven(L, i, put, want, what); fin = L.fin; }
+    else {
+        i = i + 1;
+        while (L.tt[i] != "RBRACE" && L.tt[i] != "EOF") {
+            if (lastValue(L, i)) {
+                i = lwGiven(L, i, put, want, what);
+                if (L.tt[i] == "SEMICOLON") { i = i + 1; }
+            } else { i = lwStmt(L, i); }
+            if (L.fin) { fin = true; }
+        }
+        if (L.tt[i] == "RBRACE") { i = i + 1; }
+    }
+    emit(L, "RBRACE", "}");
+    L.vn = vn;
+    L.nn = nn;
+    L.fin = fin;
+    return i;
+}
+
+fn literal(string t) -> bool ={
+    return t == "INT_LIT" || t == "FLOAT_LIT" || t == "STR_LIT" || t == "BOOL_LIT" || t == "NULL";
+}
+// `1`, `-2.5`, `"a"` in a pattern.
+fn lwLiteral(Low L, int i) -> int ={
+    if (L.tt[i] == "MINUS") { keep(L, i); i = i + 1; }
+    string t = L.tt[i];
+    if (t == "STR_LIT") { lwString(L, L.tv[i]); } else { keep(L, i); }
+    L.last = "int";
+    if (t == "FLOAT_LIT") { L.last = "number"; }
+    if (t == "STR_LIT")   { L.last = "string"; }
+    if (t == "BOOL_LIT")  { L.last = "bool"; }
+    if (t == "NULL")      { L.last = "null"; }
+    return i + 1;
+}
+
+// `put` is where the value goes, for a `match` used as one: "return", or the
+// name of a variable. Its arms become statements, so nothing after this knows
+// it had a value.
+fn lwMatch(Low L, int from, string put, string want, string what) -> int ={
     bool all = true;                        // every arm ends
     bool other = false;                     // there is a `_`
     bool some = false;
     int en = -1;                            // the enum its patterns belong to
     string seen = "";
-    string gives = "";                      // what its arms are, when it is a value
-    string odd = "";                        // …and the first that is not a `want`
-    int arms = 0;
     int line = L.line;
     keep(L, from);
     int i = lwExpr(L, from + 1, "");
@@ -2554,7 +2693,19 @@ fn lwMatch(Low L, int from, bool value, string want) -> int ={
                 L.arrow = -1;
                 continue;
             }
-            if (L.tt[i] == "STR_LIT") { lwString(L, L.tv[i]); i = i + 1; continue; }
+            if (literal(L.tt[i]) || (L.tt[i] == "MINUS" && literal(L.tt[i + 1]))) {
+                if (L.live) { L.line = L.tl[i]; }
+                i = lwLiteral(L, i);
+                if (L.tt[i] != "RANGE" && L.tt[i] != "RANGE_INCL") { binop(L, "EQ", "==", subjTy, L.last); continue; }
+                keep(L, i);
+                i = i + 1;
+                if (literal(L.tt[i]) || (L.tt[i] == "MINUS" && literal(L.tt[i + 1]))) { i = lwLiteral(L, i); }
+                else { bad(L, "expected upper bound literal in match range pattern"); i = i + 1; }
+                continue;
+            }
+            if (values && L.tt[i] == "IDENT" && L.tv[i] != "_" && (L.tt[i - 1] == "PIPE" || L.tt[i + 1] == "PIPE")) {
+                bad(L, "a name cannot be one of the alternatives of an arm in a match on values");
+            }
             if (L.tv[i] == "_") { other = true; }
             if (L.tt[i] != "IDENT" || L.tv[i] == "_") { keep(L, i); i = i + 1; continue; }
             string p = L.tv[i];
@@ -2574,10 +2725,10 @@ fn lwMatch(Low L, int from, bool value, string want) -> int ={
                 other = true;
                 continue;
             }
+            if (en < 0 && (!values || L.enData[L.mEnum[m]])) { en = L.mEnum[m]; }
+            seen = seen + fact(L.mName[m]);
             if (!L.enData[L.mEnum[m]]) { emit(L, "INT_LIT", to_string(m - L.enM0[L.mEnum[m]])); continue; }
             emit(L, "IDENT", L.mName[m]);
-            if (en < 0) { en = L.mEnum[m]; }
-            seen = seen + fact(L.mName[m]);
             int k = 0;
             if (L.tt[i] == "LPAREN") {
                 while (L.tt[i] != "RPAREN" && L.tt[i] != "EOF") {
@@ -2601,12 +2752,10 @@ fn lwMatch(Low L, int from, bool value, string want) -> int ={
             some = true;
             keep(L, i);
             i = i + 1;
-            if (value && L.tt[i] != "LBRACE") {
-                i = lwExpr(L, i, want);
-                if (odd == "" && !fits(L, L.last, want)) { odd = L.last; }
-                if (arms == 0) { gives = L.last; } else { gives = joinTypes(gives, L.last); }
-            } else { i = lwBody(L, i, ""); gives = ""; }
-            arms = arms + 1;
+            if (put != "") {
+                i = lwArm(L, i, put, want, what);
+                if (L.tt[i] == "SEMICOLON") { i = i + 1; }
+            } else { i = lwBody(L, i, ""); }
             if (!L.fin) { all = false; }
         }
         if (L.tt[i] == "COMMA") { i = i + 1; }
@@ -2629,9 +2778,7 @@ fn lwMatch(Low L, int from, bool value, string want) -> int ={
         }
     }
     // on an enum every member is there, or it was said above
-    L.fin = all && some && !value && (other || !values);
-    L.last = gives;
-    if (odd != "") { L.last = odd; }
+    L.fin = all && some && (other || !values);
     return i;
 }
 
@@ -2672,22 +2819,29 @@ fn checkMembers(Low L, int i, int open, int end) -> void ={
     L.tps = tps;
 }
 
-// `return` and what it gives back.
+fn emptyReturn(Low L) -> void ={
+    string r = norm(L, L.ret);
+    if (r != "" && r != "void" && !isOpt(r)) { wrong(L, "empty return in a function that returns '" + r + "'", ""); }
+}
+// What a `return` gives back, at `j`.
+fn lwResult(Low L, int j) -> int ={
+    if (norm(L, L.ret) != "void") { return lwInto(L, j, L.ret, "return {0} from a function that returns {1}"); }
+    j = lwValue(L, j, "");
+    string got = norm(L, L.last);
+    if (got != "" && got != "void") { wrong(L, "a function that returns void cannot return " + got, ""); }
+    return j;
+}
 fn lwReturn(Low L, int i) -> int ={
     int j = i + 1;
-    string r = norm(L, L.ret);
+    if (L.tt[j] == "MATCH") {
+        j = lwMatch(L, j, "return", "", "");
+        if (L.tt[j] == "SEMICOLON") { j = j + 1; }
+        return j;
+    }
     keep(L, i);
     if (L.tt[j] == "SEMICOLON" || L.tt[j] == "RBRACE") {
-        if (r != "" && r != "void" && !isOpt(r)) {
-            wrong(L, "empty return in a function that returns '" + r + "'", "");
-        }
-    } else if (r == "void") {
-        j = lwValue(L, j, "");
-        string got = norm(L, L.last);
-        if (got != "" && got != "void") { wrong(L, "a function that returns void cannot return " + got, ""); }
-    } else {
-        j = lwInto(L, j, L.ret, "return {0} from a function that returns {1}");
-    }
+        emptyReturn(L);
+    } else { j = lwResult(L, j); }
     j = semi(L, j);
     L.fin = true;
     return j;
@@ -2884,6 +3038,7 @@ fn lwStmt(Low L, int i) -> int ={
     if (t == "PUB" || t == "TOOL" || (t == "IDENT" && L.tv[i] == "test" && tt[j] == "FN")) { return j; }      // `tool fn`: the .pyroa sheet says so
     if (t == "CONST") {
         keep(L, i);
+        noMatch(L, j);
         if (tt[j] != "IDENT" || tt[j + 1] != "ASSIGN") { return lwStmt(L, j); }
         int e = lwInferred(L, j);
         return semi(L, e);
@@ -2912,7 +3067,7 @@ fn lwStmt(Low L, int i) -> int ={
         if (tt[then] == "LBRACE") { then = then + 1; }
         if (a) { L.nn = L.nn + no; }
         else if (b) { L.nn = L.nn + yes; }
-        else if (one && tt[then + 1] == "ASSIGN" && holds(no, L.tv[then])) {
+        else if (one && tt[then + 1] == "ASSIGN" && tt[then + 2] != "MATCH" && holds(no, L.tv[then])) {
             // `if (x == null) { x = v; }`: null on neither path afterwards
             L.nn = L.nn + fact(L.tv[then]);
         }
@@ -2941,7 +3096,13 @@ fn lwStmt(Low L, int i) -> int ={
     }
     if (t == "FOR")    { return lwFor(L, i); }
     if (t == "SWITCH") { return lwSwitch(L, i); }
-    if (t == "MATCH")  { return lwMatch(L, i, false, ""); }
+    if (t == "MATCH")  { return lwMatch(L, i, "", "", ""); }
+    if (t == "IDENT" && tt[j] == "ASSIGN" && tt[j + 1] == "MATCH") {
+        peekType(L, i);
+        j = lwMatch(L, j + 1, L.tv[i], L.wide, "assign {0} to '" + L.tv[i] + "', which is {1}");
+        if (tt[j] == "SEMICOLON") { j = j + 1; }
+        return j;
+    }
     if (t == "TRY") {
         keep(L, i);
         j = lwBody(L, j, "");

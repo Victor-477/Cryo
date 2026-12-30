@@ -215,8 +215,6 @@ fn scMatch(Scope S, int from) -> int ={
         }
         scKeep(S, i);
         i = i + 1;
-        // an arm of a `match` used as a value, for the code generator to refuse
-        if (tt[i] != "LBRACE") { scKeepTo(S, i, end); S.n = n; return end; }
         int k = pastClose(tt, i);
         scWalk(S, i, k);
         i = k;

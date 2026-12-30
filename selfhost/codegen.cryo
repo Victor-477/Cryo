@@ -1551,9 +1551,21 @@ fn cgStmt(string[] tt, string[] tv, int[] pos, int[] code, string[] cp, string[]
                 } else {                            // a value: 1, "a", true, null
                     emLoad(code, mSlot);
                     cgUnary(tt, tv, pos, code, cp, sl, fns);
-                    code.push(32);                  // EQ
+                    int low = -1;
+                    int same = 32;                  // EQ
+                    if (cpt(tt, pos) == "RANGE" || cpt(tt, pos) == "RANGE_INCL") {
+                        code.push(37);              // `1..9`: GE, and then LT or LE
+                        low = emJmp(code, 49);      // JMPF -> next alternative
+                        same = 34;
+                        if (cpt(tt, pos) == "RANGE_INCL") { same = 36; }
+                        cadv(pos);
+                        emLoad(code, mSlot);
+                        cgUnary(tt, tv, pos, code, cp, sl, fns);
+                    }
+                    code.push(same);
                     int jh = emJmp(code, 50);       // JMPT -> body
                     hit.push(jh);
+                    if (low >= 0) { patchI32(code, low, len(code) - (low + 4)); }
                 }
                 if (cpt(tt, pos) == "PIPE") { cadv(pos); }
                 else if (cpt(tt, pos) != "FAT_ARROW" && cpt(tt, pos) != "IF") { unsupported("`" + cpt(tt, pos) + "` in a pattern"); }

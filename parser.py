@@ -2,6 +2,7 @@
 #  Cryo Compiler - Parser  (v0.2)
 # ============================================================
 
+import copy
 import re
 from typing import List, Optional, Tuple
 from lexer import Token, TokenType, TYPE_TOKENS
@@ -155,6 +156,27 @@ def _unesc_dollar(s: str) -> str:
     from lexer import ESC_DOLLAR
     return s.replace(ESC_DOLLAR, '$')
 
+
+def _with_name(node, name, ref):
+    """An expression where the variable `name` is written `ref`."""
+    if isinstance(node, (list, tuple)):
+        return type(node)(_with_name(x, name, ref) for x in node)
+    if not isinstance(node, Node):
+        return node
+    if isinstance(node, Identifier) and node.name == name:
+        return Identifier(ref.name, line=node.line)
+    if isinstance(node, Lambda) and any(p[1] == name for p in node.params):
+        return node
+    out = copy.copy(node)
+    for k, v in vars(node).items():
+        setattr(out, k, _with_name(v, name, ref))
+    if getattr(node, 'callee', None) == name:      # it holds a function
+        out.callee = ref.name
+    return out
+
+
+# What the arms of `T x = match … { … }` fill. A message names the `x`.
+_MATCH_VALUE = '__match_value_'
 
 class Parser:
     def __init__(self, tokens):
@@ -1839,7 +1861,7 @@ class Parser:
             self._opt_semi()
             return Return(None)
         if self._match(TokenType.MATCH):
-            node = self._match_expr(lambda e: Return(e))
+            node = self._match_expr(Return)
             self._opt_semi()
             return node
         val = self._expr()
@@ -2414,12 +2436,6 @@ class Parser:
         subject = self._expr()
         self._expect(TokenType.LBRACE)
         arms = []
-        _NON_EXPR_STMTS = (
-            VarDecl, ConstDecl, Assignment, CompoundAssignment, IndexAssignment,
-            FieldAssignment, Increment, Return, If, While, For, DoWhile, ForEach,
-            TryCatch, Block, Break, Continue, Switch, MatchStatement, Assert,
-            SafetyBlock, ForeignBlock, _DeferMarker,
-        )
         while not self._match(TokenType.RBRACE, TokenType.EOF):
             arm_line = self._cur().line
             pats = []
@@ -2462,14 +2478,13 @@ class Parser:
             self._expect(TokenType.FAT_ARROW)
             if wrap_fn is not None:
                 if self._match(TokenType.LBRACE):
-                    body = self._block()
-                    if body and not isinstance(body[-1], _NON_EXPR_STMTS):
-                        body[-1] = wrap_fn(body[-1])
+                    body = self._arm_block(wrap_fn)
                 elif self._match(TokenType.MATCH):
                     body = [self._parse_match_core(wrap_fn)]
                 else:
-                    val = self._expr()
-                    body = [wrap_fn(val)]
+                    line = self._cur().line
+                    body = [wrap_fn(self._expr())]
+                    body[0].line = line
                 if self._match(TokenType.COMMA, TokenType.SEMICOLON):
                     self._advance()
             else:
@@ -2549,16 +2564,21 @@ class Parser:
             rest = _build_chain(idx + 1)
             # Wildcard or scalar variable binding arm
             if len(pats) == 1 and pats[0][0] in ('wild', 'ident'):
-                bind_stmt = []
-                if pats[0][0] == 'ident':
-                    bvd = VarDecl(subj_type, pats[0][1], subj_ref)
+                # `n if n < 0 => …`: the name is of this arm alone. Declared
+                # around the test it hid, in the arms after it, whatever had
+                # that name before — the subject itself in `match n { n if … }`.
+                name = pats[0][1] if pats[0][0] == 'ident' else subj_ref.name
+                if name != subj_ref.name:
+                    bvd = VarDecl('var', name, subj_ref)
                     bvd.line = arm_line
-                    bind_stmt = [bvd]
+                    own = any(isinstance(b, VarDecl) and b.name == name for b in body)
+                    body = [bvd] + ([Block(body)] if own else body)
+                    guard = _with_name(guard, name, subj_ref)
                 if guard is not None:
                     node = If(guard, body, rest if rest else None)
                     node.line = arm_line
-                    return bind_stmt + [node]
-                return bind_stmt + body
+                    return [node]
+                return body
             conds = [_pat_cond(p) for p in pats]
             cond = conds[0]
             for c in conds[1:]:
@@ -2582,7 +2602,48 @@ class Parser:
 
     def _match_expr(self, wrap_fn):
         """Lower `match subject { ... }` expression into statement form via `wrap_fn`."""
-        return self._parse_match_core(wrap_fn)
+        def put(value):
+            # `Err(e) => throw(e)` gives nothing: it leaves. Nor does a `print`,
+            # and what the variable holds then is what it began with.
+            if isinstance(value, CallExpr) and value.callee not in self.user_defined_fns:
+                if value.callee == 'print' and wrap_fn is Return:
+                    return Block([value, Return(None)])
+                if value.callee in ('throw', 'pyro_exit', 'print'):
+                    return value
+            return wrap_fn(value)
+        return self._parse_match_core(put)
+
+    def _arm_block(self, wrap_fn):
+        """`{ stmts; value }`: an arm written as a block gives its last expression.
+
+        A statement cannot begin with `"a"` or `k * 2`, so what comes last is
+        tried as an expression first, and it is one if the block ends there.
+        """
+        self._expect(TokenType.LBRACE)
+        stmts = []
+        while not self._match(TokenType.RBRACE, TokenType.EOF):
+            line = self._cur().line
+            if self._cur().type not in (TokenType.LBRACE, TokenType.IF, TokenType.MATCH):
+                pos, made = self.pos, len(self.synthetic_fns)
+                known = set(self.user_defined_fns)
+                try:
+                    value = self._expr()
+                    if self._match(TokenType.SEMICOLON):
+                        self._advance()
+                    if self._match(TokenType.RBRACE):
+                        last = wrap_fn(value)
+                        last.line = line
+                        stmts.append(last)
+                        break
+                except ParseError:
+                    pass
+                self.pos = pos
+                del self.synthetic_fns[made:]
+                self.user_defined_fns = known
+            st = self._stmt()
+            stmts.extend(st if isinstance(st, list) else [st])
+        self._expect(TokenType.RBRACE)
+        return stmts
 
     def _match_stmt(self):
         return self._parse_match_core(None)
@@ -2743,10 +2804,19 @@ class Parser:
         if self._match(TokenType.ASSIGN):
             self._advance()
             if semi and self._match(TokenType.MATCH):
-                m_stmt = self._match_expr(lambda e: Assignment(name, e))
+                if vtype in ('var', 'let'):
+                    raise ParseError(
+                        f"[Syntax Error] Line {self._cur().line}: '{vtype} {name}' "
+                        f"cannot take its type from a `match`: write the type")
+                # The arms fill a variable of their own, and this one starts
+                # from it: `int x = match x { … }` reads the x outside, and a
+                # lambda may capture it, for nothing assigns it afterwards.
+                made = f"{_MATCH_VALUE}{self._gen_id()}_{name}"
+                m_stmt = self._match_expr(lambda e: Assignment(made, e))
                 self._opt_semi()
                 self._note_decl(name, vtype)
-                return [VarDecl(vtype, name, None), m_stmt]
+                return [VarDecl(vtype, made, None), m_stmt,
+                        VarDecl(vtype, name, Identifier(made))]
             val = self._expr()
             # ISSUES/26 — `int[] ys = [f(x) for x in xs]` states the result
             # type, so the lowering does not have to guess it.
@@ -3369,6 +3439,10 @@ class Parser:
             self._expect(TokenType.RPAREN)
             return expr
 
+        if tok.type == TokenType.MATCH:
+            raise ParseError(
+                f"[Syntax Error] Line {tok.line}: 'match' gives a value only after "
+                f"`return`, or after the `=` of a variable")
         raise ParseError(
             f"[Syntax Error] Line {tok.line}: Unexpected token in expression: "
             f"{tok.type.name} ({tok.value!r})"

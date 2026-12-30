@@ -21,6 +21,7 @@
 #  rejects a working program, which costs more than a missed mistake.
 # ============================================================
 import copy
+import re
 from typing import Dict, List, Optional, Set, Tuple
 
 import diagnostics as _dx
@@ -69,6 +70,11 @@ for _t, _names in (
 _INTEGRAL = {'floor', 'ceil', 'round'}     # number-typed, whole-valued
 _FROM_ARG = {'abs', 'min', 'max', 'clamp'}
 _NEVER_RETURNS = {'throw', 'pyro_exit'}
+
+
+def written(name):
+    """`x`, for the variable the arms of `int x = match … { … }` fill."""
+    return re.sub(r'^__match_value_\d+_', '', name)
 
 
 def _strip(t):
@@ -424,8 +430,8 @@ class Checker:
         elif isinstance(n, Assignment):
             t = self.lookup(n.name)
             n.value, vt = self.expr(n.value, t)
-            n.value = self.fit(n.value, vt, t, f"assign {{}} to '{n.name}', which is {{}}",
-                               n.name)
+            n.value = self.fit(n.value, vt, t, f"assign {{}} to '{written(n.name)}', which is {{}}",
+                               written(n.name))
             self.forget(n.name)
             if vt is not None and vt != NULL and vt[0] != 'opt':
                 self.nonnull = self.nonnull | {n.name}
@@ -570,6 +576,11 @@ class Checker:
         if len(owners) != 1 or owners & self.data_enums:
             return
         enum, = owners
+        said = {self.members[c.pattern_name][1].name for c in n.cases
+                if c.pattern_name in self.members}
+        if all(c.pattern_name != '_' for c in n.cases) and said != {
+                m.name for e, m in self.members.values() if e == enum}:
+            return                  # semantic.py says which members have no arm
         pre, subject = [], n.subject
         if not isinstance(subject, Identifier):
             self.plain_matches = getattr(self, 'plain_matches', 0) + 1
@@ -615,6 +626,14 @@ class Checker:
             return
         t = self.norm(n.var_type)
         vt = None
+        if re.match(r'__match_\d+$', n.name):
+            # what a `match` is on: the parser went by the patterns, and
+            # `match sqrt(x) { 2 => … }` is on a number
+            n.value, vt = self.expr(n.value)
+            if vt is not None and vt != NULL:
+                n.var_type = typesys.show(vt)
+                self.declare(n.name, vt)
+                return
         if n.value is None and self.lower:
             n.value = self.zero(t)
         if n.value is not None:
